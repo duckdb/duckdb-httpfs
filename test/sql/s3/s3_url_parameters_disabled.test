@@ -1,0 +1,95 @@
+# name: test/sql/s3/s3_url_parameters_disabled.test
+# description: S3 settings in URL text are ignored unless s3_enable_deprecated_url_parameters is enabled
+# group: [s3]
+
+require httpfs
+
+statement ok
+SET http_retries=0;
+
+# The configured endpoint and the endpoint named in the URL text are both closed local ports, so the
+# error message shows which host the request was sent to without any network access.
+statement ok
+SET s3_endpoint='127.0.0.1:1';
+
+statement ok
+SET s3_use_ssl=false;
+
+statement ok
+SET s3_url_style='path';
+
+statement ok
+SET s3_access_key_id='dummy';
+
+statement ok
+SET s3_secret_access_key='dummy';
+
+# disabled by default
+query I
+SELECT current_setting('s3_enable_deprecated_url_parameters') IS NULL;
+----
+true
+
+# by default the text after '?' is part of the object key, and the configured endpoint is used
+statement error
+SELECT * FROM read_csv('s3://bucket/data/b.csv?s3_endpoint=127.0.0.1:2&s3_url_style=path');
+----
+127.0.0.1:1/bucket/data/b.csv%3Fs3_endpoint%3D127.0.0.1%3A2%26s3_url_style%3Dpath
+
+# the setting cannot be changed per session
+statement error
+SET SESSION s3_enable_deprecated_url_parameters=true;
+----
+can only be set globally
+
+# opting in restores the legacy behavior
+statement ok
+SET s3_enable_deprecated_url_parameters=true;
+
+statement error
+SELECT * FROM read_csv('s3://bucket/data/b.csv?s3_endpoint=127.0.0.1:2&s3_url_style=path');
+----
+127.0.0.1:2/bucket/data/b.csv
+
+# URL compatibility mode still treats the suffix as part of the key
+statement ok
+SET s3_url_compatibility_mode=true;
+
+statement error
+SELECT * FROM read_csv('s3://bucket/data/b.csv?s3_endpoint=127.0.0.1:2&s3_url_style=path');
+----
+127.0.0.1:1/bucket/data/b.csv%3Fs3_endpoint
+
+statement ok
+SET s3_url_compatibility_mode=false;
+
+# true and NULL are reversible
+statement ok
+RESET s3_enable_deprecated_url_parameters;
+
+statement error
+SELECT * FROM read_csv('s3://bucket/data/b.csv?s3_endpoint=127.0.0.1:2&s3_url_style=path');
+----
+127.0.0.1:1/bucket/data/b.csv%3Fs3_endpoint
+
+# an explicit false locks the setting for this database instance
+statement ok
+SET s3_enable_deprecated_url_parameters=false;
+
+statement ok
+SET s3_enable_deprecated_url_parameters=false;
+
+statement error
+SET s3_enable_deprecated_url_parameters=true;
+----
+cannot be changed after being explicitly disabled
+
+statement error
+RESET s3_enable_deprecated_url_parameters;
+----
+cannot be changed after being explicitly disabled
+
+statement error
+SELECT * FROM read_csv('s3://bucket/data/b.csv?s3_endpoint=127.0.0.1:2&s3_url_style=path');
+----
+127.0.0.1:1/bucket/data/b.csv%3Fs3_endpoint

@@ -100,6 +100,19 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("s3_url_compatibility_mode", "Disable Globs and Query Parameters on S3 URLs",
 	                          LogicalType::BOOLEAN, Value(false));
 	config.AddExtensionOption("s3_requester_pays", "S3 use requester pays mode", LogicalType::BOOLEAN, Value(false));
+	if (!config.HasExtensionOption(S3FileSystem::URL_PARAMETERS_SETTING)) {
+		const bool set_at_startup = config.options.unrecognized_options.find(S3FileSystem::URL_PARAMETERS_SETTING) !=
+		                            config.options.unrecognized_options.end();
+		config.AddExtensionOption(S3FileSystem::URL_PARAMETERS_SETTING,
+		                          "Enable deprecated S3 URL parameters. NULL disables them by default; "
+		                          "false permanently disables them for this database instance.",
+		                          LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN),
+		                          S3FileSystem::SetURLParametersSetting, SetScope::GLOBAL);
+		if (!set_at_startup) {
+			// NULL defaults are not stored by AddExtensionOption, but must be readable through current_setting().
+			config.SetOption(S3FileSystem::URL_PARAMETERS_SETTING, Value(LogicalType::BOOLEAN));
+		}
+	}
 	config.AddExtensionOption(
 	    "s3_allow_recursive_globbing",
 	    "Whether globs on S3-like storage are optimized with recursive strategy (alterative is listing)",

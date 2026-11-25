@@ -62,6 +62,8 @@ struct S3AuthParams {
 	string url_style;
 	bool use_ssl = true;
 	bool s3_url_compatibility_mode = false;
+	//! Whether '?' in an S3 URL starts deprecated S3 settings parameters (s3_enable_deprecated_url_parameters)
+	bool enable_deprecated_url_parameters = false;
 	bool requester_pays = false;
 	string oauth2_bearer_token; // OAuth2 bearer token for GCS
 
@@ -223,6 +225,12 @@ public:
 
 	//! S3 helper APIs used by upload/list/request construction.
 	static void ReadQueryParams(const string &url_query_param, S3AuthParams &params);
+	//! Name of the setting that opts in to the deprecated S3 URL parameters
+	static constexpr const char *URL_PARAMETERS_SETTING = "s3_enable_deprecated_url_parameters";
+	static bool URLParametersEnabled(optional_ptr<FileOpener> opener);
+	static void SetURLParametersSetting(ClientContext &context, SetScope scope, Value &parameter);
+	//! Migration advice for errors where the disabled legacy URL behavior is relevant.
+	static string LegacyURLBehaviorHint();
 	static ParsedS3Url S3UrlParse(string url, const S3AuthParams &params);
 	static string UrlEncode(const string &input, bool encode_slash = false);
 	static string UrlDecode(string input);
