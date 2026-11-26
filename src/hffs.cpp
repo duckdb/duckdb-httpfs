@@ -44,7 +44,6 @@ HFFileHandle::~HFFileHandle() = default;
 
 string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestSession &session,
                                             string &next_page_url) {
-	string link_header_result;
 	auto captured = session.Capture();
 	auto session_request = captured.snapshot->CreateRequest();
 	auto &http_params = *session_request.params;
@@ -59,19 +58,18 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	}
 	GetRequestInfo get_request(
 	    url.endpoint + fragment_next_page_url, session_request.headers, http_params,
-	    [&](const HTTPResponse &response) {
-		    if (static_cast<int>(response.status) >= 400) {
-			    throw HTTPFSUtil::GetHTTPStatusError(response, RequestType::GET_REQUEST, "listing", next_page_url);
-		    }
-		    if (response.HasHeader("Link")) {
-			    link_header_result = response.GetHeaderValue("Link");
-		    }
+	    [&](const HTTPResponse &) {
+		    // Discard any partial body from an earlier attempt.
+		    response.str("");
+		    response.clear();
 		    return true;
 	    },
 	    [&](const_data_ptr_t data, idx_t data_length) {
 		    response << string(const_char_ptr_cast(data), data_length);
 		    return true;
 	    });
+	// Return failed responses so the checks below can report a listing error.
+	get_request.try_request = true;
 	auto res = session.Request(get_request);
 	if (res->HasRequestError()) {
 		throw IOException(res->GetRequestError() + " error for HTTP GET to '" + next_page_url + "'");
@@ -80,6 +78,7 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", next_page_url);
 	}
 
+	const auto link_header_result = res->HasHeader("Link") ? res->GetHeaderValue("Link") : string();
 	if (!link_header_result.empty()) {
 		next_page_url = ParseNextUrlFromLinkHeader(link_header_result);
 	} else {
