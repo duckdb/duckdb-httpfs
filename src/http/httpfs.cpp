@@ -389,7 +389,7 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 	return true;
 }
 
-static bool RespondedWithRangeRequestNotSupported(const HTTPResponse &res) {
+bool RangeRequestNotSupportedException::IsError(const HTTPResponse &res) {
 	if (!res.HasRequestError()) {
 		return false;
 	}
@@ -410,11 +410,10 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 		// Request failed and we have a request error
 		if (res->HasRequestError()) {
 			// Special case: we can do a retry with a full file download
-			if (RespondedWithRangeRequestNotSupported(*res) && read_config.auto_fallback_to_full_download) {
+			if (RangeRequestNotSupportedException::IsError(*res) && read_config.auto_fallback_to_full_download) {
 				return false;
 			}
-			ErrorData error(res->GetRequestError());
-			error.Throw();
+			HTTPFSUtil::ThrowRequestError(*res, RequestType::GET_REQUEST, url);
 		}
 
 		// Request succeeded TODO: fix upstream that 206 is not considered success
@@ -694,7 +693,7 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 		auto full_download_result = GetRequest(hfh, hfh.path, {}, read_config, *download);
 		ThrowIfReadConditionFailed(hfh, read_config, *full_download_result);
 		if (full_download_result->HasRequestError()) {
-			ErrorData(full_download_result->GetRequestError()).Throw();
+			HTTPFSUtil::ThrowRequestError(*full_download_result, RequestType::GET_REQUEST, hfh.path);
 		}
 		if (!hfh.initialized && hfh.flags.ReturnNullIfNotExists() &&
 		    full_download_result->status == HTTPStatusCode::NotFound_404) {
@@ -1025,6 +1024,14 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 	request_time = Timestamp::GetCurrentTimestamp();
 	auto response = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
 	response_time = Timestamp::GetCurrentTimestamp();
+	// A failed transfer can retain a successful status, do not accept its metadata or issue another HEAD.
+	if (response->HasRequestError()) {
+		if (RangeRequestNotSupportedException::IsError(*response) && config.auto_fallback_to_full_download) {
+			force_full_download = true;
+			return response;
+		}
+		HTTPFSUtil::ThrowRequestError(*response, RequestType::GET_REQUEST, path);
+	}
 	if (response->status == HTTPStatusCode::PartialContent_206 &&
 	    !HTTPFileInfoParser::TryParseContentRange(response->headers).IsValid()) {
 		// The object's size is only in Content-Range, which a browser hides unless CORS exposes it; the probe's own
@@ -1044,21 +1051,6 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 	if (response->status == HTTPStatusCode::PartialContent_206 || response->status == HTTPStatusCode::Accepted_202 ||
 	    response->status == HTTPStatusCode::OK_200) {
 		return response;
-	}
-	if (RespondedWithRangeRequestNotSupported(*response) && config.auto_fallback_to_full_download) {
-		force_full_download = true;
-		return response;
-	}
-	if (response->HasRequestError()) {
-		// The range handler turns error statuses into exceptions, which the request reports as a request error with
-		// no status - recover the original error (and its status) instead of reporting HTTP 0
-		ErrorData error(response->GetRequestError());
-		auto status_entry = error.ExtraInfo().find("status_code");
-		if (flags.ReturnNullIfNotExists() && status_entry != error.ExtraInfo().end() && status_entry->second == "404") {
-			file_not_found = true;
-			return nullptr;
-		}
-		error.Throw();
 	}
 	if (flags.ReturnNullIfNotExists() && response->status == HTTPStatusCode::NotFound_404) {
 		file_not_found = true;

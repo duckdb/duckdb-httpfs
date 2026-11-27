@@ -39,6 +39,7 @@ public:
 
 public:
 	static void Throw();
+	static bool IsError(const HTTPResponse &response);
 
 public:
 	static constexpr ExceptionType TYPE = ExceptionType::HTTP;
@@ -198,7 +199,6 @@ public:
 
 protected:
 	using HTTPSendCallback = std::function<unique_ptr<HTTPResponse>(BaseRequest &)>;
-	using HTTPErrorCallback = std::function<HTTPException(const HTTPResponse &)>;
 
 	//! FileSystem extension points used by HTTP handle setup.
 	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
@@ -231,13 +231,11 @@ protected:
 	                                              const HTTPSendCallback &send_request);
 	unique_ptr<HTTPResponse> RunGetRequest(HTTPFileHandle &handle, const string &url, const HTTPHeaders &header_map,
 	                                       HTTPFSParams &http_params, const HTTPReadConfig &read_config,
-	                                       CachedFileDownload &download, const HTTPErrorCallback &get_error,
-	                                       const HTTPSendCallback &send_request);
+	                                       CachedFileDownload &download, const HTTPSendCallback &send_request);
 	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const string &url,
 	                                            const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                            const HTTPReadConfig &read_config, idx_t file_offset,
 	                                            data_ptr_t buffer_out, idx_t buffer_out_len,
-	                                            const HTTPErrorCallback &get_error,
 	                                            const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation

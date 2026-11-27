@@ -116,6 +116,8 @@ public:
 	static HTTPException GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
 	                                        const string &operation, const string &display_url,
 	                                        const string &details = "");
+	[[noreturn]] static void ThrowRequestError(const HTTPResponse &response, RequestType request_type,
+	                                           const string &display_url);
 
 	string GetName() const override;
 
