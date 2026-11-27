@@ -2223,8 +2223,9 @@ TEST_CASE("S3 error classification requires valid XML but accepts code-only erro
 }
 
 TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][shared_retry]") {
+	const bool body_redirect = GENERATE(false, true);
 	for (bool throw_redirect : {false, true}) {
-		CAPTURE(throw_redirect);
+		CAPTURE(throw_redirect, body_redirect);
 		HTTPFSUtil http_util;
 		HTTPFSParams params(http_util);
 		params.retries = 1;
@@ -2237,26 +2238,86 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 		::AESStateSSLFactory encryption_util;
 		S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::LIST_OBJECTS, {}, "", "", ""};
 		idx_t attempts = 0;
-		auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, [&](S3RequestData &request) {
+		auto request = [&](S3RequestData &request_data) {
 			attempts++;
 			if (attempts == 2) {
-				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::MovedPermanently_301);
-				response->headers.InsertIfAbsent("x-amz-bucket-region", "eu-west-1");
+				auto response = make_uniq<HTTPResponse>(body_redirect ? HTTPStatusCode::BadRequest_400
+				                                                      : HTTPStatusCode::MovedPermanently_301);
+				if (body_redirect) {
+					response->body =
+					    "<Error><Code>AuthorizationHeaderMalformed</Code><Region>eu-west-1</Region></Error>";
+				} else {
+					response->headers.InsertIfAbsent("x-amz-bucket-region", "eu-west-1");
+				}
 				if (throw_redirect) {
 					throw HTTPException(*response, "region correction");
 				}
 				return response;
 			}
 			if (attempts > 2) {
-				REQUIRE(request.auth_params.GetCredentials().region == "eu-west-1");
+				REQUIRE(request_data.auth_params.GetCredentials().region == "eu-west-1");
 			}
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
 			response->body = "<Error><Code>RequestTimeout</Code></Error>";
 			return response;
-		});
-		REQUIRE(attempts == 3);
-		REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+		};
+		if (throw_redirect) {
+			REQUIRE_THROWS_WITH(S3RequestExecutor::RunSession(encryption_util, session, spec, request),
+			                    Catch::Contains("region correction"));
+			REQUIRE(attempts == 2);
+		} else {
+			auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, request);
+			REQUIRE(attempts == 3);
+			REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+		}
+		CHECK(session.Capture().snapshot->Cast<S3RequestSnapshot>().auth_params.GetCredentials().region ==
+		      (throw_redirect ? "us-east-1" : "eu-west-1"));
 	}
+}
+
+TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[httpfs][s3][refresh][retry]") {
+	const bool throw_failure = GENERATE(false, true);
+	CAPTURE(throw_failure);
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureEndpointRefresh(db, con, "127.0.0.1:1", "127.0.0.1:1", "curl", true);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	ClientContextFileOpener opener(con.context->GetContext());
+	FileOpenerInfo info {S3TestHelper::S3_PATH};
+	auto session = S3RequestExecutor::CreateSession(opener, info.file, S3AuthResolver::Resolve(opener, info));
+	auto initial = session->Capture().snapshot;
+	::AESStateSSLFactory encryption_util;
+	S3RequestSpec spec {S3TestHelper::S3_PATH, S3RequestOperation::GET_OBJECT, {}, "", "", ""};
+	idx_t attempts = 0;
+	auto request = [&](S3RequestData &request_data) {
+		attempts++;
+		if (attempts > 1) {
+			CHECK(request_data.auth_params.GetCredentials().access_key_id == S3TestHelper::FRESH_KEY_ID);
+			return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		}
+		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
+		if (throw_failure) {
+			throw HTTPException(*response, "authentication failure");
+		}
+		return response;
+	};
+	if (throw_failure) {
+		REQUIRE_THROWS_WITH(S3RequestExecutor::RunSession(encryption_util, *session, spec, request),
+		                    Catch::Contains("authentication failure"));
+		CHECK(attempts == 1);
+		CHECK(session->Capture().snapshot == initial);
+		S3TestHelper::AssertNoRefresh(test_id);
+	} else {
+		auto result = S3RequestExecutor::RunSession(encryption_util, *session, spec, request);
+		CHECK(attempts == 2);
+		REQUIRE(result.response);
+		CHECK(result.response->status == HTTPStatusCode::OK_200);
+		CHECK(session->Capture().snapshot->Cast<S3RequestSnapshot>().credential_generation == 1);
+		S3TestHelper::AssertSingleRefresh(test_id);
+	}
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
 TEST_CASE("S3 malformed response cleanup does not require retry admission", "[httpfs][s3][retry][shared_retry]") {
