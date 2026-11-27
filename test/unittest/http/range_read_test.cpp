@@ -2,6 +2,8 @@
 
 #include "http/http_test_helper.hpp"
 #include "http/httpfs.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include <atomic>
@@ -47,7 +49,7 @@ TEST_CASE("HTTP file options select a named secret over path and bearer secrets"
 
 namespace {
 
-static void RunPersistentShortRead() {
+static void RunPersistentShortRead(bool metadata_probe) {
 	static constexpr idx_t READ_OFFSET = 113;
 	static constexpr idx_t READ_LENGTH = 1024;
 	const string expected_range = "bytes=113-1136";
@@ -57,6 +59,10 @@ static void RunPersistentShortRead() {
 	config.range.behavior = MockS3RangeBehavior::TRUNCATE_TRANSFER;
 	config.range.behavior_requests = 4;
 	config.range.truncated_bytes = 17;
+	if (metadata_probe) {
+		config.failures.transient_head_failures = 1;
+		config.failures.failure_is_request_timeout = false;
+	}
 	MockS3Server server(std::move(config));
 
 	DuckDB db(nullptr);
@@ -64,14 +70,20 @@ static void RunPersistentShortRead() {
 	HTTPTestHelper::Configure(db, con, 3);
 
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	ErrorData error;
+	try {
+		HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
 	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	INFO(outcome.error);
-	REQUIRE(outcome.failed);
-	REQUIRE_FALSE(outcome.internal_error);
-	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 4);
+	REQUIRE(error.HasError());
+	INFO(error.Message());
+	CHECK(error.Type() == ExceptionType::IO);
+	CHECK(StringUtil::Contains(error.RawMessage(), "error for HTTP GET to '" + server.HTTPPath() + "'"));
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 206, metadata_probe ? "bytes=0-1" : expected_range) == 4);
 }
 
 static void RunTransientShortRead() {
@@ -237,9 +249,62 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 
 } // namespace
 
+TEST_CASE("HTTP GET failures retain their responses and leave output buffers untouched", "[httpfs][errors][retry]") {
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(full_download);
+	MockS3ServerConfig config;
+	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
+	config.auth.stale_authorization = "Bearer rejected";
+	config.auth.stale_status = 503;
+	config.auth.stale_error_code = string(HTTPFSParams::MAX_BUFFERED_ERROR_BODY, 'x');
+	config.auth.response_headers = {
+	    {"X-Request-Id", "first"}, {"X-Request-Id", "second"}, {"ETag", "\"not-the-object\""}};
+	auto expected_body = "<Error><Code>" + config.auth.stale_error_code;
+	expected_body.resize(HTTPFSParams::MAX_BUFFERED_ERROR_BODY);
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &hfh = handle->Cast<HTTPFileHandle>();
+	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	auto read_config = hfh.GetReadConfig();
+	read_config.auto_fallback_to_full_download = false;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer rejected");
+	unique_ptr<HTTPResponse> response;
+	try {
+		if (full_download) {
+			auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
+			REQUIRE(download);
+			response = httpfs.GetRequest(hfh, server.HTTPPath(), headers, read_config, *download);
+			// Finalize the isolated download only to inspect its buffered bytes.
+			CHECK(download->Finalize(HTTPMetadataCacheEntry())->GetSize() == 0);
+		} else {
+			string buffer(4, '?');
+			response = httpfs.GetRangeRequest(hfh, server.HTTPPath(), headers, read_config, 0,
+			                                  data_ptr_cast(buffer.data()), buffer.size());
+			CHECK(buffer == "????");
+		}
+	} catch (std::exception &ex) {
+		FAIL(ErrorData(ex).RawMessage());
+	}
+	REQUIRE(response);
+	REQUIRE_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPStatusCode::ServiceUnavailable_503);
+	CHECK_FALSE(response->Success());
+	CHECK(response->body == expected_body);
+	CHECK(response->headers.GetHeaderValues("X-Request-Id") == vector<string> {"first", "second"});
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
 TEST_CASE("HTTP range reads reject truncated response bodies", "[httpfs][short-read]") {
 	SECTION("persistent transfer truncation exhausts retries") {
-		RunPersistentShortRead();
+		const bool metadata_probe = GENERATE(false, true);
+		CAPTURE(metadata_probe);
+		RunPersistentShortRead(metadata_probe);
 	}
 	SECTION("transient transfer truncation is replaced by a complete retry") {
 		RunTransientShortRead();
