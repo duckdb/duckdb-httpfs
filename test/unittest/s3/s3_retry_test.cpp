@@ -1117,6 +1117,14 @@ static void RunExhaustedListRetryTest(const string &client_implementation, int s
 	REQUIRE(result);
 	REQUIRE(result->HasError());
 	REQUIRE(StringUtil::Contains(result->GetError(), to_string(status)));
+	auto &error = result->GetErrorObject();
+	const string error_code = status == 503 ? "SlowDown" : "RequestTimeout";
+	INFO(error.RawMessage());
+	CHECK(error.Type() == ExceptionType::HTTP);
+	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error listing 's3://refresh-bucket/'"));
+	CHECK(StringUtil::Contains(error.RawMessage(), error_code));
+	CHECK(error.ExtraInfo().at("status_code") == to_string(status));
+	CHECK(StringUtil::Contains(error.ExtraInfo().at("response_body"), "<Code>" + error_code + "</Code>"));
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));

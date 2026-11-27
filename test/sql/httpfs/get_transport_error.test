@@ -1,5 +1,5 @@
 # name: test/sql/httpfs/get_transport_error.test
-# description: Failed full GETs retain IO classification and request context
+# description: Failed GETs retain IO classification and request context
 # group: [httpfs]
 
 require httpfs
@@ -45,3 +45,9 @@ statement error
 SELECT * FROM read_blob('s3://transport-errors/file.bin?s3_secret_access_key=private-parameter');
 ----
 <!REGEX>:.*private-parameter.*
+
+# Listing errors use the S3 path, not the HTTP endpoint.
+statement error
+SELECT * FROM glob('s3://transport-errors/*.bin');
+----
+<REGEX>:.*IO Error: .* error for HTTP GET to 's3://transport-errors'.*

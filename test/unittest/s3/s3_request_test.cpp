@@ -2177,10 +2177,16 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 	CHECK(error.ExtraInfo().at("response_body") == response.body);
 	CHECK(error.ExtraInfo().at("header_x-test-request-id") == "request-42");
 	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error reading 's3://bucket/key'"));
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden by test)"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "InvalidAccessKeyId: bad credentials"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Invalid Access Key: \"test-key\""));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Authentication Failure"));
 	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "hidden"));
+
+	response.reason.clear();
+	error = ErrorData(S3RequestUtil::GetError(auth_params, response, RequestType::GET_REQUEST, "reading", display_url));
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden)"));
+	CHECK(error.ExtraInfo().at("reason").empty());
 }
 
 TEST_CASE("S3 HTTP diagnostics stay within their provider", "[httpfs][s3][provider][error]") {
