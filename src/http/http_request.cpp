@@ -295,8 +295,9 @@ const char *HTTPFSUtil::GetRequestMethod(RequestType request_type) {
 HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
                                              const string &operation, const string &display_url,
                                              const string &details) {
+	const auto reason = response.reason.empty() ? GetStatusMessage(response.status) : response.reason;
 	return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
-	                     display_url, response.status, GetStatusMessage(response.status), details);
+	                     display_url, response.status, reason, details);
 }
 
 void HTTPFSUtil::ThrowRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url) {
