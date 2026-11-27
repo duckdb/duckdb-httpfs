@@ -705,54 +705,72 @@ static bool IsThrottledReceivedResponse(const S3RequestData &request_data, const
 	return HasThrottlingErrorCode(response);
 }
 
+bool S3RequestExecutor::RepairState::TryRepairRequest(const S3RequestData &request_data, const HTTPResponse &response,
+                                                      const RefreshCallback &refresh_auth_params,
+                                                      const SetRegionCallback &set_region) {
+	D_ASSERT(!response.HasRequestError());
+	// Refresh first, it may change the endpoint and invalidate this response's region hint.
+	if (!retried_auth_refresh && IsAuthRefreshStatus(response) && refresh_auth_params(request_data)) {
+		retried_auth_refresh = true;
+		return true;
+	}
+	string correct_region;
+	if (!retried_region && GetRegionRedirect(response, request_data.auth_params, correct_region).IsValid()) {
+		set_region(request_data, correct_region);
+		retried_region = true;
+		return true;
+	}
+	return false;
+}
+
+HTTPRetryDecision S3RequestExecutor::ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+                                                     const FreshConnectionCallback &fresh_connection,
+                                                     const ReceivedResponseCallback &response_callback) {
+	D_ASSERT(!response.HasRequestError());
+	// Preserve throttling's retry allowance and backoff even if another check also requests a retry.
+	const bool throttled = IsThrottledReceivedResponse(request_data, response);
+	string retry_after;
+	if (throttled && response.HasHeader("Retry-After")) {
+		retry_after = response.GetHeaderValue("Retry-After");
+	}
+	bool should_retry = throttled || ShouldRetryReceivedResponse(request_data, response);
+	if (response_callback &&
+	    response_callback(request_data, response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
+		D_ASSERT(fresh_connection);
+		// Discard the suspect connection even if the budget cannot admit another attempt.
+		fresh_connection(request_data);
+		should_retry = true;
+	}
+	if (!should_retry) {
+		return HTTPRetryDecision::Finish();
+	}
+	return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
+}
+
 S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequestSession &session,
                                        const S3RequestSpec &spec, const RequestCallback &request,
                                        const RefreshCallback &refresh_auth_params, const SetRegionCallback &set_region,
                                        const FreshConnectionCallback &fresh_connection,
                                        const ReceivedResponseCallback &response_callback) {
-	bool retried_auth_refresh = false;
-	bool retried_region = false;
+	// Allow one credential refresh and one region correction per operation.
+	RepairState repairs;
 	HTTPRetryBudget retry_budget(session.Capture().snapshot->Params());
 	S3RequestResult result {};
 	retry_budget.Run([&]() {
-		// Only bounded auth/region corrections bypass transient retry admission.
-		for (;;) {
-			auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
-			auto response = request(request_data);
-			auto received_response = response && !response->HasRequestError();
-			if (received_response && !retried_auth_refresh && IsAuthRefreshStatus(*response) &&
-			    refresh_auth_params(request_data)) {
-				retried_auth_refresh = true;
-				continue;
+		auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
+		auto response = request(request_data);
+		auto decision = HTTPRetryDecision::Finish();
+		if (response && !response->HasRequestError()) {
+			if (repairs.TryRepairRequest(request_data, *response, refresh_auth_params, set_region)) {
+				decision = HTTPRetryDecision::Correction();
+			} else {
+				decision = ProcessResponse(request_data, *response, fresh_connection, response_callback);
 			}
-			string correct_region;
-			if (received_response && !retried_region &&
-			    GetRegionRedirect(*response, request_data.auth_params, correct_region).IsValid()) {
-				set_region(request_data, correct_region);
-				retried_region = true;
-				continue;
-			}
-
-			const bool throttled = received_response && IsThrottledReceivedResponse(request_data, *response);
-			string retry_after;
-			if (throttled && response->HasHeader("Retry-After")) {
-				retry_after = response->GetHeaderValue("Retry-After");
-			}
-			bool should_retry =
-			    throttled || (received_response && ShouldRetryReceivedResponse(request_data, *response));
-			if (received_response && response_callback &&
-			    response_callback(request_data, *response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
-				D_ASSERT(fresh_connection);
-				fresh_connection(request_data);
-				should_retry = true;
-			}
-			result = {std::move(response), S3RequestContext {request_data.operation, std::move(request_data.captured),
-			                                                 std::move(request_data.display_url)}};
-			if (!should_retry) {
-				return HTTPRetryDecision::Finish();
-			}
-			return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
 		}
+		// Keep the last response if the budget refuses another send.
+		result = {std::move(response), S3RequestContext {request_data.operation, std::move(request_data.captured),
+		                                                 std::move(request_data.display_url)}};
+		return decision;
 	});
 	result.context.throttled_retries = retry_budget.ThrottledRetries();
 	return result;

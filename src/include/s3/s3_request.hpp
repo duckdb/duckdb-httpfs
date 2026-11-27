@@ -14,6 +14,7 @@ namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 class HTTPRetryBudget;
+class HTTPRetryDecision;
 class S3FileHandle;
 
 struct S3RefreshableHTTPParams {
@@ -221,6 +222,18 @@ private:
 	using RefreshCallback = std::function<bool(const S3RequestData &)>;
 	using SetRegionCallback = std::function<void(const S3RequestData &, const string &)>;
 
+	struct RepairState {
+		bool TryRepairRequest(const S3RequestData &request_data, const HTTPResponse &response,
+		                      const RefreshCallback &refresh_auth_params, const SetRegionCallback &set_region);
+
+	private:
+		bool retried_auth_refresh = false;
+		bool retried_region = false;
+	};
+
+	static HTTPRetryDecision ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+	                                         const FreshConnectionCallback &fresh_connection,
+	                                         const ReceivedResponseCallback &response_callback);
 	static S3RequestResult Run(EncryptionUtil &encryption_util, HTTPRequestSession &session, const S3RequestSpec &spec,
 	                           const RequestCallback &request, const RefreshCallback &refresh_auth_params,
 	                           const SetRegionCallback &set_region, const FreshConnectionCallback &fresh_connection,
