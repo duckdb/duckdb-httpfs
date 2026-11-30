@@ -2943,10 +2943,10 @@ TEST_CASE("S3 read failures retain their final request context", "[httpfs][s3][e
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
-TEST_CASE("S3 range failures honor fallback and redact URL credentials", "[httpfs][s3][errors]") {
+TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[httpfs][s3][errors]") {
 	const bool metadata_probe = GENERATE(false, true);
-	const bool fallback = GENERATE(false, true);
-	CAPTURE(metadata_probe, fallback);
+	const bool fallback_setting = GENERATE(false, true);
+	CAPTURE(metadata_probe, fallback_setting);
 	MockS3ServerConfig config;
 	config.auth.stale_key_id.clear();
 	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
@@ -2959,7 +2959,7 @@ TEST_CASE("S3 range failures honor fallback and redact URL credentials", "[httpf
 	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
 	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
 	S3TestHelper::RequireQueryOk(
-	    con, StringUtil::Format("SET auto_fallback_to_full_download=%s", fallback ? "true" : "false"));
+	    con, StringUtil::Format("SET auto_fallback_to_full_download=%s", fallback_setting ? "true" : "false"));
 	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
@@ -2968,15 +2968,12 @@ TEST_CASE("S3 range failures honor fallback and redact URL credentials", "[httpf
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		char buffer;
 		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
-		return buffer;
 	};
-	if (fallback) {
-		CHECK(read() == 'a');
-	} else {
-		auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
-		                                   S3TestHelper::S3_PATH);
-		REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::IO, Catch::Equals(expected)));
-	}
+	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
+	                                   S3TestHelper::S3_PATH);
+	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::IO, Catch::Equals(expected)));
+	// S3 must not turn an ignored range into a full-file GET.
+	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200, "") == 0);
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
