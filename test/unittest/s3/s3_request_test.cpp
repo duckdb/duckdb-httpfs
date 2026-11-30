@@ -2971,7 +2971,7 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 	};
 	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
 	                                   S3TestHelper::S3_PATH);
-	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::IO, Catch::Equals(expected)));
+	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::HTTP, Catch::Equals(expected)));
 	// S3 must not turn an ignored range into a full-file GET.
 	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200, "") == 0);
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
