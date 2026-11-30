@@ -337,7 +337,7 @@ void S3GlobResult::ScanPrefix() const {
 	}
 	if (!prefix.result->error && !prefix.reissued && prefix.result->listing.IsThrottledFailure()) {
 		// The request exhausted its retry budget while competing with the rest of its wave.
-		// Give it one sequential attempt with a fresh budget before failing the glob.
+		// Reissue the listing sequentially with a fresh retry budget before failing the glob.
 		prefix.reissued = true;
 		prefix.result.reset();
 		D_ASSERT(prefetched_count > 0);

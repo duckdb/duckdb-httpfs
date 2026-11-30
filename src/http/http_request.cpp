@@ -302,8 +302,8 @@ HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, Reque
 
 void HTTPFSUtil::ThrowRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url) {
 	D_ASSERT(response.HasRequestError());
+	// Request errors may contain plain text or a serialized exception.
 	const ErrorData error(response.GetRequestError());
-	// Decode legacy exceptions without propagating their type or metadata.
 	const auto &message = error.Type() == ExceptionType::INVALID ? response.GetRequestError() : error.RawMessage();
 	throw IOException("%s error for HTTP %s to '%s'", message, GetRequestMethod(request_type), display_url);
 }

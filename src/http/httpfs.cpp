@@ -417,7 +417,6 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 		}
 		ThrowIfReadConditionFailed(hfh, read_config, result);
 
-		// Request succeeded TODO: fix upstream that 206 is not considered success
 		if (res->Success() || res->status == HTTPStatusCode::PartialContent_206 ||
 		    res->status == HTTPStatusCode::Accepted_202) {
 			return true;
