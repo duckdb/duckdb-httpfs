@@ -2490,9 +2490,14 @@ TEST_CASE("S3 request errors preserve the HTTP method and display path", "[httpf
 	}
 
 	result.context.operation = S3RequestOperation::GET_OBJECT;
-	result.response->request_error = InvalidInputException("callback failure").what();
-	REQUIRE_THROWS_MATCHES(result.ThrowError(), std::exception,
-	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Equals("callback failure")));
+	for (auto type : {ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT}) {
+		CAPTURE(type);
+		result.response->request_error = Exception(type, "callback failure").what();
+		REQUIRE_THROWS_MATCHES(
+		    result.ThrowError(), std::exception,
+		    ExceptionMatches(ExceptionType::IO,
+		                     Catch::Equals("callback failure error for HTTP GET to 's3://bucket/key/'")));
+	}
 }
 
 TEST_CASE("S3 body requests expose their signed Content-Type to every transport",
