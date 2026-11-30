@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
@@ -908,10 +909,11 @@ static void RunDirectDeleteSuccessScenario(const string &client_implementation, 
 	REQUIRE(observations[0].status == status);
 }
 
-static void RunDirectDeleteErrorScenario(const string &client_implementation) {
+static void RunDirectDeleteErrorScenario(const string &client_implementation, bool disconnect = false) {
 	MockS3ServerConfig config;
 	config.auth.stale_key_id = "DELETE_ONLY_KEY";
 	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.failures.transient_delete_disconnects = disconnect ? 2 : 0;
 	config.http_response.object_delete_status = 404;
 	config.http_response.object_delete_body =
 	    "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>";
@@ -921,6 +923,8 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation) {
 	Connection con(db);
 	S3TestHelper::LoadExtension(db);
 	ConfigureDirectDelete(con, server, client_implementation);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=1");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	ErrorData error;
@@ -933,16 +937,25 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation) {
 		threw = true;
 	}
 	REQUIRE(threw);
-	REQUIRE(error.Type() == ExceptionType::HTTP);
-	REQUIRE(error.ExtraInfo().at("status_code") == "404");
-	REQUIRE(StringUtil::Contains(error.ExtraInfo().at("response_body"), "NoSuchKey"));
+	if (disconnect) {
+		REQUIRE(error.Type() == ExceptionType::IO);
+		CHECK(StringUtil::Contains(error.RawMessage(), "error for HTTP DELETE to 's3://refresh-bucket/object.bin'"));
+	} else {
+		REQUIRE(error.Type() == ExceptionType::HTTP);
+		REQUIRE(error.ExtraInfo().at("status_code") == "404");
+		REQUIRE(StringUtil::Contains(error.ExtraInfo().at("response_body"), "NoSuchKey"));
+	}
+	CHECK(StringUtil::Contains(error.RawMessage(), S3TestHelper::S3_PATH));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), server.Endpoint()));
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	REQUIRE(observations.size() == 1);
-	REQUIRE(observations[0].method == "DELETE");
-	REQUIRE(observations[0].status == 404);
+	REQUIRE(observations.size() == (disconnect ? 2 : 1));
+	for (const auto &observation : observations) {
+		REQUIRE(observation.method == "DELETE");
+		REQUIRE(observation.status == (disconnect ? 200 : 404));
+	}
 }
 
 static S3AuthParams ReadSecretAuthParams(Connection &con, KeyValueSecret &secret,
@@ -2446,10 +2459,40 @@ TEST_CASE("S3 request error context belongs to the final attempt", "[httpfs][s3]
 	      "published-region");
 	CHECK(result.context.GetAuthParams().GetCredentials().region == "request-region");
 	CHECK(result.context.display_url == "s3://bucket/key");
-	auto error = ErrorData(S3RequestUtil::GetRequestError(result.context, *result.response));
+	ErrorData error;
+	try {
+		result.ThrowError();
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	REQUIRE(error.HasError());
+	CHECK(error.Type() == ExceptionType::HTTP);
+	CHECK(error.ExtraInfo().at("status_code") == "400");
+	CHECK(error.ExtraInfo().at("response_body") == result.response->body);
 	CHECK(StringUtil::Contains(error.RawMessage(), "Provided region is: \"request-region\""));
 	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "published-region"));
 	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "hidden"));
+}
+
+TEST_CASE("S3 request errors preserve the HTTP method and display path", "[httpfs][s3][error]") {
+	S3RequestResult result {make_uniq<HTTPResponse>(HTTPStatusCode::INVALID), {}};
+	result.context.display_url = "s3://bucket/key/";
+	result.response->request_error = "connection failed";
+	for (const auto &entry :
+	     {pair<S3RequestOperation, string> {S3RequestOperation::LIST_OBJECTS,
+	                                        "connection failed error for HTTP GET to 's3://bucket/key'"},
+	      {S3RequestOperation::PUT_OBJECT, "connection failed error for HTTP PUT to 's3://bucket/key/'"},
+	      {S3RequestOperation::DELETE_OBJECT, "connection failed error for HTTP DELETE to 's3://bucket/key/'"},
+	      {S3RequestOperation::DELETE_OBJECTS, "connection failed error for HTTP POST to 's3://bucket/key/'"}}) {
+		result.context.operation = entry.first;
+		REQUIRE_THROWS_MATCHES(result.ThrowError(), std::exception,
+		                       ExceptionMatches(ExceptionType::IO, Catch::Equals(entry.second)));
+	}
+
+	result.context.operation = S3RequestOperation::GET_OBJECT;
+	result.response->request_error = InvalidInputException("callback failure").what();
+	REQUIRE_THROWS_MATCHES(result.ThrowError(), std::exception,
+	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Equals("callback failure")));
 }
 
 TEST_CASE("S3 body requests expose their signed Content-Type to every transport",
@@ -2945,6 +2988,9 @@ TEST_CASE("S3 single-object delete does not probe object metadata", "[httpfs][s3
 		DYNAMIC_SECTION(client_implementation << " preserves an actual DELETE 404") {
 			RunDirectDeleteErrorScenario(client_implementation);
 		}
+	}
+	SECTION("curl preserves an exhausted DELETE transport error") {
+		RunDirectDeleteErrorScenario("curl", true);
 	}
 }
 

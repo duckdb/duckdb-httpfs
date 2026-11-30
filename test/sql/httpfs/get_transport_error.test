@@ -1,5 +1,5 @@
 # name: test/sql/httpfs/get_transport_error.test
-# description: Failed GETs retain IO classification and request context
+# description: Failed HTTP requests retain IO classification and request context
 # group: [httpfs]
 
 require httpfs
@@ -51,3 +51,9 @@ statement error
 SELECT * FROM glob('s3://transport-errors/*.bin');
 ----
 <REGEX>:.*IO Error: .* error for HTTP GET to 's3://transport-errors'.*
+
+# Uploads report the S3 path and the HTTP method too.
+statement error
+COPY (SELECT 42 AS value) TO 's3://transport-errors/output.csv' (FORMAT CSV);
+----
+<REGEX>:.*IO Error: .* error for HTTP PUT to 's3://transport-errors/output.csv'.*
