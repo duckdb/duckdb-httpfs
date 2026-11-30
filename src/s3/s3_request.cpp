@@ -909,6 +909,19 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendHandleRequest(S3FileHandle &s3_h
 	return S3RequestExecutor::SendSessionRequest(*s3_handle.request_session, request_data, request);
 }
 
+void S3RequestResult::ThrowError() const {
+	D_ASSERT(response);
+	if (response->HasRequestError()) {
+		auto &operation_info = S3RequestUtil::GetOperationInfo(context.operation);
+		auto display_url = context.display_url;
+		if (context.operation == S3RequestOperation::LIST_OBJECTS) {
+			StringUtil::RTrim(display_url, "/");
+		}
+		HTTPFSUtil::ThrowRequestError(*response, operation_info.request_type, display_url);
+	}
+	throw S3RequestUtil::GetRequestError(context, *response);
+}
+
 HTTPException S3RequestUtil::GetRequestError(const S3RequestData &request_data, const HTTPResponse &response) {
 	auto &operation_info = GetOperationInfo(request_data.operation);
 	return S3RequestUtil::GetError(request_data.auth_params, response, operation_info.request_type,
@@ -1049,7 +1062,7 @@ static void ThrowIfReadError(const HTTPFileHandle &handle, const HTTPReadConfig 
 		if (RangeRequestNotSupportedException::IsError(response)) {
 			return;
 		}
-		HTTPFSUtil::ThrowRequestError(response, RequestType::GET_REQUEST, result.context.display_url);
+		result.ThrowError();
 	}
 	if (static_cast<int>(response.status) < 400) {
 		return;
@@ -1064,7 +1077,7 @@ static void ThrowIfReadError(const HTTPFileHandle &handle, const HTTPReadConfig 
 		return;
 	}
 	// Another request may have updated the session since this attempt was sent.
-	throw S3RequestUtil::GetRequestError(result.context, response);
+	result.ThrowError();
 }
 
 unique_ptr<HTTPResponse> S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
@@ -1126,6 +1139,7 @@ S3RequestResult S3FileSystem::DeleteRequest(HTTPRequestSession &session, S3Reque
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunDeleteRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
+			    request.try_request = true;
 			    return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		    });
 	    });

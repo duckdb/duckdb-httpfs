@@ -13,10 +13,7 @@
 namespace duckdb {
 
 class HTTPRequestSession;
-class HTTPException;
 class S3FileSystem;
-struct HTTPResponse;
-struct S3RequestContext;
 struct S3RequestQuery;
 struct S3RequestResult;
 enum class S3RequestOperation : uint8_t;
@@ -154,7 +151,6 @@ private:
 
 	//! Request diagnostics.
 	string GetDisplayPath() const;
-	static HTTPException GetStatusError(const HTTPResponse &response, const S3RequestContext &request_context);
 
 private:
 	//! Immutable upload context.

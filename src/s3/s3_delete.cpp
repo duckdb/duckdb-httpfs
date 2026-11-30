@@ -93,12 +93,9 @@ void S3FileSystem::RemoveFile(const string &path, optional_ptr<FileOpener> opene
 	auto session = S3RequestExecutor::CreateSession(opener, info.file, auth_params);
 	auto request_result = DeleteRequest(*session, S3RequestOperation::DELETE_OBJECT, path, {});
 	auto &res = request_result.response;
-	if (res->HasRequestError()) {
-		throw IOException("S3 delete request for \"%s\" could not be completed: %s", request_result.context.display_url,
-		                  res->GetRequestError());
-	}
-	if (res->status != HTTPStatusCode::OK_200 && res->status != HTTPStatusCode::NoContent_204) {
-		throw S3RequestUtil::GetRequestError(request_result.context, *res);
+	if (res->HasRequestError() ||
+	    (res->status != HTTPStatusCode::OK_200 && res->status != HTTPStatusCode::NoContent_204)) {
+		request_result.ThrowError();
 	}
 }
 
@@ -353,12 +350,8 @@ void S3FileSystem::RemoveFiles(const vector<string> &paths, optional_ptr<FileOpe
 			auto &res = request_result.response;
 			auto &request_context = request_result.context;
 
-			if (res->HasRequestError()) {
-				throw IOException("S3 bulk delete request for \"%s\" could not be completed: %s",
-				                  request_context.display_url, res->GetRequestError());
-			}
-			if (res->status != HTTPStatusCode::OK_200) {
-				throw S3RequestUtil::GetRequestError(request_context, *res);
+			if (res->HasRequestError() || res->status != HTTPStatusCode::OK_200) {
+				request_result.ThrowError();
 			}
 
 			S3DeleteObjectsResult delete_result;

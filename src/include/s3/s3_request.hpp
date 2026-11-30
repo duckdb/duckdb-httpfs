@@ -132,6 +132,9 @@ struct S3RequestContext {
 struct S3RequestResult {
 	unique_ptr<HTTPResponse> response;
 	S3RequestContext context;
+
+	//! Report a response the caller has already rejected.
+	[[noreturn]] void ThrowError() const;
 };
 
 struct S3RequestSpec {
