@@ -302,13 +302,10 @@ HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, Reque
 
 void HTTPFSUtil::ThrowRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url) {
 	D_ASSERT(response.HasRequestError());
-	ErrorData error(response.GetRequestError());
-	// Preserve captured exceptions, but give plain client diagnostics an IO error type and request context.
-	if (error.Type() != ExceptionType::INVALID) {
-		error.Throw();
-	}
-	throw IOException("%s error for HTTP %s to '%s'", response.GetRequestError(), GetRequestMethod(request_type),
-	                  display_url);
+	const ErrorData error(response.GetRequestError());
+	// Decode legacy exceptions without propagating their type or metadata.
+	const auto &message = error.Type() == ExceptionType::INVALID ? response.GetRequestError() : error.RawMessage();
+	throw IOException("%s error for HTTP %s to '%s'", message, GetRequestMethod(request_type), display_url);
 }
 
 HTTPException HTTPFileSystem::GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
