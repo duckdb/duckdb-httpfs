@@ -1059,7 +1059,7 @@ static void ThrowIfReadError(const HTTPFileHandle &handle, const HTTPReadConfig 
 	auto &response = *result.response;
 	if (response.HasRequestError()) {
 		// Leave the range-fallback decision to the common read path.
-		if (RangeRequestNotSupportedException::IsError(response)) {
+		if (read_config.auto_fallback_to_full_download && RangeRequestNotSupportedException::IsError(response)) {
 			return;
 		}
 		result.ThrowError();
