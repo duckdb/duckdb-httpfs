@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "http/http_test_helper.hpp"
 #include "http/httpfs_client.hpp"
@@ -66,7 +67,8 @@ TEST_CASE("Curl cancels stalled transfers without retaining the caller", "[httpf
 	// Always unblock the server and join the client before assertions can unwind the fixture.
 	server.ReleaseMultipartInitialization();
 	server.ReleaseFullGet();
-	CHECK_THROWS_AS(result.get(), InterruptException);
+	CHECK_THROWS_MATCHES(result.get(), std::exception,
+	                     ExceptionMatches(ExceptionType::INTERRUPT, Catch::Matchers::Contains("")));
 	CHECK(started);
 	CHECK(completed == std::future_status::ready);
 	CHECK(client.get() == original_client);
