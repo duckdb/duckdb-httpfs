@@ -1053,35 +1053,15 @@ unique_ptr<HTTPResponse> S3FileSystem::HeadRequest(FileHandle &handle, const str
 	    .response;
 }
 
-static void ThrowIfReadError(const HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-                             const S3RequestResult &result) {
-	D_ASSERT(result.response);
-	auto &response = *result.response;
-	if (response.HasRequestError()) {
-		// Leave the range-fallback decision to the common read path.
-		if (read_config.auto_fallback_to_full_download && RangeRequestNotSupportedException::IsError(response)) {
-			return;
-		}
-		result.ThrowError();
-	}
-	if (static_cast<int>(response.status) < 400) {
-		return;
-	}
-	// Leave conditional reads and missing-file handling to the common read/open path.
-	if (response.status == HTTPStatusCode::PreconditionFailed_412 &&
-	    read_config.condition.type != HTTPReadConditionType::NONE) {
-		return;
-	}
-	if (response.status == HTTPStatusCode::NotFound_404 && !handle.initialized &&
-	    handle.flags.ReturnNullIfNotExists()) {
-		return;
-	}
-	// Another request may have updated the session since this attempt was sent.
-	result.ThrowError();
+void S3FileSystem::ThrowReadError(FileHandle &, HTTPReadResult result) {
+	S3RequestResult request_result {
+	    std::move(result.response),
+	    {S3RequestOperation::GET_OBJECT, std::move(result.captured), std::move(result.display_url)}};
+	request_result.ThrowError();
 }
 
-unique_ptr<HTTPResponse> S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                                  const HTTPReadConfig &read_config, CachedFileDownload &download) {
+HTTPReadResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+                                        const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
@@ -1092,13 +1072,12 @@ unique_ptr<HTTPResponse> S3FileSystem::GetRequest(FileHandle &handle, string s3_
 			                     return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
 		                     });
 	});
-	ThrowIfReadError(s3_handle, read_config, result);
-	return std::move(result.response);
+	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
 }
 
-unique_ptr<HTTPResponse> S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                                       const HTTPReadConfig &read_config, idx_t file_offset,
-                                                       data_ptr_t buffer_out, idx_t buffer_out_len) {
+HTTPReadResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+                                             const HTTPReadConfig &read_config, idx_t file_offset,
+                                             data_ptr_t buffer_out, idx_t buffer_out_len) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
@@ -1109,8 +1088,7 @@ unique_ptr<HTTPResponse> S3FileSystem::GetRangeRequest(FileHandle &handle, strin
 			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
 		                          });
 	});
-	ThrowIfReadError(s3_handle, read_config, result);
-	return std::move(result.response);
+	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
 }
 
 unique_ptr<HTTPResponse> S3FileSystem::DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {

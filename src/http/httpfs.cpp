@@ -403,18 +403,19 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
                                      idx_t buffer_out_len) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 
-	auto res = GetRangeRequest(handle, url, header_map, read_config, file_offset, buffer_out, buffer_out_len);
+	auto result = GetRangeRequest(handle, url, header_map, read_config, file_offset, buffer_out, buffer_out_len);
+	auto &res = result.response;
 
 	if (res) {
-		ThrowIfReadConditionFailed(hfh, read_config, *res);
 		// Request failed and we have a request error
 		if (res->HasRequestError()) {
 			// Special case: we can do a retry with a full file download
 			if (RangeRequestNotSupportedException::IsError(*res) && read_config.auto_fallback_to_full_download) {
 				return false;
 			}
-			HTTPFSUtil::ThrowRequestError(*res, RequestType::GET_REQUEST, url);
+			ThrowReadError(handle, std::move(result));
 		}
+		ThrowIfReadConditionFailed(hfh, read_config, result);
 
 		// Request succeeded TODO: fix upstream that 206 is not considered success
 		if (res->Success() || res->status == HTTPStatusCode::PartialContent_206 ||
@@ -422,9 +423,10 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 			return true;
 		}
 
-		throw GetHTTPError(handle, *res, RequestType::GET_REQUEST, url);
+		ThrowReadError(handle, std::move(result));
 	}
-	throw IOException("Unknown error for HTTP %s to '%s'", EnumUtil::ToString(RequestType::GET_REQUEST), url);
+	throw IOException("Unknown error for HTTP %s to '%s'", EnumUtil::ToString(RequestType::GET_REQUEST),
+	                  result.display_url);
 }
 
 bool HTTPFileSystem::ReadAt(FileHandle &handle, data_ptr_t buffer, idx_t read_size, idx_t location,
@@ -690,18 +692,19 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 			continue;
 		}
 		const auto request_time = Timestamp::GetCurrentTimestamp();
-		auto full_download_result = GetRequest(hfh, hfh.path, {}, read_config, *download);
-		ThrowIfReadConditionFailed(hfh, read_config, *full_download_result);
+		auto result = GetRequest(hfh, hfh.path, {}, read_config, *download);
+		auto &full_download_result = result.response;
 		if (full_download_result->HasRequestError()) {
-			HTTPFSUtil::ThrowRequestError(*full_download_result, RequestType::GET_REQUEST, hfh.path);
+			ThrowReadError(hfh, std::move(result));
 		}
+		ThrowIfReadConditionFailed(hfh, read_config, result);
 		if (!hfh.initialized && hfh.flags.ReturnNullIfNotExists() &&
 		    full_download_result->status == HTTPStatusCode::NotFound_404) {
 			hfh.file_not_found = true;
 			return nullptr;
 		}
 		if (full_download_result->status != HTTPStatusCode::OK_200) {
-			throw GetHTTPError(hfh, *full_download_result, RequestType::GET_REQUEST, hfh.path);
+			ThrowReadError(hfh, std::move(result));
 		}
 		auto metadata = hfh.ReadFileInfo(*full_download_result, request_time, Timestamp::GetCurrentTimestamp());
 		// A successful conditional or version-selected GET also identifies bytes when a response header is absent.
@@ -1022,15 +1025,16 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
                                                                 timestamp_t &response_time) {
 	auto config = BuildReadConfig();
 	request_time = Timestamp::GetCurrentTimestamp();
-	auto response = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
+	auto result = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
+	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
 	// A failed transfer can retain a successful status, do not accept its metadata or issue another HEAD.
 	if (response->HasRequestError()) {
 		if (RangeRequestNotSupportedException::IsError(*response) && config.auto_fallback_to_full_download) {
 			force_full_download = true;
-			return response;
+			return std::move(response);
 		}
-		HTTPFSUtil::ThrowRequestError(*response, RequestType::GET_REQUEST, path);
+		hfs.ThrowReadError(*this, std::move(result));
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 &&
 	    !HTTPFileInfoParser::TryParseContentRange(response->headers).IsValid()) {
@@ -1046,17 +1050,17 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 		throw IOException("Unable to determine the size of \"%s\": the HEAD request failed with %d, and the ranged GET "
 		                  "used instead did not expose Content-Range (a browser hides it unless the server's CORS "
 		                  "rules expose it)",
-		                  path, static_cast<int>(head_response->status));
+		                  result.display_url, static_cast<int>(head_response->status));
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 || response->status == HTTPStatusCode::Accepted_202 ||
 	    response->status == HTTPStatusCode::OK_200) {
-		return response;
+		return std::move(response);
 	}
 	if (flags.ReturnNullIfNotExists() && response->status == HTTPStatusCode::NotFound_404) {
 		file_not_found = true;
 		return nullptr;
 	}
-	throw hfs.GetHTTPError(*this, *response, RequestType::GET_REQUEST, path);
+	hfs.ThrowReadError(*this, std::move(result));
 }
 
 HTTPMetadataCacheEntry HTTPFileHandle::ReadFileInfo(const HTTPResponse &response, timestamp_t request_time,

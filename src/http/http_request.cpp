@@ -318,6 +318,14 @@ HTTPException HTTPFileSystem::GetHTTPError(FileHandle &, const HTTPResponse &res
 	return HTTPFSUtil::GetHTTPStatusError(response, request_type, "on", url, details);
 }
 
+void HTTPFileSystem::ThrowReadError(FileHandle &handle, HTTPReadResult result) {
+	D_ASSERT(result.response);
+	if (result.response->HasRequestError()) {
+		HTTPFSUtil::ThrowRequestError(*result.response, RequestType::GET_REQUEST, result.display_url);
+	}
+	throw GetHTTPError(handle, *result.response, RequestType::GET_REQUEST, result.display_url);
+}
+
 void HTTPFileSystem::ValidateResponseVersion(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
                                              const HTTPResponse &response) {
 	if (!read_config.validate_etag || read_config.etag.empty() || !response.HasHeader("ETag")) {
@@ -360,7 +368,8 @@ void HTTPFileSystem::ValidateCachedFile(HTTPFileHandle &hfh, const HTTPReadConfi
 }
 
 void HTTPFileSystem::ThrowIfReadConditionFailed(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
-                                                const HTTPResponse &response) {
+                                                const HTTPReadResult &result) {
+	auto &response = *result.response;
 	if (response.status != HTTPStatusCode::PreconditionFailed_412 ||
 	    read_config.condition.type == HTTPReadConditionType::NONE) {
 		return;
@@ -368,27 +377,29 @@ void HTTPFileSystem::ThrowIfReadConditionFailed(HTTPFileHandle &hfh, const HTTPR
 	EraseGlobalCacheEntry(hfh.path);
 	auto kind = read_config.condition.type == HTTPReadConditionType::ETAG ? "ETag" : "Object version";
 	throw HTTPException(response, "%s on reading file \"%s\" changed after it was opened: the server rejected %s", kind,
-	                    hfh.path, read_config.condition.value);
+	                    result.display_url, read_config.condition.value);
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-                                                    const HTTPReadConfig &read_config, CachedFileDownload &download) {
+HTTPReadResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+                                          const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	return RunGetRequest(hfh, url, session_request.headers, *session_request.params, read_config, download,
-	                     [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	auto response = RunGetRequest(hfh, url, session_request.headers, *session_request.params, read_config, download,
+	                              [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	return {std::move(response), std::move(captured), std::move(url)};
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-                                                         const HTTPReadConfig &read_config, idx_t file_offset,
-                                                         data_ptr_t buffer_out, idx_t buffer_out_len) {
+HTTPReadResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+                                               const HTTPReadConfig &read_config, idx_t file_offset,
+                                               data_ptr_t buffer_out, idx_t buffer_out_len) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	return RunGetRangeRequest(hfh, url, session_request.headers, *session_request.params, read_config, file_offset,
-	                          buffer_out, buffer_out_len,
-	                          [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	auto response = RunGetRangeRequest(hfh, url, session_request.headers, *session_request.params, read_config,
+	                                   file_offset, buffer_out, buffer_out_len,
+	                                   [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	return {std::move(response), std::move(captured), std::move(url)};
 }
 
 } // namespace duckdb

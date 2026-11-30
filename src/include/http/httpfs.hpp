@@ -32,6 +32,14 @@ struct HTTPReadConfig {
 	bool auto_fallback_to_full_download = false;
 };
 
+struct HTTPReadResult {
+	unique_ptr<HTTPResponse> response;
+	//! Snapshot used by the final request attempt.
+	CapturedHTTPRequestSnapshot captured;
+	//! Provider-selected path for diagnostics.
+	string display_url;
+};
+
 class RangeRequestNotSupportedException {
 public:
 	//! Use Throw because DuckDB cannot catch this type when it is thrown directly
@@ -182,16 +190,18 @@ public:
 	optional_ptr<HTTPMetadataCache> GetGlobalCache();
 	virtual HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
 	                                   const string &url);
+	//! Report a read response the caller has already rejected.
+	[[noreturn]] virtual void ThrowReadError(FileHandle &handle, HTTPReadResult result);
 
 	//! HTTP request overrides
 	virtual unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
 	//! GET exactly buffer_out_len bytes from the URL
-	virtual unique_ptr<HTTPResponse> GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-	                                                 const HTTPReadConfig &read_config, idx_t file_offset,
-	                                                 data_ptr_t buffer_out, idx_t buffer_out_len);
+	virtual HTTPReadResult GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+	                                       const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
+	                                       idx_t buffer_out_len);
 	//! GET the complete file without a range
-	virtual unique_ptr<HTTPResponse> GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-	                                            const HTTPReadConfig &read_config, CachedFileDownload &download);
+	virtual HTTPReadResult GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+	                                  const HTTPReadConfig &read_config, CachedFileDownload &download);
 	virtual unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
 	//! Fully download a file, or wait for an in-progress download of the same path
 	unique_ptr<CachedFileHandle> FullDownload(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
@@ -246,7 +256,7 @@ protected:
 private:
 	void ValidateCachedFile(HTTPFileHandle &handle, const HTTPReadConfig &read_config, const CachedFileHandle &cached);
 	void ThrowIfReadConditionFailed(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                                const HTTPResponse &response);
+	                                const HTTPReadResult &result);
 
 private:
 	//! Global metadata cache

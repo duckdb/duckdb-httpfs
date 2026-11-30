@@ -116,11 +116,11 @@ public:
 
 	//! HTTP request overrides.
 	unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
-	unique_ptr<HTTPResponse> GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-	                                    const HTTPReadConfig &read_config, CachedFileDownload &download) override;
-	unique_ptr<HTTPResponse> GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-	                                         const HTTPReadConfig &read_config, idx_t file_offset,
-	                                         data_ptr_t buffer_out, idx_t buffer_out_len) override;
+	HTTPReadResult GetRequest(FileHandle &handle, string url, HTTPHeaders header_map, const HTTPReadConfig &read_config,
+	                          CachedFileDownload &download) override;
+	HTTPReadResult GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+	                               const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
+	                               idx_t buffer_out_len) override;
 	S3RequestResult PostRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
 	                            string &buffer_out, const_data_ptr_t buffer_in, idx_t buffer_in_len,
 	                            const S3RequestQuery &query = S3RequestQuery());
@@ -132,6 +132,7 @@ public:
 	unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
 	HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
 	                           const string &url) override;
+	[[noreturn]] void ThrowReadError(FileHandle &handle, HTTPReadResult result) override;
 
 	//! Database services used by S3 requests and uploads.
 	EncryptionUtil &GetEncryptionUtil();
