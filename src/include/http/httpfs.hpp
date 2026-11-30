@@ -46,7 +46,8 @@ public:
 	explicit RangeRequestNotSupportedException() = delete;
 
 public:
-	static void Throw();
+	[[noreturn]] static void Throw();
+	[[noreturn]] static void Throw(const string &display_url);
 	static bool IsError(const HTTPResponse &response);
 
 public:

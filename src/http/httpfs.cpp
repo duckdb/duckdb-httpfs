@@ -36,6 +36,10 @@ void RangeRequestNotSupportedException::Throw() {
 	throw HTTPException(MESSAGE);
 }
 
+void RangeRequestNotSupportedException::Throw(const string &display_url) {
+	throw HTTPException(Exception::ConstructMessage("%s error for HTTP GET to '%s'", MESSAGE, display_url));
+}
+
 HTTPUtil &HTTPFSUtil::GetHTTPUtil(optional_ptr<FileOpener> opener) {
 	if (opener) {
 		return opener->GetHTTPUtil();
@@ -410,8 +414,11 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 		// Request failed and we have a request error
 		if (res->HasRequestError()) {
 			// Special case: we can do a retry with a full file download
-			if (RangeRequestNotSupportedException::IsError(*res) && read_config.auto_fallback_to_full_download) {
-				return false;
+			if (RangeRequestNotSupportedException::IsError(*res)) {
+				if (read_config.auto_fallback_to_full_download) {
+					return false;
+				}
+				RangeRequestNotSupportedException::Throw(result.display_url);
 			}
 			ThrowReadError(handle, std::move(result));
 		}
@@ -1029,9 +1036,12 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 	response_time = Timestamp::GetCurrentTimestamp();
 	// A failed transfer can retain a successful status, do not accept its metadata or issue another HEAD.
 	if (response->HasRequestError()) {
-		if (RangeRequestNotSupportedException::IsError(*response) && config.auto_fallback_to_full_download) {
-			force_full_download = true;
-			return std::move(response);
+		if (RangeRequestNotSupportedException::IsError(*response)) {
+			if (config.auto_fallback_to_full_download) {
+				force_full_download = true;
+				return std::move(response);
+			}
+			RangeRequestNotSupportedException::Throw(result.display_url);
 		}
 		hfs.ThrowReadError(*this, std::move(result));
 	}
