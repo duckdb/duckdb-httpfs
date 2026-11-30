@@ -2893,9 +2893,60 @@ TEST_CASE("S3 GET missing-file responses honor the open flags", "[httpfs][s3][er
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
-TEST_CASE("S3 range failures redact URL credentials when fallback is disabled", "[httpfs][s3][errors]") {
+TEST_CASE("S3 read failures retain their final request context", "[httpfs][s3][errors][request-session]") {
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(full_download);
+	MockS3ServerConfig config;
+	config.auth.stale_key_id.clear();
+	config.failures.transient_get_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &hfh = handle->Cast<HTTPFileHandle>();
+	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	HTTPReadResult result;
+	if (full_download) {
+		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
+		REQUIRE(download);
+		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
+	} else {
+		char buffer;
+		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+	}
+	REQUIRE(result.response);
+	REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+	auto expected_body = result.response->body;
+	string previous_region;
+	REQUIRE(S3RequestExecutor::SetSessionRegion(*hfh.request_session, "published-region", previous_region));
+	ErrorData error;
+	try {
+		httpfs.ThrowReadError(hfh, std::move(result));
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	REQUIRE(error.HasError());
+	REQUIRE(error.Type() == ExceptionType::HTTP);
+	CHECK(error.ExtraInfo().at("status_code") == "400");
+	CHECK(error.ExtraInfo().at("response_body") == expected_body);
+	CHECK(StringUtil::Contains(error.RawMessage(), "Provided region is: \"us-east-1\""));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "published-region"));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "private-parameter"));
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
+TEST_CASE("S3 range failures honor fallback and redact URL credentials", "[httpfs][s3][errors]") {
 	const bool metadata_probe = GENERATE(false, true);
-	CAPTURE(metadata_probe);
+	const bool fallback = GENERATE(false, true);
+	CAPTURE(metadata_probe, fallback);
 	MockS3ServerConfig config;
 	config.auth.stale_key_id.clear();
 	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
@@ -2907,7 +2958,8 @@ TEST_CASE("S3 range failures redact URL credentials when fallback is disabled", 
 	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
 	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
 	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
-	S3TestHelper::RequireQueryOk(con, "SET auto_fallback_to_full_download=false");
+	S3TestHelper::RequireQueryOk(
+	    con, StringUtil::Format("SET auto_fallback_to_full_download=%s", fallback ? "true" : "false"));
 	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
@@ -2916,10 +2968,15 @@ TEST_CASE("S3 range failures redact URL credentials when fallback is disabled", 
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		char buffer;
 		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+		return buffer;
 	};
-	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
-	                                   S3TestHelper::S3_PATH);
-	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::IO, Catch::Equals(expected)));
+	if (fallback) {
+		CHECK(read() == 'a');
+	} else {
+		auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
+		                                   S3TestHelper::S3_PATH);
+		REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::IO, Catch::Equals(expected)));
+	}
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
