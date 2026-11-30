@@ -11,6 +11,34 @@
 
 namespace duckdb {
 
+TEST_CASE("HTTP POST deadlines retain the interrupt error on both transports", "[httpfs][cancellation]") {
+	for (const bool use_curl : {false, true}) {
+		for (const bool try_request : {false, true}) {
+			INFO("curl=" << use_curl << ", try_request=" << try_request);
+			MockS3ServerConfig config;
+			config.upload.block_initialization = true;
+			MockS3Server server(std::move(config));
+			unique_ptr<HTTPFSUtil> http = use_curl ? make_uniq<HTTPFSCurlUtil>() : make_uniq<HTTPFSUtil>();
+			HTTPFSParams params(*http);
+			params.timeout = 30;
+			auto client = http->InitializeClient(params, "http://" + server.Endpoint());
+			auto result = std::async(std::launch::async, [&]() {
+				PostRequestInfo request(server.HTTPPath() + "?uploads", HTTPHeaders(), params, nullptr, 0);
+				request.deadline = NumericCast<idx_t>(TimePoint::GetTickMs()) + 500;
+				request.try_request = try_request;
+				return http->Request(request, client);
+			});
+			const auto started = server.WaitForMultipartInitialization();
+			const auto completed = result.wait_for(std::chrono::seconds(3));
+			server.ReleaseMultipartInitialization();
+			CHECK_THROWS_MATCHES(result.get(), std::exception,
+			                     ExceptionMatches(ExceptionType::INTERRUPT, Catch::Matchers::Contains("")));
+			CHECK(started);
+			CHECK(completed == std::future_status::ready);
+		}
+	}
+}
+
 TEST_CASE("Curl cancels stalled transfers without retaining the caller", "[httpfs][cancellation]") {
 	bool before_headers = true;
 	bool deadline = false;
