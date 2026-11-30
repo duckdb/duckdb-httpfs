@@ -86,25 +86,25 @@ const string &S3RequestQuery::CanonicalQuery() const {
 const S3RequestOperationInfo &S3RequestUtil::GetOperationInfo(S3RequestOperation operation) {
 	static const array<S3RequestOperationInfo, 10> OPERATION_INFO = {
 	    S3RequestOperationInfo {RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, "checking", true,
-		                        S3ThrottleRetry::BY_STATUS, false, false, true},
+	                            S3ThrottleRetry::BY_STATUS, false, false, true},
 	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::OBJECT, "reading", true,
-		                        S3ThrottleRetry::BY_STATUS, false, false, true},
+	                            S3ThrottleRetry::BY_STATUS, false, false, true},
 	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true,
-		                        S3ThrottleRetry::BY_STATUS, false, true, true},
+	                            S3ThrottleRetry::BY_STATUS, false, true, true},
 	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "deleting", true,
-		                        S3ThrottleRetry::BY_STATUS, false, false, false},
+	                            S3ThrottleRetry::BY_STATUS, false, false, false},
 	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::BUCKET, "listing", true,
-		                        S3ThrottleRetry::BY_STATUS, false, false, false},
+	                            S3ThrottleRetry::BY_STATUS, false, false, false},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::BUCKET, "bulk-deleting from", false,
-		                        S3ThrottleRetry::BY_STATUS, false, false, false},
+	                            S3ThrottleRetry::BY_STATUS, false, false, false},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "initializing multipart upload for",
-		                        false, S3ThrottleRetry::BY_ERROR_CODE, false, true, true},
+	                            false, S3ThrottleRetry::BY_ERROR_CODE, false, true, true},
 	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true,
-		                        S3ThrottleRetry::BY_STATUS, false, false, true},
+	                            S3ThrottleRetry::BY_STATUS, false, false, true},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "completing multipart upload for",
-		                        false, S3ThrottleRetry::BY_STATUS, true, false, true},
+	                            false, S3ThrottleRetry::BY_STATUS, true, false, true},
 	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "aborting multipart upload for",
-		                        true, S3ThrottleRetry::BY_STATUS, false, false, false}};
+	                            true, S3ThrottleRetry::BY_STATUS, false, false, false}};
 	auto index = static_cast<idx_t>(operation);
 	if (index >= OPERATION_INFO.size()) {
 		throw InternalException("Unknown S3 request operation");
@@ -180,9 +180,9 @@ public:
 	      payload_hash(std::move(payload_hash_p)), content_type(std::move(content_type_p)),
 	      content_md5(std::move(content_md5_p)),
 	      use_sse_kms(!auth_params.GetRequestOptions().kms_key_id.empty() &&
-		              S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
+	                  S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
 	      use_sse_customer(auth_params.GetRequestOptions().sse_customer_key.has_value() &&
-		                   S3RequestUtil::GetOperationInfo(operation_p).uses_sse_customer_headers),
+	                       S3RequestUtil::GetOperationInfo(operation_p).uses_sse_customer_headers),
 	      headers(headers_p) {
 	}
 
@@ -982,7 +982,7 @@ S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3Request
 		    result.clear();
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunPostRequest(request_data.http_url, request_data.headers, params, result, buffer_in, buffer_in_len,
-			                      [&](BaseRequest &request) {
+		                          [&](BaseRequest &request) {
 			                          request.try_request = true;
 			                          return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		                          });
@@ -1002,7 +1002,7 @@ S3RequestResult S3FileSystem::PutRequest(HTTPRequestSession &session, S3RequestO
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunPutRequest(request_data.http_url, request_data.headers, params, buffer_in, buffer_in_len,
-			                     content_type, [&](BaseRequest &request) {
+		                         content_type, [&](BaseRequest &request) {
 			                         request.try_request = true;
 			                         return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		                         });
@@ -1120,7 +1120,7 @@ unique_ptr<HTTPResponse> S3FileSystem::DeleteRequest(FileHandle &handle, const s
 	                                    [&](S3RequestData &request_data) {
 		                                    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		                                    return RunDeleteRequest(request_data.http_url, request_data.headers, params,
-											                        [&](BaseRequest &request) {
+		                                                            [&](BaseRequest &request) {
 			                                                            return S3RequestExecutor::SendHandleRequest(
 			                                                                s3_handle, request_data, request);
 		                                                            });
