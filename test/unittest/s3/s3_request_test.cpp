@@ -227,7 +227,7 @@ CREATE SECRET normalized_endpoint (
 		handle->Read(QueryContext(*con.context), &result, 1, 0);
 		REQUIRE(result == server.ObjectData()[0]);
 	}
-	auto glob_result = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY, nullptr);
+	auto glob_result = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY);
 	REQUIRE(glob_result->GetAllFiles().size() == 2);
 	S3TestHelper::WriteSinglePutPayload(con);
 	auto legacy_endpoint = server.Endpoint() + "//gateway/base/";
@@ -504,7 +504,7 @@ CREATE SECRET gcs_hmac (
 	const string gcs_path = "gcs://refresh-bucket/object.bin";
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	auto glob_result = fs.Glob("gcs://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY, nullptr);
+	auto glob_result = fs.Glob("gcs://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY);
 	auto listed_files = glob_result->GetAllFiles();
 	REQUIRE(listed_files.size() == 1);
 	REQUIRE(listed_files[0].extended_info);
@@ -1945,10 +1945,10 @@ TEST_CASE("S3 provider version policy preserves version semantics", "[httpfs][s3
 
 		HTTPHeaders headers;
 		REQUIRE_FALSE(provider.ReadObjectVersion(headers).IsSet());
-		headers.Insert("x-amz-version-id", "");
+		headers.InsertIfAbsent("x-amz-version-id", "");
 		REQUIRE_FALSE(provider.ReadObjectVersion(headers).IsSet());
 		HTTPHeaders version_headers;
-		version_headers.Insert("x-amz-version-id", "null");
+		version_headers.InsertIfAbsent("x-amz-version-id", "null");
 		auto metadata_version = provider.ReadObjectVersion(version_headers);
 		REQUIRE(metadata_version.GetType() == HTTPObjectVersionType::S3_VERSION_ID);
 		REQUIRE(metadata_version.GetValue() == "null");
@@ -1961,27 +1961,34 @@ TEST_CASE("S3 request operations define transport and retry policy", "[httpfs][s
 		RequestType request_type;
 		S3RequestTarget target;
 		bool retry_timeout;
+		S3ThrottleRetry retry_throttled;
 		bool retry_received_response;
 		bool uses_kms_headers;
 		bool uses_sse_customer_headers;
 	};
+	// Every operation is sent again when S3 throttles it. CreateMultipartUpload, which is otherwise never sent
+	// again, only when S3's error document says SlowDown or TooManyRequests
 	const array<ExpectedOperationInfo, 10> expected {{
-	    {S3RequestOperation::HEAD_OBJECT, RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, true, false, false, true},
-	    {S3RequestOperation::GET_OBJECT, RequestType::GET_REQUEST, S3RequestTarget::OBJECT, true, false, false, true},
-	    {S3RequestOperation::PUT_OBJECT, RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, true, false, true, true},
-	    {S3RequestOperation::DELETE_OBJECT, RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, true, false, false,
-	     false},
-	    {S3RequestOperation::LIST_OBJECTS, RequestType::GET_REQUEST, S3RequestTarget::BUCKET, true, false, false,
-	     false},
-	    {S3RequestOperation::DELETE_OBJECTS, RequestType::POST_REQUEST, S3RequestTarget::BUCKET, false, false, false,
-	     false},
-	    {S3RequestOperation::CREATE_MULTIPART_UPLOAD, RequestType::POST_REQUEST, S3RequestTarget::OBJECT, false, false,
-	     true, true},
-	    {S3RequestOperation::UPLOAD_PART, RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, true, false, false, true},
-	    {S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, RequestType::POST_REQUEST, S3RequestTarget::OBJECT, false, true,
-	     false, true},
-	    {S3RequestOperation::ABORT_MULTIPART_UPLOAD, RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, true, false,
-	     false, false},
+	    {S3RequestOperation::HEAD_OBJECT, RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, true,
+	     S3ThrottleRetry::BY_STATUS, false, false, true},
+	    {S3RequestOperation::GET_OBJECT, RequestType::GET_REQUEST, S3RequestTarget::OBJECT, true,
+	     S3ThrottleRetry::BY_STATUS, false, false, true},
+	    {S3RequestOperation::PUT_OBJECT, RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, true,
+	     S3ThrottleRetry::BY_STATUS, false, true, true},
+	    {S3RequestOperation::DELETE_OBJECT, RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, true,
+	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	    {S3RequestOperation::LIST_OBJECTS, RequestType::GET_REQUEST, S3RequestTarget::BUCKET, true,
+	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	    {S3RequestOperation::DELETE_OBJECTS, RequestType::POST_REQUEST, S3RequestTarget::BUCKET, false,
+	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	    {S3RequestOperation::CREATE_MULTIPART_UPLOAD, RequestType::POST_REQUEST, S3RequestTarget::OBJECT, false,
+	     S3ThrottleRetry::BY_ERROR_CODE, false, true, true},
+	    {S3RequestOperation::UPLOAD_PART, RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, true,
+	     S3ThrottleRetry::BY_STATUS, false, false, true},
+	    {S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, RequestType::POST_REQUEST, S3RequestTarget::OBJECT, false,
+	     S3ThrottleRetry::BY_STATUS, true, false, true},
+	    {S3RequestOperation::ABORT_MULTIPART_UPLOAD, RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, true,
+	     S3ThrottleRetry::BY_STATUS, false, false, false},
 	}};
 
 	for (const auto &entry : expected) {
@@ -1989,6 +1996,7 @@ TEST_CASE("S3 request operations define transport and retry policy", "[httpfs][s
 		REQUIRE(info.request_type == entry.request_type);
 		REQUIRE(info.target == entry.target);
 		REQUIRE(info.retry_timeout == entry.retry_timeout);
+		REQUIRE(info.retry_throttled == entry.retry_throttled);
 		REQUIRE(info.retry_received_response == entry.retry_received_response);
 		REQUIRE(info.uses_kms_headers == entry.uses_kms_headers);
 		REQUIRE(info.uses_sse_customer_headers == entry.uses_sse_customer_headers);
@@ -2154,7 +2162,7 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 	response.reason = "Forbidden by test";
 	response.body = "<Error><Code>InvalidAccessKeyId</Code><Message>bad credentials</Message>"
 	                "<AWSAccessKeyId>test-key</AWSAccessKeyId></Error>";
-	response.headers.Insert("x-test-request-id", "request-42");
+	response.headers.InsertIfAbsent("x-test-request-id", "request-42");
 
 	auto config = TestAuthConfig();
 	config.credentials.region = "eu-west-1";
@@ -2233,7 +2241,7 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 			attempts++;
 			if (attempts == 2) {
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::MovedPermanently_301);
-				response->headers.Insert("x-amz-bucket-region", "eu-west-1");
+				response->headers.InsertIfAbsent("x-amz-bucket-region", "eu-west-1");
 				if (throw_redirect) {
 					throw HTTPException(*response, "region correction");
 				}

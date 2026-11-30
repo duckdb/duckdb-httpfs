@@ -52,7 +52,7 @@ void HTTPFSUtil::LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> res
 		return;
 	}
 	auto sanitized_request = request;
-	sanitized_request.headers["x-amz-server-side-encryption-customer-key"] = "redacted";
+	sanitized_request.headers.Set("x-amz-server-side-encryption-customer-key", "redacted");
 	HTTPUtil::LogRequest(sanitized_request, response);
 }
 
@@ -240,7 +240,7 @@ static bool IsStrongETag(string etag) {
 	return true;
 }
 
-HTTPFileHandle::HTTPFileHandle(FileSystem &fs, const OpenFileInfo &file, FileOpenFlags flags,
+HTTPFileHandle::HTTPFileHandle(BaseFileSystem &fs, const OpenFileInfo &file, FileOpenFlags flags,
                                shared_ptr<HTTPRequestSession> request_session_p, HTTPObjectVersion object_version_p)
     : FileHandle(fs, file.path, flags), request_session(std::move(request_session_p)), flags(flags), length(0),
       last_modified(0), force_full_download(false), file_offset(0), object_version(std::move(object_version_p)) {

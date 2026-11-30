@@ -940,8 +940,8 @@ TEST_CASE("Named S3 files retain metadata through credential refresh and region 
 				    S3RequestExecutor::RunSession(encryption_util, *session, spec, [&](S3RequestData &request_data) {
 					    buffer.clear();
 					    auto headers = request_data.headers;
-					    headers.Insert("Range", "bytes=0-1023");
-					    headers.Insert("If-Match", etag);
+					    headers.InsertIfAbsent("Range", "bytes=0-1023");
+					    headers.InsertIfAbsent("If-Match", etag);
 					    GetRequestInfo request(
 					        request_data.http_url, headers, *request_data.http_params,
 					        [](const HTTPResponse &) { return true; },

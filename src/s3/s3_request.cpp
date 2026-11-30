@@ -17,7 +17,9 @@
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/settings.hpp"
 
 #include <algorithm>
 
@@ -83,25 +85,26 @@ const string &S3RequestQuery::CanonicalQuery() const {
 
 const S3RequestOperationInfo &S3RequestUtil::GetOperationInfo(S3RequestOperation operation) {
 	static const array<S3RequestOperationInfo, 10> OPERATION_INFO = {
-	    S3RequestOperationInfo {RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, "checking", true, false, false,
-	                            true},
-	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::OBJECT, "reading", true, false, false, true},
-	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true, false, true,
-	                            true},
-	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "deleting", true, false, false,
-	                            false},
-	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::BUCKET, "listing", true, false, false,
-	                            false},
-	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::BUCKET, "bulk-deleting from", false, false,
-	                            false, false},
+	    S3RequestOperationInfo {RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, "checking", true,
+	                            S3ThrottleRetry::BY_STATUS, false, false, true},
+	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::OBJECT, "reading", true,
+	                            S3ThrottleRetry::BY_STATUS, false, false, true},
+	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true,
+	                            S3ThrottleRetry::BY_STATUS, false, true, true},
+	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "deleting", true,
+	                            S3ThrottleRetry::BY_STATUS, false, false, false},
+	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::BUCKET, "listing", true,
+	                            S3ThrottleRetry::BY_STATUS, false, false, false},
+	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::BUCKET, "bulk-deleting from", false,
+	                            S3ThrottleRetry::BY_STATUS, false, false, false},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "initializing multipart upload for",
-	                            false, false, true, true},
-	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true, false, false,
-	                            true},
+	                            false, S3ThrottleRetry::BY_ERROR_CODE, false, true, true},
+	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true,
+	                            S3ThrottleRetry::BY_STATUS, false, false, true},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "completing multipart upload for",
-	                            false, true, false, true},
+	                            false, S3ThrottleRetry::BY_STATUS, true, false, true},
 	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "aborting multipart upload for",
-	                            true, false, false, false}};
+	                            true, S3ThrottleRetry::BY_STATUS, false, false, false}};
 	auto index = static_cast<idx_t>(operation);
 	if (index >= OPERATION_INFO.size()) {
 		throw InternalException("Unknown S3 request operation");
@@ -185,15 +188,16 @@ public:
 
 public:
 	void Create() {
-		headers["Host"] = host;
+		headers.Set("Host", host);
 		InitializeDefaults();
 		AddRequestHeaders();
 		auto canonical_headers = BuildCanonicalHeaders();
 		auto signed_headers = BuildSignedHeaders(canonical_headers);
 		auto canonical_request = BuildCanonicalRequest(canonical_headers, signed_headers);
 		auto signature = CreateSignature(canonical_request);
-		headers["Authorization"] = "AWS4-HMAC-SHA256 Credential=" + auth_params.GetCredentials().access_key_id + "/" +
-		                           CredentialScope() + ", SignedHeaders=" + signed_headers + ", Signature=" + signature;
+		headers.Set("Authorization", "AWS4-HMAC-SHA256 Credential=" + auth_params.GetCredentials().access_key_id + "/" +
+		                                 CredentialScope() + ", SignedHeaders=" + signed_headers +
+		                                 ", Signature=" + signature);
 	}
 
 private:
@@ -209,31 +213,31 @@ private:
 	}
 
 	void AddRequestHeaders() {
-		headers["x-amz-date"] = datetime_now;
-		headers["x-amz-content-sha256"] = payload_hash;
+		headers.Set("x-amz-date", datetime_now);
+		headers.Set("x-amz-content-sha256", payload_hash);
 		auto &credentials = auth_params.GetCredentials();
 		auto &request_options = auth_params.GetRequestOptions();
 		if (!credentials.session_token.empty()) {
-			headers["x-amz-security-token"] = credentials.session_token;
+			headers.Set("x-amz-security-token", credentials.session_token);
 		}
 		if (use_sse_kms) {
-			headers["x-amz-server-side-encryption"] = "aws:kms";
-			headers["x-amz-server-side-encryption-aws-kms-key-id"] = request_options.kms_key_id;
+			headers.Set("x-amz-server-side-encryption", "aws:kms");
+			headers.Set("x-amz-server-side-encryption-aws-kms-key-id", request_options.kms_key_id);
 		}
 		if (use_sse_customer) {
 			auto &sse_customer_key = *request_options.sse_customer_key;
-			headers["x-amz-server-side-encryption-customer-algorithm"] = "AES256";
-			headers["x-amz-server-side-encryption-customer-key"] = sse_customer_key.GetKey();
-			headers["x-amz-server-side-encryption-customer-key-md5"] = sse_customer_key.GetKeyMD5();
+			headers.Set("x-amz-server-side-encryption-customer-algorithm", "AES256");
+			headers.Set("x-amz-server-side-encryption-customer-key", sse_customer_key.GetKey());
+			headers.Set("x-amz-server-side-encryption-customer-key-md5", sse_customer_key.GetKeyMD5());
 		}
 		if (request_options.requester_pays && auth_params.GetProvider().GetType() != S3ProviderType::GCS) {
-			headers["x-amz-request-payer"] = "requester";
+			headers.Set("x-amz-request-payer", "requester");
 		}
 		if (!content_md5.empty()) {
-			headers["content-md5"] = content_md5;
+			headers.Set("content-md5", content_md5);
 		}
 		if (!content_type.empty()) {
-			headers["content-type"] = content_type;
+			headers.Set("content-type", content_type);
 		}
 	}
 
@@ -361,12 +365,31 @@ static HTTPHeaders CreateConfiguredS3Headers(const HTTPConfiguredHeaders &config
 
 	HTTPHeaders result;
 	for (auto &header : sorted_headers) {
-		result[header.first] = header.second;
+		result.InsertIfAbsent(header.first, header.second);
 	}
 	if (!configured_headers.user_agent.empty()) {
-		result.Insert("User-Agent", configured_headers.user_agent);
+		result.InsertIfAbsent("User-Agent", configured_headers.user_agent);
 	}
 	return result;
+}
+
+static void VerifyCopySourceAccess(optional_ptr<DatabaseInstance> database, const S3AuthParams &auth_params,
+                                   const HTTPHeaders &headers) {
+	if (!database || Settings::Get<EnableExternalAccessSetting>(*database)) {
+		return;
+	}
+	// The request path identifies the destination. Also check access to each copy source.
+	for (const auto header_name : {"x-amz-copy-source", "x-goog-copy-source"}) {
+		if (!headers.HasHeader(header_name)) {
+			continue;
+		}
+		auto source_path = S3Url::GetCopySourcePath(headers.GetHeaderValue(header_name), auth_params);
+		if (!database->config.CanAccessFile(source_path, FileType::FILE_TYPE_REGULAR)) {
+			throw PermissionException(
+			    "Cannot access S3 copy source \"%s\" - file system operations are disabled by configuration",
+			    source_path);
+		}
+	}
 }
 
 HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const ParsedS3Url &parsed_url,
@@ -374,7 +397,8 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
                                          const S3AuthParams &auth_params, string date_now, string datetime_now,
                                          string payload_hash, string content_type, string content_md5,
                                          const HTTPConfiguredHeaders &configured_headers,
-                                         const HTTPReadCondition &read_condition) {
+                                         const HTTPReadCondition &read_condition,
+                                         optional_ptr<DatabaseInstance> database) {
 	const auto &host = parsed_url.GetHost();
 	auto &operation_info = GetOperationInfo(operation);
 	const auto &encoded_path = operation_info.target == S3RequestTarget::BUCKET ? parsed_url.GetEncodedBucketPath()
@@ -383,6 +407,7 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 	auto &credentials = auth_params.GetCredentials();
 	auto &request_options = auth_params.GetRequestOptions();
 	auto headers = CreateConfiguredS3Headers(configured_headers, provider.GetType());
+	VerifyCopySourceAccess(database, auth_params, headers);
 	auto auth_type = provider.GetAuthType(auth_params);
 	// GCS rejects x-goog-if-generation-match on AWS4-HMAC-SHA256 (HMAC key) requests with 400 ExcessHeaderValues.
 	// The response generation is still validated after the read.
@@ -390,11 +415,11 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 		provider.ApplyReadCondition(read_condition, headers);
 	}
 	if (provider.GetType() == S3ProviderType::GCS && !request_options.user_project.empty()) {
-		headers["x-goog-user-project"] = request_options.user_project;
+		headers.Set("x-goog-user-project", request_options.user_project);
 	}
 	switch (auth_type) {
 	case S3AuthType::ANONYMOUS: {
-		headers["Host"] = host;
+		headers.Set("Host", host);
 		return headers;
 	}
 	case S3AuthType::SIGV4: {
@@ -405,13 +430,13 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 		return headers;
 	}
 	case S3AuthType::BEARER: {
-		headers["Authorization"] = "Bearer " + credentials.oauth2_bearer_token;
-		headers["Host"] = host;
+		headers.Set("Authorization", "Bearer " + credentials.oauth2_bearer_token);
+		headers.Set("Host", host);
 		if (!content_type.empty()) {
-			headers["Content-Type"] = content_type;
+			headers.Set("Content-Type", content_type);
 		}
 		if (!content_md5.empty()) {
-			headers["Content-MD5"] = content_md5;
+			headers.Set("Content-MD5", content_md5);
 		}
 		return headers;
 	}
@@ -566,9 +591,10 @@ S3RequestData S3RequestExecutor::CreateRequestData(EncryptionUtil &encryption_ut
 	result.http_url = operation_info.target == S3RequestTarget::BUCKET
 	                      ? parsed_s3_url.GetBucketHTTPUrl(query.WireQuery())
 	                      : parsed_s3_url.GetHTTPUrl(query.WireQuery());
+	auto database = result.http_params->http_util.Cast<HTTPFSUtil>().TryGetDatabase();
 	result.headers = S3RequestUtil::CreateHeaders(
 	    encryption_util, parsed_s3_url, spec.operation, query, result.auth_params, "", "", spec.payload_hash,
-	    spec.content_type, spec.content_md5, session_request.configured_headers, spec.read_condition);
+	    spec.content_type, spec.content_md5, session_request.configured_headers, spec.read_condition, database);
 	return result;
 }
 
@@ -676,6 +702,43 @@ static bool ShouldRetryReceivedResponse(const S3RequestData &request_data, const
 	}
 	return operation_info.retry_received_response && S3RequestUtil::IsRetryableReceivedResponse(response);
 }
+// Whether the body is an S3 error document saying that the request was throttled: SlowDown, or TooManyRequests.
+static bool HasThrottlingErrorCode(const HTTPResponse &response) {
+	if (response.body.empty()) {
+		return false;
+	}
+	S3XMLError error;
+	return S3XMLResponseParser::TryParseError(response.body, error) &&
+	       (error.code == "SlowDown" || error.code == "TooManyRequests");
+}
+
+// Whether S3 throttled the request, which then gets core's throttled retries. Narrower than
+// IsRetryableReceivedResponse on purpose: a RequestTimeout or a 500 is not throttling. An operation that is safe to
+// send again counts HTTP 429 and 503, and a throttling error document, which can also come behind HTTP 200
+// (CompleteMultipartUpload). One that is otherwise not sent again (CreateMultipartUpload) counts only the error
+// document: a bare 503, another error code or a body that is not an S3 error document does not show that the request
+// was refused, so it gets the single attempt it always had.
+static bool IsThrottledReceivedResponse(const S3RequestData &request_data, const HTTPResponse &response) {
+	if (response.HasRequestError()) {
+		return false;
+	}
+	auto &operation_info = S3RequestUtil::GetOperationInfo(request_data.operation);
+	auto status = static_cast<int>(response.status);
+	if (operation_info.retry_throttled == S3ThrottleRetry::BY_ERROR_CODE) {
+		// A successful response is the operation's result, not a refusal
+		return status >= 400 && HasThrottlingErrorCode(response);
+	}
+	if (response.status == HTTPStatusCode::TooManyRequests_429 ||
+	    response.status == HTTPStatusCode::ServiceUnavailable_503) {
+		return true;
+	}
+	// A successful response's body is only looked at for an operation whose success can carry an error document: a
+	// read's body is the object.
+	if (status < 400 && !operation_info.retry_received_response) {
+		return false;
+	}
+	return HasThrottlingErrorCode(response);
+}
 
 S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequestSession &session,
                                        const S3RequestSpec &spec, const RequestCallback &request,
@@ -705,7 +768,15 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 					retried_region = true;
 					continue;
 				}
-				bool should_retry = received_response && ShouldRetryReceivedResponse(request_data, *response);
+				// A throttled request gets core's throttled retries: more of them, backed off further, and counted as
+				// throttled. Checked first, as it holds for operations that are otherwise not sent again.
+				const bool throttled = received_response && IsThrottledReceivedResponse(request_data, *response);
+				string retry_after;
+				if (throttled && response->HasHeader("Retry-After")) {
+					retry_after = response->GetHeaderValue("Retry-After");
+				}
+				bool should_retry =
+				    throttled || (received_response && ShouldRetryReceivedResponse(request_data, *response));
 				if (received_response && response_callback &&
 				    response_callback(request_data, *response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
 					D_ASSERT(fresh_connection);
@@ -715,7 +786,10 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 				result = {std::move(response),
 				          S3RequestContext {request_data.operation, std::move(request_data.captured),
 				                            std::move(request_data.display_url)}};
-				return should_retry ? HTTPRetryDecision::Retry() : HTTPRetryDecision::Finish();
+				if (!should_retry) {
+					return HTTPRetryDecision::Finish();
+				}
+				return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
 			} catch (std::exception &ex) {
 				ErrorData error(ex);
 				if (!retried_auth_refresh && IsAuthRefreshStatus(error) && refresh_auth_params(request_data)) {

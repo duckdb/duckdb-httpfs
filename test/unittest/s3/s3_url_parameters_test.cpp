@@ -410,7 +410,7 @@ TEST_CASE("S3 URL policy preserves the configured HTTP redirect setting", "[http
 			S3RequestExecutor::RunSession(encryption_util, session, spec, [&](S3RequestData &request) {
 				REQUIRE(request.http_params->follow_location == follow_location);
 				HTTPResponse redirect(HTTPStatusCode(307));
-				redirect.headers.Insert("Location", "https://storage.example/redirected");
+				redirect.headers.InsertIfAbsent("Location", "https://storage.example/redirected");
 				redirect.body = "redirect response";
 				auto error = ErrorData(S3RequestUtil::GetRequestError(request, redirect));
 				REQUIRE_FALSE(StringUtil::Contains(error.RawMessage(), MIGRATION_HINT));
