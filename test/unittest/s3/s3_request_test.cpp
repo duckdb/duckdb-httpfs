@@ -2746,6 +2746,49 @@ TEST_CASE("S3 request queries share canonical and wire encoding", "[httpfs][s3][
 	}
 }
 
+TEST_CASE("S3 read results retain their final request snapshot", "[httpfs][s3][request-session]") {
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(full_download);
+	MockS3ServerConfig config;
+	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, "curl", false);
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto path = string(S3TestHelper::S3_PATH) + "?s3_region=us-east-1";
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &hfh = handle->Cast<HTTPFileHandle>();
+	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	auto initial = hfh.request_session->Capture();
+	HTTPReadResult result;
+	if (full_download) {
+		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
+		REQUIRE(download);
+		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
+	} else {
+		char buffer = '\0';
+		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		CHECK(buffer == 'a');
+	}
+	REQUIRE(result.response);
+	CHECK(result.response->status == (full_download ? HTTPStatusCode::OK_200 : HTTPStatusCode::PartialContent_206));
+	CHECK(result.display_url == S3TestHelper::S3_PATH);
+	REQUIRE(result.captured.snapshot);
+	CHECK(result.captured.snapshot.get() != initial.snapshot.get());
+	auto &snapshot = result.captured.snapshot->Cast<S3RequestSnapshot>();
+	CHECK(snapshot.auth_params.GetCredentials().access_key_id == S3TestHelper::FRESH_KEY_ID);
+	string previous_region;
+	REQUIRE(S3RequestExecutor::SetSessionRegion(*hfh.request_session, "published-region", previous_region));
+	CHECK(result.captured.snapshot.get() != hfh.request_session->Capture().snapshot.get());
+	CHECK(snapshot.auth_params.GetCredentials().region == "us-east-1");
+	S3TestHelper::AssertSingleRefresh(test_id);
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
 TEST_CASE("HTTPFS preserves S3 error bodies for streamed GETs", "[httpfs][s3][errors]") {
 	SECTION("httplib") {
 		RunFullGetErrorBodyScenario("httplib");
