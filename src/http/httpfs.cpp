@@ -403,7 +403,8 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
                                      idx_t buffer_out_len) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 
-	auto res = GetRangeRequest(handle, url, header_map, read_config, file_offset, buffer_out, buffer_out_len);
+	auto result = GetRangeRequest(handle, url, header_map, read_config, file_offset, buffer_out, buffer_out_len);
+	auto &res = result.response;
 
 	if (res) {
 		ThrowIfReadConditionFailed(hfh, read_config, *res);
@@ -691,7 +692,8 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 			continue;
 		}
 		const auto request_time = Timestamp::GetCurrentTimestamp();
-		auto full_download_result = GetRequest(hfh, hfh.path, {}, read_config, *download);
+		auto result = GetRequest(hfh, hfh.path, {}, read_config, *download);
+		auto &full_download_result = result.response;
 		ThrowIfReadConditionFailed(hfh, read_config, *full_download_result);
 		if (full_download_result->HasRequestError()) {
 			ErrorData(full_download_result->GetRequestError()).Throw();
@@ -1023,7 +1025,8 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
                                                                 timestamp_t &response_time) {
 	auto config = BuildReadConfig();
 	request_time = Timestamp::GetCurrentTimestamp();
-	auto response = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
+	auto result = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
+	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
 	if (response->status == HTTPStatusCode::PartialContent_206 &&
 	    !HTTPFileInfoParser::TryParseContentRange(response->headers).IsValid()) {
@@ -1043,11 +1046,11 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 || response->status == HTTPStatusCode::Accepted_202 ||
 	    response->status == HTTPStatusCode::OK_200) {
-		return response;
+		return std::move(response);
 	}
 	if (RespondedWithRangeRequestNotSupported(*response) && config.auto_fallback_to_full_download) {
 		force_full_download = true;
-		return response;
+		return std::move(response);
 	}
 	if (response->HasRequestError()) {
 		// The range handler turns error statuses into exceptions, which the request reports as a request error with
