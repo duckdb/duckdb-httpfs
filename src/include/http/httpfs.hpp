@@ -181,6 +181,10 @@ public:
 	optional_ptr<HTTPMetadataCache> GetGlobalCache();
 	virtual HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
 	                                   const string &url);
+	//! Throw a failed response's request error: a serialized exception is rethrown as itself, a raw transport
+	//! error is wrapped with the request's context.
+	[[noreturn]] void ThrowRequestError(FileHandle &handle, const HTTPResponse &response, RequestType request_type,
+	                                    const string &url);
 
 	//! HTTP request overrides
 	virtual unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);

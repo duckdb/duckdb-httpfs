@@ -328,7 +328,8 @@ private:
 				if (result == CURLE_OK && !response_handler_called) {
 					response_handler_called = true;
 					response = client.TransformResponseCurl(result, include_body);
-					if (request.response_handler) {
+					// a response that never arrived carries a request error and is not handed to the handler
+					if (request.response_handler && !response->HasRequestError()) {
 						request.response_handler(*response);
 					}
 				}
@@ -771,6 +772,13 @@ private:
 			}
 			response->request_error =
 			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
+			return response;
+		}
+		if (request_info->response_code == 0) {
+			// curl reported success without a status line: the connection ended before a response arrived
+			response->url = request_info->url;
+			response->request_error =
+			    HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived");
 			return response;
 		}
 		if (include_body) {
