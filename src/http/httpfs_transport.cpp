@@ -113,24 +113,26 @@ static bool DescriptorsExhausted(int &error) {
 #endif
 
 string HTTPFSUtil::DescribeRequestError(const string &client_error, int os_errno) {
+	string described = client_error;
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 	int error = os_errno;
-	if (!IsDescriptorExhaustion(error) && !DescriptorsExhausted(error)) {
-		return client_error;
+	if (IsDescriptorExhaustion(error) || DescriptorsExhausted(error)) {
+		string limit;
+		struct rlimit rlim;
+		if (error == EMFILE && getrlimit(RLIMIT_NOFILE, &rlim) == 0 && rlim.rlim_cur != RLIM_INFINITY) {
+			limit = StringUtil::Format(" of %llu", static_cast<unsigned long long>(rlim.rlim_cur));
+		}
+		string hint = error == EMFILE ? StringUtil::Format("the process reached its file descriptor limit%s; raise it "
+		                                                   "(ulimit -n) or lower http_client_pool_capacity",
+		                                                   limit)
+		                              : string("the system-wide file table is full");
+		described = StringUtil::Format("Too many open files (%s; the HTTP client reported \"%s\")", hint, client_error);
 	}
-	string limit;
-	struct rlimit rlim;
-	if (error == EMFILE && getrlimit(RLIMIT_NOFILE, &rlim) == 0 && rlim.rlim_cur != RLIM_INFINITY) {
-		limit = StringUtil::Format(" of %llu", static_cast<unsigned long long>(rlim.rlim_cur));
-	}
-	string hint = error == EMFILE ? StringUtil::Format("the process reached its file descriptor limit%s; raise it "
-	                                                   "(ulimit -n) or lower http_client_pool_capacity",
-	                                                   limit)
-	                              : string("the system-wide file table is full");
-	return StringUtil::Format("Too many open files (%s; the HTTP client reported \"%s\")", hint, client_error);
-#else
-	return client_error;
 #endif
+	if (os_errno != 0) {
+		return StringUtil::Format("transport failure: %s, errno %d", described, os_errno);
+	}
+	return "transport failure: " + described;
 }
 
 } // namespace duckdb

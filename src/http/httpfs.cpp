@@ -62,6 +62,18 @@ bool HTTPFSUtil::ShouldRetry(const BaseRequest &request, const HTTPResponse &res
 	return HTTPUtil::ShouldRetry(request, response) || S3RequestUtil::IsRequestTimeout(response);
 }
 
+void HTTPFSUtil::PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) {
+	HTTPUtil::PrepareAttempt(request, attempt, max_attempts);
+	if (attempt <= 1 || !request.params.logger ||
+	    !request.params.logger->ShouldLog(HTTPFSInfoLogType::NAME, HTTPFSInfoLogType::LEVEL)) {
+		return;
+	}
+	request.params.logger->WriteLog(
+	    HTTPFSInfoLogType::NAME, HTTPFSInfoLogType::LEVEL,
+	    HTTPFSInfoLogType::ConstructLogMessage("request_retry", request.proto_host_port,
+	                                           StringUtil::Format("attempt %llu/%llu", attempt, max_attempts)));
+}
+
 struct HTTPParametersInitializer {
 private:
 	HTTPParametersInitializer(HTTPUtil &http_util, optional_ptr<FileOpener> opener_p,
@@ -389,6 +401,16 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 	return true;
 }
 
+void HTTPFileSystem::ThrowRequestError(FileHandle &handle, const HTTPResponse &response, RequestType request_type,
+                                       const string &url) {
+	auto &request_error = response.GetRequestError();
+	if (!request_error.empty() && request_error[0] == '{') {
+		// a serialized exception from a response handler: rethrow it as itself
+		ErrorData(request_error).Throw();
+	}
+	throw GetHTTPError(handle, response, request_type, url);
+}
+
 static bool RespondedWithRangeRequestNotSupported(const HTTPResponse &res) {
 	if (!res.HasRequestError()) {
 		return false;
@@ -413,8 +435,7 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 			if (RespondedWithRangeRequestNotSupported(*res) && read_config.auto_fallback_to_full_download) {
 				return false;
 			}
-			ErrorData error(res->GetRequestError());
-			error.Throw();
+			ThrowRequestError(handle, *res, RequestType::GET_REQUEST, url);
 		}
 
 		// Request succeeded TODO: fix upstream that 206 is not considered success
@@ -694,7 +715,7 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 		auto full_download_result = GetRequest(hfh, hfh.path, {}, read_config, *download);
 		ThrowIfReadConditionFailed(hfh, read_config, *full_download_result);
 		if (full_download_result->HasRequestError()) {
-			ErrorData(full_download_result->GetRequestError()).Throw();
+			ThrowRequestError(hfh, *full_download_result, RequestType::GET_REQUEST, hfh.path);
 		}
 		if (!hfh.initialized && hfh.flags.ReturnNullIfNotExists() &&
 		    full_download_result->status == HTTPStatusCode::NotFound_404) {
@@ -1058,7 +1079,7 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 			file_not_found = true;
 			return nullptr;
 		}
-		error.Throw();
+		hfs.ThrowRequestError(*this, *response, RequestType::GET_REQUEST, path);
 	}
 	if (flags.ReturnNullIfNotExists() && response->status == HTTPStatusCode::NotFound_404) {
 		file_not_found = true;
