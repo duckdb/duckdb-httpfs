@@ -9,6 +9,7 @@ defaults:
 
 jobs:
   linux-tests-httpfs:
+    if: ${{ (github.head_ref || github.ref_name) != 'ci-test' }}
     name: MinIO Tests
     runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-latest' }}
     env:

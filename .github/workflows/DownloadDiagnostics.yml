@@ -1,0 +1,51 @@
+name: Release Download Diagnostics
+
+on:
+  push:
+    branches: [ci-test]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  downloads:
+    if: ${{ (github.head_ref || github.ref_name) == 'ci-test' }}
+    name: Downloads (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: >-
+          ${{ fromJSON(github.repository_owner == 'duckdb'
+          && '["namespace-profile-linux-x64", "namespace-profile-windows-x64", "ubuntu-24.04", "windows-latest"]'
+          || '["ubuntu-24.04", "windows-latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Probe release downloads
+        shell: bash
+        env:
+          DIAGNOSTIC_RUNNER_LABEL: ${{ matrix.runner }}
+        run: >-
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+          scripts/ci/diagnose_release_downloads.py
+          --output download-diagnostics.jsonl
+
+      - name: Upload sanitized results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: download-diagnostics-${{ matrix.runner }}
+          path: download-diagnostics.jsonl
+          if-no-files-found: warn
+          retention-days: 7

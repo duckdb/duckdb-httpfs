@@ -18,6 +18,7 @@ permissions:
 
 jobs:
   prepare:
+    if: ${{ (github.head_ref || github.ref_name) != 'ci-test' }}
     runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-slim' || 'ubuntu-slim' }}
     name: Prepare
     outputs:
@@ -55,6 +56,7 @@ jobs:
       deploy_versioned: ${{ startsWith(github.ref, 'refs/heads/v') || github.ref == 'refs/heads/main' }}
 
   code-quality:
+    if: ${{ (github.head_ref || github.ref_name) != 'ci-test' }}
     name: Code Quality
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@main
     with:
@@ -64,6 +66,7 @@ jobs:
       format_checks: 'format'
 
   tidy:
+    if: ${{ (github.head_ref || github.ref_name) != 'ci-test' }}
     name: Tidy Check
     runs-on: ubuntu-24.04
     env:
@@ -86,6 +89,7 @@ jobs:
         run: make tidy-check
 
   relassert:
+    if: ${{ (github.head_ref || github.ref_name) != 'ci-test' }}
     name: Build relassert
     runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-latest' }}
     env:
