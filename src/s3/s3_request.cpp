@@ -874,6 +874,8 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendSessionRequest(HTTPRequestSessio
                                                                BaseRequest &request) {
 	D_ASSERT(&request.params == request_data.http_params.get());
 	request.retry_budget = request_data.retry_budget;
+	// Return failures for S3 recovery and caller-side reporting.
+	request.try_request = true;
 	try {
 		auto response = session.Request(request);
 		auto request_timeout = response && S3RequestUtil::IsRequestTimeout(*response);
@@ -955,7 +957,6 @@ S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3Request
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunPostRequest(request_data.http_url, request_data.headers, params, result, buffer_in, buffer_in_len,
 		                          [&](BaseRequest &request) {
-			                          request.try_request = true;
 			                          return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		                          });
 	    });
@@ -975,7 +976,6 @@ S3RequestResult S3FileSystem::PutRequest(HTTPRequestSession &session, S3RequestO
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunPutRequest(request_data.http_url, request_data.headers, params, buffer_in, buffer_in_len,
 		                         content_type, [&](BaseRequest &request) {
-			                         request.try_request = true;
 			                         return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		                         });
 	    });
@@ -1089,7 +1089,6 @@ S3RequestResult S3FileSystem::DeleteRequest(HTTPRequestSession &session, S3Reque
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunDeleteRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
-			    request.try_request = true;
 			    return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		    });
 	    });

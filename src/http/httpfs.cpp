@@ -1024,7 +1024,11 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, ti
 	auto result = hfs.HeadRequest(*this, path, {});
 	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
-	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::HEAD_REQUEST, result.display_url);
+	// FIXME: With the core error contract update, replace this retryability check with an explicit HEAD fallback policy.
+	// For now, preserve core's previous throwing behavior rather than granting a fresh GET retry budget.
+	if (response->HasRequestError() || HTTPUtil::IsRetryableStatus(response->status)) {
+		hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
+	}
 	if (response->status == HTTPStatusCode::OK_200) {
 		return std::move(response);
 	}
@@ -1074,7 +1078,10 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 		auto head_result = hfs.HeadRequest(*this, path, {});
 		auto &head_response = head_result.response;
 		response_time = Timestamp::GetCurrentTimestamp();
-		HTTPFSUtil::ThrowIfRequestError(*head_response, RequestType::HEAD_REQUEST, head_result.display_url);
+		// FIXME: Revisit status reporting with the core error contract update, this preserves core's previous HTTP error.
+		if (head_response->HasRequestError() || HTTPUtil::IsRetryableStatus(head_response->status)) {
+			hfs.ThrowRequestError(head_result, RequestType::HEAD_REQUEST);
+		}
 		if (head_response->status == HTTPStatusCode::OK_200) {
 			return std::move(head_response);
 		}

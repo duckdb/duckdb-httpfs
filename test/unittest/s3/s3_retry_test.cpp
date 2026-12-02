@@ -1195,6 +1195,29 @@ static void RunGeneric400ListTest(const string &client_implementation) {
 
 } // namespace
 
+TEST_CASE("S3 exhausted HEAD status failures do not gain a GET fallback", "[httpfs][s3][retry][head]") {
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.auth.stale_status = 500;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	REQUIRE_THROWS_MATCHES(fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ), std::exception,
+	                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("500")));
+	con.Rollback();
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 3);
+	for (const auto &observation : observations) {
+		CHECK(observation.method == "HEAD");
+		CHECK(observation.status == 500);
+	}
+}
+
 TEST_CASE("HTTPFS retries transient S3 RequestTimeout across request types", "[httpfs][s3][upload]") {
 	SECTION("httplib") {
 		RunAllTransientRetryScenarios("httplib");
