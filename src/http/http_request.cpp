@@ -38,6 +38,7 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunHeadRequest(const string &url, const
 	auto request_headers = RemoveRangeHeader(header_map);
 	http_params.extra_headers.erase("Range");
 	HeadRequestInfo head_request(url, request_headers, http_params);
+	head_request.try_request = true;
 	return send_request(head_request);
 }
 
