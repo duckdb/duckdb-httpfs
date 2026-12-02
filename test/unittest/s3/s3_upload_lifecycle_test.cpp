@@ -706,11 +706,19 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 				response->request_error = request_error;
 				return response;
 			}
+			if (request.type == RequestType::DELETE_REQUEST) {
+				abort_attempts++;
+				if (fail_abort) {
+					throw IOException("abort processing failed");
+				}
+			}
 			return HTTPFSCurlUtil::SendRequest(request, client);
 		}
 
 		string request_error;
+		bool fail_abort = false;
 		idx_t attempts = 0;
+		idx_t abort_attempts = 0;
 	};
 
 	MockS3ServerConfig config;
@@ -723,6 +731,11 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 	auto provider = make_shared_ptr<FailedPartHTTPUtil>(*db.instance);
 	const unordered_map<string, string> extra_info = {{"detail", "upload-part callback"}};
 	provider->request_error = Exception(extra_info, ExceptionType::INVALID_INPUT, "part processing failed").what();
+	SECTION("cleanup succeeds") {
+	}
+	SECTION("an escaping cleanup error remains secondary") {
+		provider->fail_abort = true;
+	}
 	db.instance->config.SetHTTPUtil(provider);
 
 	con.BeginTransaction();
@@ -739,14 +752,22 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 		}
 	};
 	REQUIRE_THROWS_MATCHES(write(), std::exception,
-	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Equals("part processing failed")));
+	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::StartsWith("part processing failed")));
+	const auto message = ErrorData(first_error).RawMessage();
+	if (provider->fail_abort) {
+		CHECK(StringUtil::Contains(message, "Additionally, Failed to abort S3 multipart upload"));
+		CHECK(StringUtil::Contains(message, "abort processing failed"));
+	} else {
+		CHECK(message == "part processing failed");
+	}
 	S3UploadLifecycleTest::RequireStableError(*handle, first_error);
 	handle.reset();
 	CHECK(provider->attempts == 1);
+	CHECK(provider->abort_attempts == 1);
 	con.Rollback();
 	CHECK(server.UploadedObject() == "existing object");
 	const auto observations = server.Observations();
-	CHECK(S3UploadLifecycleTest::Count(observations, "DELETE", "uploadId") == 1);
+	CHECK(S3UploadLifecycleTest::Count(observations, "DELETE", "uploadId") == (provider->fail_abort ? 0 : 1));
 	CHECK(S3UploadLifecycleTest::Count(observations, "POST", "uploadId") == 0);
 }
 
@@ -760,12 +781,13 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 			if (request.type == RequestType::DELETE_REQUEST) {
 				abort_attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::NoContent_204);
-				response->request_error = "incomplete abort response";
+				response->request_error = request_error;
 				return response;
 			}
 			return HTTPFSCurlUtil::SendRequest(request, client);
 		}
 
+		string request_error = "incomplete abort response";
 		idx_t abort_attempts = 0;
 	};
 	MockS3ServerConfig config;
@@ -776,15 +798,28 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 	Connection con(db);
 	S3UploadLifecycleTest::Configure(db, con, server, "curl");
 	auto provider = make_shared_ptr<FailedAbortHTTPUtil>(*db.instance);
+	auto expected_type = ExceptionType::IO;
+	unordered_map<string, string> expected_extra_info;
+	SECTION("plain request errors retain their cause") {
+	}
+	SECTION("serialized request errors retain their type and metadata") {
+		expected_type = ExceptionType::INVALID_INPUT;
+		expected_extra_info = {{"detail", "abort callback"}};
+		provider->request_error = Exception(expected_extra_info, expected_type, "incomplete abort response").what();
+	}
 	db.instance->config.SetHTTPUtil(provider);
 	con.BeginTransaction();
 	auto handle = S3UploadLifecycleTest::OpenWriter(con);
 	auto payload = S3UploadLifecycleTest::MultipartPayload();
 	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
 	ErrorData error;
-	auto message = S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }, error);
-	CHECK(error.Type() == ExceptionType::IO);
-	CHECK(StringUtil::Contains(message, "the cleanup request could not be completed"));
+	S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }, error);
+	CHECK(error.Type() == expected_type);
+	CHECK(error.ExtraInfo() == expected_extra_info);
+	CHECK(StringUtil::Contains(error.RawMessage(), "Failed to abort S3 multipart upload"));
+	CHECK(StringUtil::Contains(error.RawMessage(), S3TestHelper::S3_PATH));
+	CHECK(StringUtil::Contains(error.RawMessage(), "incomplete abort response"));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "exception_type"));
 	handle->AbortWrite();
 	CHECK(provider->abort_attempts == 1);
 	CHECK(StringUtil::Contains(S3UploadLifecycleTest::RequireError([&]() { handle->Close(); }),
