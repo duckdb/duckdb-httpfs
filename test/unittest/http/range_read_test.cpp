@@ -49,9 +49,10 @@ TEST_CASE("HTTP file options select a named secret over path and bearer secrets"
 	}
 }
 
-TEST_CASE("HTTP read results retain their request snapshot", "[httpfs][request-session]") {
-	const bool full_download = GENERATE(false, true);
-	CAPTURE(full_download);
+TEST_CASE("HTTP request results retain their request snapshot", "[httpfs][request-session]") {
+	const auto target =
+	    GENERATE(MockS3RefreshTarget::HEAD, MockS3RefreshTarget::FULL_GET, MockS3RefreshTarget::RANGE_GET);
+	CAPTURE(target);
 	MockS3Server server {MockS3ServerConfig()};
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -63,8 +64,10 @@ TEST_CASE("HTTP read results retain their request snapshot", "[httpfs][request-s
 	auto &hfh = handle->Cast<HTTPFileHandle>();
 	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
 	auto captured = hfh.request_session->Capture();
-	HTTPReadResult result;
-	if (full_download) {
+	HTTPRequestResult result;
+	if (target == MockS3RefreshTarget::HEAD) {
+		result = httpfs.HeadRequest(hfh, server.HTTPPath(), {});
+	} else if (target == MockS3RefreshTarget::FULL_GET) {
 		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
 		REQUIRE(download);
 		result = httpfs.GetRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), *download);
@@ -74,7 +77,8 @@ TEST_CASE("HTTP read results retain their request snapshot", "[httpfs][request-s
 		CHECK(buffer == 'a');
 	}
 	REQUIRE(result.response);
-	CHECK(result.response->status == (full_download ? HTTPStatusCode::OK_200 : HTTPStatusCode::PartialContent_206));
+	CHECK(result.response->status ==
+	      (target == MockS3RefreshTarget::RANGE_GET ? HTTPStatusCode::PartialContent_206 : HTTPStatusCode::OK_200));
 	CHECK(result.display_url == server.HTTPPath());
 
 	auto params = captured.snapshot->Params();
@@ -289,6 +293,66 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 }
 
 } // namespace
+
+TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their status", "[httpfs][errors][head]") {
+	class FailedHeadHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailedHeadHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &) override {
+			if (request.type == RequestType::HEAD_REQUEST) {
+				head_requests++;
+				if (probe_first && head_requests == 1) {
+					return make_uniq<HTTPResponse>(HTTPStatusCode::MethodNotAllowed_405);
+				}
+				auto response = make_uniq<HTTPResponse>(failed_status);
+				response->headers.Set("Content-Length", "1234");
+				response->request_error = "incomplete HEAD response";
+				return response;
+			}
+			REQUIRE(request.type == RequestType::GET_REQUEST);
+			get_requests++;
+			// Missing Content-Range requires a follow-up HEAD for the object's size.
+			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::PartialContent_206);
+			response->headers.Set("Content-Length", "2");
+			return response;
+		}
+
+		HTTPStatusCode failed_status = HTTPStatusCode::OK_200;
+		bool probe_first = false;
+		idx_t head_requests = 0;
+		idx_t get_requests = 0;
+	};
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, "curl", false);
+	auto provider = make_shared_ptr<FailedHeadHTTPUtil>(*db.instance);
+	SECTION("a retained 200 does not supply metadata") {
+	}
+	SECTION("a retained 404 is not a missing file") {
+		provider->failed_status = HTTPStatusCode::NotFound_404;
+	}
+	SECTION("a transport failure does not trigger a range probe") {
+		provider->failed_status = HTTPStatusCode::INVALID;
+	}
+	SECTION("the follow-up HEAD also rejects request errors") {
+		provider->probe_first = true;
+	}
+	db.instance->config.SetHTTPUtil(provider);
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	REQUIRE_THROWS_MATCHES(
+	    fs.OpenFile("http://127.0.0.1:1/metadata",
+	                FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS),
+	    std::exception,
+	    ExceptionMatches(ExceptionType::IO, Catch::Equals("incomplete HEAD response error for HTTP HEAD "
+	                                                      "to 'http://127.0.0.1:1/metadata'")));
+	CHECK(provider->head_requests == (provider->probe_first ? 2 : 1));
+	CHECK(provider->get_requests == (provider->probe_first ? 1 : 0));
+	con.Rollback();
+}
 
 TEST_CASE("HTTP request error reporting preserves error types and context", "[httpfs][errors]") {
 	HTTPResponse response(HTTPStatusCode::OK_200);
