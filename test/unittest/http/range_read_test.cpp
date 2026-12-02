@@ -290,6 +290,42 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 
 } // namespace
 
+TEST_CASE("HTTP request error reporting preserves error types and context", "[httpfs][errors]") {
+	HTTPResponse response(HTTPStatusCode::OK_200);
+	const string display_url = "s3://bucket/object";
+
+	SECTION("HTTP statuses are not request errors") {
+		response.status = GENERATE(HTTPStatusCode::OK_200, HTTPStatusCode::ServiceUnavailable_503);
+		REQUIRE_NOTHROW(HTTPFSUtil::ThrowIfRequestError(response, RequestType::GET_REQUEST, display_url));
+	}
+	SECTION("plain request errors take precedence over a successful status") {
+		response.url = "https://endpoint.invalid/object?private-parameter";
+		response.request_error = "connection closed";
+		REQUIRE_THROWS_MATCHES(
+		    HTTPFSUtil::ThrowIfRequestError(response, RequestType::DELETE_REQUEST, display_url), std::exception,
+		    ExceptionMatches(ExceptionType::IO,
+		                     Catch::Equals("connection closed error for HTTP DELETE to 's3://bucket/object'")));
+	}
+	SECTION("serialized exceptions retain their type and metadata") {
+		const auto type = GENERATE(ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT);
+		const unordered_map<string, string> extra_info = {
+		    {"status_code", "503"}, {"response_body", "response details"}, {"header_x-request-id", "request-42"}};
+		const Exception original(extra_info, type, "callback failed");
+		const ErrorData expected(original);
+		response.request_error = original.what();
+		auto report_error = [&]() {
+			try {
+				HTTPFSUtil::ThrowIfRequestError(response, RequestType::GET_REQUEST, display_url);
+			} catch (const std::exception &ex) {
+				CHECK(ErrorData(ex).ExtraInfo() == expected.ExtraInfo());
+				throw;
+			}
+		};
+		REQUIRE_THROWS_MATCHES(report_error(), std::exception,
+		                       ExceptionMatches(type, Catch::Equals("callback failed")));
+	}
+}
+
 TEST_CASE("HTTP GET failures retain their responses and leave output buffers untouched", "[httpfs][errors][retry]") {
 	const bool full_download = GENERATE(false, true);
 	CAPTURE(full_download);
