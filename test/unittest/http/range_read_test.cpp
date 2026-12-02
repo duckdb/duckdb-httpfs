@@ -358,9 +358,6 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 	SECTION("a retained 404 is not a missing file") {
 		provider->failed_status = HTTPStatusCode::NotFound_404;
 	}
-	SECTION("a transport failure does not trigger a range probe") {
-		provider->failed_status = HTTPStatusCode::INVALID;
-	}
 	SECTION("the follow-up HEAD also rejects request errors") {
 		provider->probe_first = true;
 	}

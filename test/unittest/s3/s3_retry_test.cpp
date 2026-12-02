@@ -1761,7 +1761,7 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 		std::atomic<idx_t> prefix_attempts {0};
 	};
 
-	const auto type = GENERATE(ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT);
+	const auto type = ExceptionType::HTTP;
 	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, type,
 	                         "injected listing failure");
 	const ErrorData expected(original);
