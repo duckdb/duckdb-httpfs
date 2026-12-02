@@ -41,7 +41,7 @@ database does not exist
 statement error
 ATTACH 'https://no-such-host.invalid/x.duckdb' AS db (READ_ONLY)
 ----
-error for HTTP
+HTTP GET error on
 
 statement ok
 ATTACH 'https://blobs.duckdb.org/databases/stations.duckdb' AS stations (READ_ONLY)
