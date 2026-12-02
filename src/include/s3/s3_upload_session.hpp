@@ -140,7 +140,7 @@ private:
 	//! Multipart initialization and completion.
 	shared_ptr<const string> EnsureMultipartUpload();
 	void PublishInitializationFailure(ErrorData error, FailureDisposition disposition) DUCKDB_EXCLUDES(state_lock);
-	string InitializeMultipartUpload();
+	string InitializeMultipartUpload(FailureDisposition &disposition);
 	void StorePartETag(idx_t part_number, string etag) DUCKDB_EXCLUDES(state_lock);
 	MultipartSnapshot GetMultipartSnapshot() DUCKDB_EXCLUDES(state_lock);
 	//! Reports whether a failed completion permits abort, independently of its exception type.
