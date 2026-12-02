@@ -462,10 +462,7 @@ void S3UploadSession::ThrowIfFailed() DUCKDB_EXCLUDES(state_lock) {
 S3RequestResult S3UploadSession::RunUploadRequest(S3RequestOperation operation, const_data_ptr_t data, idx_t size,
                                                   const S3RequestQuery &query) {
 	auto result = s3fs.get().PutRequest(*request_session, operation, path, data, size, query);
-	if (result.response->HasRequestError()) {
-		throw IOException("S3 upload request for \"%s\" could not be completed: %s", result.context.display_url,
-		                  result.response->GetRequestError());
-	}
+	HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::PUT_REQUEST, result.context.display_url);
 	return result;
 }
 
