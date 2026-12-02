@@ -186,6 +186,7 @@ static bool S3AuthParamsMatch(const S3AuthParams &left, const S3AuthParams &righ
 	       left.endpoint == right.endpoint && left.kms_key_id == right.kms_key_id &&
 	       left.url_style == right.url_style && left.use_ssl == right.use_ssl &&
 	       left.s3_url_compatibility_mode == right.s3_url_compatibility_mode &&
+	       left.enable_deprecated_url_parameters == right.enable_deprecated_url_parameters &&
 	       left.requester_pays == right.requester_pays && left.oauth2_bearer_token == right.oauth2_bearer_token;
 }
 
@@ -581,7 +582,10 @@ S3AuthParams S3AuthParams::ReadFrom(optional_ptr<FileOpener> opener, FileOpenerI
 	const char *secret_types[] = {"s3", "r2", "gcs", "aws"};
 	S3KeyValueReader secret_reader(*opener, info, secret_types, 4);
 
-	return ReadFrom(secret_reader, info.file_path);
+	auto result = ReadFrom(secret_reader, info.file_path);
+	// Read from the database setting only (never from a secret or the URL itself)
+	result.enable_deprecated_url_parameters = S3FileSystem::URLParametersEnabled(opener);
+	return result;
 }
 
 bool EndpointIsAWS(const string &endpoint) {
@@ -870,6 +874,42 @@ void S3FileSystem::ReadQueryParams(const string &url_query_param, S3AuthParams &
 	}
 }
 
+constexpr const char *S3FileSystem::URL_PARAMETERS_SETTING;
+
+bool S3FileSystem::URLParametersEnabled(optional_ptr<FileOpener> opener) {
+	Value value;
+	if (!FileOpener::TryGetCurrentSetting(opener, URL_PARAMETERS_SETTING, value)) {
+		return false;
+	}
+	// NULL (the default) and false both disable URL parameters
+	return !value.IsNull() && BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+}
+
+void S3FileSystem::SetURLParametersSetting(ClientContext &context, SetScope scope, Value &parameter) {
+	if (scope == SetScope::SESSION || scope == SetScope::LOCAL) {
+		throw InvalidInputException("%s can only be set globally", URL_PARAMETERS_SETTING);
+	}
+	// NULL and true are reversible; only an explicit false locks the setting for this database instance.
+	Value current;
+	if (context.TryGetCurrentSetting(URL_PARAMETERS_SETTING, current) && !current.IsNull() &&
+	    !BooleanValue::Get(current.DefaultCastAs(LogicalType::BOOLEAN))) {
+		const bool next_disabled =
+		    !parameter.IsNull() && !BooleanValue::Get(parameter.DefaultCastAs(LogicalType::BOOLEAN));
+		if (!next_disabled) {
+			throw InvalidInputException("%s cannot be changed after being explicitly disabled", URL_PARAMETERS_SETTING);
+		}
+	}
+}
+
+string S3FileSystem::LegacyURLBehaviorHint() {
+	return StringUtil::Format(
+	    "\nS3 URL parameters are disabled by default: '?' and the following text are part of the object key. "
+	    "If this workflow requires legacy behavior, opt in with SET %s = true. "
+	    "URL compatibility mode must also be disabled to interpret URL parameters. "
+	    "The setting cannot be re-enabled in this database instance after it has been explicitly set to false.",
+	    URL_PARAMETERS_SETTING);
+}
+
 string S3FileSystem::TryGetPrefix(const string &url) {
 	const string prefixes[] = {"s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://"};
 	for (auto &prefix : prefixes) {
@@ -902,8 +942,8 @@ ParsedS3Url S3FileSystem::S3UrlParse(string url, const S3AuthParams &params) {
 		throw IOException("URL needs to contain a bucket name");
 	}
 
-	if (params.s3_url_compatibility_mode) {
-		// In url compatibility mode, we will ignore any special chars, so query param strings are disabled
+	if (params.s3_url_compatibility_mode || !params.enable_deprecated_url_parameters) {
+		// In url compatibility mode, or with URL parameters disabled, the entire suffix is part of the object key
 		trimmed_s3_url = url;
 		key += url.substr(slash_pos);
 	} else {
@@ -1240,6 +1280,7 @@ static void AddDeleteBatchAuthKeyParts(S3DeleteBatchKeyBuilder &key_builder, con
 	key_builder.AddString(auth_params.url_style);
 	key_builder.AddBool(auth_params.use_ssl);
 	key_builder.AddBool(auth_params.s3_url_compatibility_mode);
+	key_builder.AddBool(auth_params.enable_deprecated_url_parameters);
 	key_builder.AddBool(auth_params.requester_pays);
 	key_builder.AddString(auth_params.oauth2_bearer_token);
 }
@@ -1915,6 +1956,10 @@ HTTPException S3FileSystem::GetS3Error(const S3AuthParams &s3_auth_params, const
 	}
 	if (response.status == HTTPStatusCode::Forbidden_403) {
 		extra_text += GetS3AuthError(s3_auth_params);
+	}
+	if (!s3_auth_params.enable_deprecated_url_parameters && !s3_auth_params.s3_url_compatibility_mode &&
+	    url.find('?') != string::npos) {
+		extra_text += LegacyURLBehaviorHint();
 	}
 	auto status_message = HTTPFSUtil::GetStatusMessage(response.status);
 	return HTTPException(response, "HTTP GET error reading '%s' in region '%s' (HTTP %d %s)%s", url,
