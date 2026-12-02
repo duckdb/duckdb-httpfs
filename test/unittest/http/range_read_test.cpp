@@ -45,6 +45,44 @@ TEST_CASE("HTTP file options select a named secret over path and bearer secrets"
 	}
 }
 
+TEST_CASE("HTTP read results retain their request snapshot", "[httpfs][request-session]") {
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(full_download);
+	MockS3Server server {MockS3ServerConfig()};
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, "curl", false);
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &hfh = handle->Cast<HTTPFileHandle>();
+	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	auto captured = hfh.request_session->Capture();
+	HTTPReadResult result;
+	if (full_download) {
+		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
+		REQUIRE(download);
+		result = httpfs.GetRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), *download);
+	} else {
+		char buffer = '\0';
+		result = httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		CHECK(buffer == 'a');
+	}
+	REQUIRE(result.response);
+	CHECK(result.response->status == (full_download ? HTTPStatusCode::OK_200 : HTTPStatusCode::PartialContent_206));
+	CHECK(result.display_url == server.HTTPPath());
+
+	auto params = captured.snapshot->Params();
+	params.user_agent = "new-session-agent";
+	auto publication = hfh.request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(params));
+	REQUIRE(publication.published);
+	REQUIRE(result.captured.snapshot);
+	CHECK(result.captured.snapshot.get() == captured.snapshot.get());
+	CHECK(result.captured.snapshot.get() != publication.current.snapshot.get());
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
 namespace {
 
 static void RunPersistentShortRead() {
