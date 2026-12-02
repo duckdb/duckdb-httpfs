@@ -110,7 +110,7 @@ SET enable_curl_server_cert_verification = false;
 statement error
 SELECT * FROM read_csv('hf://datasets/allowed-user/allowed-dataset/x.csv');
 ----
-<REGEX>:.*IO Error.*https://huggingface\.co/datasets/allowed-user/allowed-dataset/resolve/main/x\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 'hf://datasets/allowed-user/allowed-dataset/x\.csv'.*
 
 statement error
 SELECT * FROM glob('hf://datasets/allowed-user/allowed-dataset/*.csv');

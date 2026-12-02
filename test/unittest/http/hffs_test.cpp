@@ -100,6 +100,43 @@ public:
 
 } // namespace
 
+TEST_CASE("Hugging Face HEAD transport failures retain their logical path without probing", "[httpfs][hffs][head]") {
+	class CountingHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override {
+			HTTPFSCurlUtil::PrepareAttempt(request, attempt, max_attempts);
+			if (request.type == RequestType::HEAD_REQUEST) {
+				head_attempts++;
+			} else if (request.type == RequestType::GET_REQUEST) {
+				get_attempts++;
+			}
+		}
+
+		idx_t head_attempts = 0;
+		idx_t get_attempts = 0;
+	};
+	CountingHTTPUtil http_util;
+	auto params = http_util.InitializeParameters(nullptr, nullptr);
+	auto &httpfs_params = params->Cast<HTTPFSParams>();
+	httpfs_params.retries = 2;
+	httpfs_params.retry_wait_ms = 0;
+	httpfs_params.timeout = 1;
+	auto session = make_shared_ptr<HTTPRequestSession>(make_shared_ptr<HTTPRequestSnapshot>(httpfs_params));
+	ParsedHFUrl url;
+	url.endpoint = "http://127.0.0.1:1";
+	url.repository = "test/repo";
+	url.path = "/file.bin";
+	const OpenFileInfo file("hf://datasets/test/repo/file.bin");
+	HuggingFaceFileSystem fs;
+	HFFileHandle handle(fs, std::move(url), file, FileFlags::FILE_FLAGS_READ, std::move(session));
+	REQUIRE_THROWS_MATCHES(
+	    handle.Initialize(file, nullptr), std::exception,
+	    ExceptionMatches(ExceptionType::IO,
+	                     Catch::Contains("error for HTTP HEAD to 'hf://datasets/test/repo/file.bin'")));
+	CHECK(http_util.head_attempts == 3);
+	CHECK(http_util.get_attempts == 0);
+}
+
 TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hffs][error]") {
 	MockS3ServerConfig config;
 	config.failures.transient_get_failures = 1;
