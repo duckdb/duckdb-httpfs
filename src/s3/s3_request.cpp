@@ -699,24 +699,6 @@ static bool IsThrottledReceivedResponse(const S3RequestData &request_data, const
 	return HasThrottlingErrorCode(response);
 }
 
-bool S3RequestExecutor::RepairState::TryRepairRequest(const S3RequestData &request_data, const HTTPResponse &response,
-                                                      const RefreshCallback &refresh_auth_params,
-                                                      const SetRegionCallback &set_region) {
-	D_ASSERT(!response.HasRequestError());
-	// Refresh first, it may change the endpoint and invalidate this response's region hint.
-	if (!retried_auth_refresh && IsAuthRefreshStatus(response) && refresh_auth_params(request_data)) {
-		retried_auth_refresh = true;
-		return true;
-	}
-	string correct_region;
-	if (!retried_region && GetRegionRedirect(response, request_data.auth_params, correct_region).IsValid()) {
-		set_region(request_data, correct_region);
-		retried_region = true;
-		return true;
-	}
-	return false;
-}
-
 HTTPRetryDecision S3RequestExecutor::ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
                                                      const FreshConnectionCallback &fresh_connection,
                                                      const ReceivedResponseCallback &response_callback) {
@@ -746,8 +728,6 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
                                        const RefreshCallback &refresh_auth_params, const SetRegionCallback &set_region,
                                        const FreshConnectionCallback &fresh_connection,
                                        const ReceivedResponseCallback &response_callback) {
-	// Allow one credential refresh and one region correction per operation.
-	RepairState repairs;
 	HTTPRetryBudget retry_budget(session.Capture().snapshot->Params());
 	S3RequestResult result {};
 	retry_budget.Run([&]() {
@@ -755,7 +735,12 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 		auto response = request(request_data);
 		auto decision = HTTPRetryDecision::Finish();
 		if (response && !response->HasRequestError()) {
-			if (repairs.TryRepairRequest(request_data, *response, refresh_auth_params, set_region)) {
+			string correct_region;
+			// Refresh first, it may change the endpoint and invalidate this response's region hint.
+			if (IsAuthRefreshStatus(*response) && refresh_auth_params(request_data)) {
+				decision = HTTPRetryDecision::Correction();
+			} else if (GetRegionRedirect(*response, request_data.auth_params, correct_region).IsValid()) {
+				set_region(request_data, correct_region);
 				decision = HTTPRetryDecision::Correction();
 			} else {
 				decision = ProcessResponse(request_data, *response, fresh_connection, response_callback);
