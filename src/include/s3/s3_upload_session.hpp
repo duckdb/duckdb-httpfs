@@ -143,7 +143,8 @@ private:
 	string InitializeMultipartUpload();
 	void StorePartETag(idx_t part_number, string etag) DUCKDB_EXCLUDES(state_lock);
 	MultipartSnapshot GetMultipartSnapshot() DUCKDB_EXCLUDES(state_lock);
-	void CompleteMultipartUpload();
+	//! Reports whether a failed completion permits abort, independently of its exception type.
+	void CompleteMultipartUpload(FailureDisposition &disposition);
 
 	//! S3 upload and cleanup requests.
 	S3RequestResult RunUploadRequest(S3RequestOperation operation, const_data_ptr_t data, idx_t size,
