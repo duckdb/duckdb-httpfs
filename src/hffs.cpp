@@ -1,12 +1,12 @@
 #include "hffs.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
 
-#include <sstream>
 #include <string>
 
 namespace duckdb {
@@ -44,12 +44,10 @@ HFFileHandle::~HFFileHandle() = default;
 
 string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestSession &session,
                                             string &next_page_url) {
-	string link_header_result;
 	auto captured = session.Capture();
 	auto session_request = captured.snapshot->CreateRequest();
 	auto &http_params = *session_request.params;
 
-	std::stringstream response;
 	string fragment_next_page_url = next_page_url;
 	if (StringUtil::StartsWith(next_page_url, url.endpoint)) {
 		fragment_next_page_url = next_page_url.substr(url.endpoint.size());
@@ -57,36 +55,29 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	if (!StringUtil::StartsWith(fragment_next_page_url, "/")) {
 		fragment_next_page_url = "/" + fragment_next_page_url;
 	}
-	GetRequestInfo get_request(
-	    url.endpoint + fragment_next_page_url, session_request.headers, http_params,
-	    [&](const HTTPResponse &response) {
-		    if (static_cast<int>(response.status) >= 400) {
-			    throw HTTPFSUtil::GetHTTPStatusError(response, RequestType::GET_REQUEST, "listing", next_page_url);
-		    }
-		    if (response.HasHeader("Link")) {
-			    link_header_result = response.GetHeaderValue("Link");
-		    }
-		    return true;
-	    },
-	    [&](const_data_ptr_t data, idx_t data_length) {
-		    response << string(const_char_ptr_cast(data), data_length);
-		    return true;
-	    });
+	GetRequestInfo get_request(url.endpoint + fragment_next_page_url, session_request.headers, http_params, nullptr,
+	                           nullptr);
+	// Return failed responses so the checks below can report a listing error.
+	get_request.try_request = true;
 	auto res = session.Request(get_request);
 	if (res->HasRequestError()) {
-		throw IOException(res->GetRequestError() + " error for HTTP GET to '" + next_page_url + "'");
+		// Request errors may contain plain text or a serialized exception.
+		const ErrorData error(res->GetRequestError());
+		const auto &message = error.Type() == ExceptionType::INVALID ? res->GetRequestError() : error.RawMessage();
+		throw IOException("%s error for HTTP GET to '%s'", message, next_page_url);
 	}
 	if (res->status != HTTPStatusCode::OK_200) {
 		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", next_page_url);
 	}
 
+	const auto link_header_result = res->HasHeader("Link") ? res->GetHeaderValue("Link") : string();
 	if (!link_header_result.empty()) {
 		next_page_url = ParseNextUrlFromLinkHeader(link_header_result);
 	} else {
 		next_page_url = "";
 	}
 
-	return response.str();
+	return std::move(res->body);
 }
 
 static bool Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
