@@ -121,8 +121,8 @@ static void RunPersistentShortRead(bool metadata_probe) {
 	INFO(MockS3DescribeObservations(observations));
 	REQUIRE(error.HasError());
 	INFO(error.Message());
-	CHECK(error.Type() == ExceptionType::HTTP);
-	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error on '" + server.HTTPPath() + "'"));
+	CHECK(error.Type() == ExceptionType::IO);
+	CHECK(StringUtil::Contains(error.RawMessage(), "error for HTTP GET to '" + server.HTTPPath() + "'"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "transport failure"));
 	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 206, metadata_probe ? "bytes=0-1" : expected_range) == 4);
 }
@@ -427,7 +427,7 @@ TEST_CASE("HTTP GET request errors take precedence over precondition failures", 
 			handle->Read(QueryContext(*con.context), &buffer, 1, 0);
 		}
 	};
-	auto type = request_error && serialized ? ExceptionType::IO : ExceptionType::HTTP;
+	auto type = request_error ? ExceptionType::IO : ExceptionType::HTTP;
 	auto message = request_error ? "incomplete response" : "changed after it was opened";
 	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(type, Catch::Contains(message)));
 	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");

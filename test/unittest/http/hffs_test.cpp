@@ -132,16 +132,22 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 	CHECK(MockS3HeaderValues(observations[0], "X-HF-Test") == vector<string> {"present"});
 }
 
-TEST_CASE("Hugging Face list request errors decode serialized exceptions", "[httpfs][hffs][error]") {
+TEST_CASE("Hugging Face list request errors preserve exception types", "[httpfs][hffs][error]") {
 	class FailingHTTPUtil : public HTTPFSCurlUtil {
 	public:
 		unique_ptr<HTTPResponse> SendRequest(BaseRequest &, unique_ptr<HTTPClient> &) override {
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			response->request_error = IOException("listing failed").what();
+			response->request_error = request_error;
 			return response;
 		}
+
+		string request_error;
 	};
+	const auto type =
+	    GENERATE(ExceptionType::INVALID, ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT);
 	FailingHTTPUtil http_util;
+	http_util.request_error =
+	    type == ExceptionType::INVALID ? "listing failed" : Exception(type, "listing failed").what();
 	HTTPFSParams params(http_util);
 	params.retries = 0;
 	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params));
@@ -149,10 +155,12 @@ TEST_CASE("Hugging Face list request errors decode serialized exceptions", "[htt
 	url.endpoint = "http://127.0.0.1:1";
 	auto next_page_url = url.endpoint + "/listing";
 
-	REQUIRE_THROWS_MATCHES(
-	    TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url), std::exception,
-	    ExceptionMatches(ExceptionType::IO,
-	                     Catch::Equals("listing failed error for HTTP GET to 'http://127.0.0.1:1/listing'")));
+	const auto expected_type = type == ExceptionType::INVALID ? ExceptionType::IO : type;
+	const auto expected_message = type == ExceptionType::INVALID
+	                                  ? "listing failed error for HTTP GET to 'http://127.0.0.1:1/listing'"
+	                                  : "listing failed";
+	REQUIRE_THROWS_MATCHES(TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url), std::exception,
+	                       ExceptionMatches(expected_type, Catch::Equals(expected_message)));
 }
 
 TEST_CASE("Hugging Face list retries discard partial listing data and pagination", "[httpfs][hffs][retry]") {
