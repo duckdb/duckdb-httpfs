@@ -244,9 +244,7 @@ shared_ptr<const ErrorData> S3UploadSession::AbortMultipartUpload(const string &
 		auto request_result =
 		    s3fs.get().DeleteRequest(*request_session, S3RequestOperation::ABORT_MULTIPART_UPLOAD, path, query);
 		auto &response = request_result.response;
-		if (response->HasRequestError()) {
-			throw IOException(response->GetRequestError());
-		}
+		HTTPFSUtil::ThrowIfRequestError(*response, RequestType::DELETE_REQUEST, request_result.context.display_url);
 		if (response->status == HTTPStatusCode::NoContent_204) {
 			return nullptr;
 		}
@@ -256,11 +254,10 @@ shared_ptr<const ErrorData> S3UploadSession::AbortMultipartUpload(const string &
 		return make_shared_ptr<const ErrorData>(contextual_error);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
-		auto message =
-		    StringUtil::Format("Failed to abort S3 multipart upload for \"%s\": the cleanup request could not "
-		                       "be completed",
-		                       GetDisplayPath());
-		return make_shared_ptr<const ErrorData>(error.Type(), std::move(message));
+		auto message = StringUtil::Format("Failed to abort S3 multipart upload for \"%s\": %s", GetDisplayPath(),
+		                                  error.RawMessage());
+		auto contextual_error = Exception(error.ExtraInfo(), error.Type(), message);
+		return make_shared_ptr<const ErrorData>(contextual_error);
 	}
 }
 
