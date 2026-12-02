@@ -1,0 +1,53 @@
+# name: test/sql/httpfs/get_transport_error.test
+# description: Returned GET transport failures retain their cause and request context
+# group: [httpfs]
+
+require httpfs
+
+set ignore_error_messages
+
+statement ok
+SET httpfs_client_implementation='curl';
+
+statement ok
+SET force_download=true;
+
+statement ok
+SET http_retries=0;
+
+statement ok
+SET http_timeout=1;
+
+statement ok
+CREATE SECRET transport_error (TYPE S3, KEY_ID 'test-key', SECRET 'test-secret', REGION 'us-east-1', ENDPOINT '127.0.0.1:1', URL_STYLE 'path', USE_SSL false);
+
+statement ok
+SET s3_enable_deprecated_url_parameters=true;
+
+# The local endpoint is a closed port.
+statement error
+SELECT * FROM read_blob('http://127.0.0.1:1/full-download-transport-error');
+----
+<REGEX>:.*HTTP Error: HTTP GET error on 'http://127\.0\.0\.1:1/full-download-transport-error': no HTTP response \(transport failure:.*
+
+statement error
+SELECT * FROM read_blob('s3://transport-errors/file.bin');
+----
+<REGEX>:.*HTTP Error: HTTP GET error reading 's3://transport-errors/file.bin': no HTTP response \(transport failure:.*
+
+# Diagnostics must not expose credentials passed in a legacy URL parameter.
+statement error
+SELECT * FROM read_blob('s3://transport-errors/file.bin?s3_secret_access_key=private-parameter');
+----
+<REGEX>:.*HTTP Error: HTTP GET error reading 's3://transport-errors/file.bin': no HTTP response \(transport failure:.*
+
+statement error
+SELECT * FROM read_blob('s3://transport-errors/file.bin?s3_secret_access_key=private-parameter');
+----
+<!REGEX>:.*private-parameter.*
+
+# Listing errors use the S3 path, not the HTTP endpoint.
+statement error
+SELECT * FROM glob('s3://transport-errors/*.bin');
+----
+<REGEX>:.*IO Error: .* error for HTTP GET to 's3://transport-errors'.*

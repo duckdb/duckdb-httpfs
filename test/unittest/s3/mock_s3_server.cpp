@@ -661,6 +661,9 @@ public:
 		response.set_content(StringUtil::Format("<Error><Code>%s</Code><Message>stale credentials</Message></Error>",
 		                                        config.auth.stale_error_code),
 		                     "application/xml");
+		for (const auto &header : config.auth.response_headers) {
+			response.set_header(header.first, header.second);
+		}
 		Record(request, response.status);
 	}
 
