@@ -2259,22 +2259,23 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 		idx_t attempts = 0;
 		auto request = [&](S3RequestData &request_data) {
 			attempts++;
-			if (attempts == 2) {
+			if (attempts == 2 || attempts == 3) {
+				const string region = attempts == 2 ? "eu-west-1" : "eu-central-1";
 				auto response = make_uniq<HTTPResponse>(body_redirect ? HTTPStatusCode::BadRequest_400
 				                                                      : HTTPStatusCode::MovedPermanently_301);
 				if (body_redirect) {
 					response->body =
-					    "<Error><Code>AuthorizationHeaderMalformed</Code><Region>eu-west-1</Region></Error>";
+					    "<Error><Code>AuthorizationHeaderMalformed</Code><Region>" + region + "</Region></Error>";
 				} else {
-					response->headers.InsertIfAbsent("x-amz-bucket-region", "eu-west-1");
+					response->headers.InsertIfAbsent("x-amz-bucket-region", region);
 				}
 				if (throw_redirect) {
 					throw HTTPException(*response, "region correction");
 				}
 				return response;
 			}
-			if (attempts > 2) {
-				REQUIRE(request_data.auth_params.GetCredentials().region == "eu-west-1");
+			if (attempts > 3) {
+				REQUIRE(request_data.auth_params.GetCredentials().region == "eu-central-1");
 			}
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
 			response->body = "<Error><Code>RequestTimeout</Code></Error>";
@@ -2286,12 +2287,59 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 			REQUIRE(attempts == 2);
 		} else {
 			auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, request);
-			REQUIRE(attempts == 3);
+			REQUIRE(attempts == 4);
 			REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
 		}
 		CHECK(session.Capture().snapshot->Cast<S3RequestSnapshot>().auth_params.GetCredentials().region ==
-		      (throw_redirect ? "us-east-1" : "eu-west-1"));
+		      (throw_redirect ? "us-east-1" : "eu-central-1"));
 	}
+}
+
+TEST_CASE("S3 repairs share core's correction limit", "[httpfs][s3][retry][shared_retry]") {
+	const string correction = GENERATE("authentication", "region", "mixed");
+	CAPTURE(correction);
+	HTTPFSUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.retry_wait_ms = 0;
+	auto config = TestAuthConfig();
+	config.credentials.region = "us-east-1";
+	config.credentials.access_key_id = "key-0";
+	config.credentials.secret_access_key = "secret";
+	auto snapshot = make_shared_ptr<S3RequestSnapshot>(params, ResolveTestAuth(config), OpenFileInfo("s3://bucket/key"),
+	                                                   weak_ptr<ClientContext>(), false);
+	HTTPRequestSession session(snapshot);
+	::AESStateSSLFactory encryption_util;
+	S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::GET_OBJECT, {}, "", "", ""};
+	idx_t attempts = 0;
+	shared_ptr<const HTTPRequestSnapshot> last_snapshot;
+	auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, [&](S3RequestData &request_data) {
+		attempts++;
+		REQUIRE(attempts <= HTTPRetryBudget::MAX_CORRECTIONS + 1);
+		last_snapshot = request_data.captured.snapshot;
+		const bool refresh = correction == "authentication" || (correction == "mixed" && attempts % 2 != 0);
+		auto response =
+		    make_uniq<HTTPResponse>(refresh ? HTTPStatusCode::Forbidden_403 : HTTPStatusCode::MovedPermanently_301);
+		response->headers.InsertIfAbsent("X-Request-Id", to_string(attempts));
+		if (refresh) {
+			// Publish refreshed credentials while the failed request is in flight.
+			auto replacement = request_data.captured.snapshot->Cast<S3RequestSnapshot>().Copy();
+			config.credentials.access_key_id = "key-" + to_string(attempts);
+			config.credentials.region = request_data.auth_params.GetCredentials().region;
+			replacement->auth_params = ResolveTestAuth(config);
+			replacement->credential_generation++;
+			REQUIRE(session.TryPublish(request_data.captured.snapshot, std::move(replacement)).published);
+		} else {
+			const auto region =
+			    request_data.auth_params.GetCredentials().region == "us-east-1" ? "eu-west-1" : "us-east-1";
+			response->headers.InsertIfAbsent("x-amz-bucket-region", region);
+		}
+		return response;
+	});
+	REQUIRE(attempts == HTTPRetryBudget::MAX_CORRECTIONS + 1);
+	REQUIRE(result.response);
+	CHECK(result.response->headers.GetHeaderValue("X-Request-Id") == to_string(attempts));
+	CHECK(result.context.captured.snapshot == last_snapshot);
 }
 
 TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[httpfs][s3][refresh][retry]") {
