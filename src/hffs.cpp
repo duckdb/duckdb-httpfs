@@ -7,7 +7,6 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
 
-#include <sstream>
 #include <string>
 
 namespace duckdb {
@@ -49,7 +48,6 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	auto session_request = captured.snapshot->CreateRequest();
 	auto &http_params = *session_request.params;
 
-	std::stringstream response;
 	string fragment_next_page_url = next_page_url;
 	if (StringUtil::StartsWith(next_page_url, url.endpoint)) {
 		fragment_next_page_url = next_page_url.substr(url.endpoint.size());
@@ -57,18 +55,8 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	if (!StringUtil::StartsWith(fragment_next_page_url, "/")) {
 		fragment_next_page_url = "/" + fragment_next_page_url;
 	}
-	GetRequestInfo get_request(
-	    url.endpoint + fragment_next_page_url, session_request.headers, http_params,
-	    [&](const HTTPResponse &) {
-		    // Discard any partial body from an earlier attempt.
-		    response.str("");
-		    response.clear();
-		    return true;
-	    },
-	    [&](const_data_ptr_t data, idx_t data_length) {
-		    response << string(const_char_ptr_cast(data), data_length);
-		    return true;
-	    });
+	GetRequestInfo get_request(url.endpoint + fragment_next_page_url, session_request.headers, http_params, nullptr,
+	                           nullptr);
 	// Return failed responses so the checks below can report a listing error.
 	get_request.try_request = true;
 	auto res = session.Request(get_request);
@@ -89,7 +77,7 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 		next_page_url = "";
 	}
 
-	return response.str();
+	return std::move(res->body);
 }
 
 static bool Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
