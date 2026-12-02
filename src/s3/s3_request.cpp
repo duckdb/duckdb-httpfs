@@ -1010,28 +1010,30 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRea
 	}
 }
 
-unique_ptr<HTTPResponse> S3FileSystem::HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
+HTTPRequestResult S3FileSystem::HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
-	return S3RequestExecutor::RunHandle(
-	           GetEncryptionUtil(), s3_handle,
-	           S3RequestSpec {s3_url, S3RequestOperation::HEAD_OBJECT, {}, "", "", "", s3_handle.requested_version},
-	           [&](S3RequestData &request_data) {
-		           auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		           return RunHeadRequest(
-		               request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
-			               return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		               });
-	           })
-	    .response;
+	auto result = S3RequestExecutor::RunHandle(
+	    GetEncryptionUtil(), s3_handle,
+	    S3RequestSpec {s3_url, S3RequestOperation::HEAD_OBJECT, {}, "", "", "", s3_handle.requested_version},
+	    [&](S3RequestData &request_data) {
+		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		    return RunHeadRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
+			    return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		    });
+	    });
+	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
 }
 
-HTTPException S3FileSystem::GetReadHTTPError(FileHandle &, const HTTPReadResult &result) {
-	S3RequestContext context {S3RequestOperation::GET_OBJECT, result.captured, result.display_url};
+HTTPException S3FileSystem::GetHTTPError(const HTTPRequestResult &result, RequestType request_type) {
+	D_ASSERT(request_type == RequestType::HEAD_REQUEST || request_type == RequestType::GET_REQUEST);
+	auto operation =
+	    request_type == RequestType::HEAD_REQUEST ? S3RequestOperation::HEAD_OBJECT : S3RequestOperation::GET_OBJECT;
+	S3RequestContext context {operation, result.captured, result.display_url};
 	return S3RequestUtil::GetRequestError(context, *result.response);
 }
 
-HTTPReadResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                        const HTTPReadConfig &read_config, CachedFileDownload &download) {
+HTTPRequestResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+                                           const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
@@ -1045,9 +1047,9 @@ HTTPReadResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPH
 	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
 }
 
-HTTPReadResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                             const HTTPReadConfig &read_config, idx_t file_offset,
-                                             data_ptr_t buffer_out, idx_t buffer_out_len) {
+HTTPRequestResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+                                                const HTTPReadConfig &read_config, idx_t file_offset,
+                                                data_ptr_t buffer_out, idx_t buffer_out_len) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
@@ -1138,25 +1140,6 @@ HTTPException S3RequestUtil::GetError(const S3AuthParams &s3_auth_params, const 
 		extra_text += S3Settings::LegacyURLBehaviorHint();
 	}
 	return HTTPFSUtil::GetHTTPStatusError(response, request_type, operation, display_url, extra_text);
-}
-
-HTTPException S3FileSystem::GetHTTPError(FileHandle &handle, const HTTPResponse &response, RequestType request_type,
-                                         const string &url) {
-	auto &s3_handle = handle.Cast<S3FileHandle>();
-	auto captured = s3_handle.request_session->Capture();
-	auto &auth_params = captured.snapshot->Cast<S3RequestSnapshot>().auth_params;
-	const char *description = "sending a request to";
-	if (request_type == RequestType::HEAD_REQUEST) {
-		description = "checking";
-	} else if (request_type == RequestType::GET_REQUEST) {
-		description = "reading";
-	} else if (request_type == RequestType::PUT_REQUEST) {
-		description = "uploading to";
-	} else if (request_type == RequestType::DELETE_REQUEST) {
-		description = "deleting";
-	}
-	return S3RequestUtil::GetError(auth_params, response, request_type, description,
-	                               S3Url::GetDisplayUrl(url, auth_params));
 }
 
 shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(optional_ptr<FileOpener> opener,

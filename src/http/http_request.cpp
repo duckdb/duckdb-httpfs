@@ -258,12 +258,13 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh,
 	return context.Finalize(send_request(get_request), get_request);
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
+HTTPRequestResult HTTPFileSystem::HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	return RunHeadRequest(url, session_request.headers, *session_request.params,
-	                      [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	auto response = RunHeadRequest(url, session_request.headers, *session_request.params,
+	                               [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	return {std::move(response), std::move(captured), url};
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
@@ -335,18 +336,13 @@ HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, Reque
 	                     display_url, response.status, reason, details);
 }
 
-HTTPException HTTPFileSystem::GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
-                                           const string &url) {
+HTTPException HTTPFileSystem::GetHTTPError(const HTTPRequestResult &result, RequestType request_type) {
 	string details;
-	if (response.status == HTTPStatusCode::RangeNotSatisfiable_416) {
+	if (result.response->status == HTTPStatusCode::RangeNotSatisfiable_416) {
 		details = " This could mean the file was changed. Try disabling the duckdb http metadata cache "
 		          "if enabled, and confirm the server supports range requests.";
 	}
-	return HTTPFSUtil::GetHTTPStatusError(response, request_type, "on", url, details);
-}
-
-HTTPException HTTPFileSystem::GetReadHTTPError(FileHandle &handle, const HTTPReadResult &result) {
-	return GetHTTPError(handle, *result.response, RequestType::GET_REQUEST, result.display_url);
+	return HTTPFSUtil::GetHTTPStatusError(*result.response, request_type, "on", result.display_url, details);
 }
 
 void HTTPFileSystem::ValidateResponseVersion(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
@@ -391,7 +387,7 @@ void HTTPFileSystem::ValidateCachedFile(HTTPFileHandle &hfh, const HTTPReadConfi
 }
 
 void HTTPFileSystem::ThrowIfReadConditionFailed(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
-                                                const HTTPReadResult &result) {
+                                                const HTTPRequestResult &result) {
 	auto &response = *result.response;
 	if (response.status != HTTPStatusCode::PreconditionFailed_412 ||
 	    read_config.condition.type == HTTPReadConditionType::NONE) {
@@ -403,8 +399,8 @@ void HTTPFileSystem::ThrowIfReadConditionFailed(HTTPFileHandle &hfh, const HTTPR
 	                    result.display_url, read_config.condition.value);
 }
 
-HTTPReadResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-                                          const HTTPReadConfig &read_config, CachedFileDownload &download) {
+HTTPRequestResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+                                             const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
@@ -413,9 +409,9 @@ HTTPReadResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHe
 	return {std::move(response), std::move(captured), std::move(url)};
 }
 
-HTTPReadResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-                                               const HTTPReadConfig &read_config, idx_t file_offset,
-                                               data_ptr_t buffer_out, idx_t buffer_out_len) {
+HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+                                                  const HTTPReadConfig &read_config, idx_t file_offset,
+                                                  data_ptr_t buffer_out, idx_t buffer_out_len) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
