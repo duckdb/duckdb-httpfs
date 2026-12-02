@@ -76,11 +76,7 @@ struct S3ListRequestResult {
 			return;
 		}
 		auto &http_response = *failure->response;
-		if (http_response.HasRequestError()) {
-			auto display_url = failure->context.display_url;
-			StringUtil::RTrim(display_url, "/");
-			throw IOException("%s error for HTTP GET to '%s'", http_response.GetRequestError(), display_url);
-		}
+		HTTPFSUtil::ThrowIfRequestError(http_response, RequestType::GET_REQUEST, failure->context.display_url);
 		throw S3RequestUtil::GetRequestError(failure->context, http_response);
 	}
 };

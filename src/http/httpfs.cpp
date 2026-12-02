@@ -407,11 +407,7 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 
 void HTTPFileSystem::ThrowReadError(FileHandle &handle, HTTPReadResult result) {
 	D_ASSERT(result.response);
-	auto &request_error = result.response->GetRequestError();
-	if (!request_error.empty() && request_error[0] == '{') {
-		// a serialized exception from a response handler: rethrow it as itself
-		ErrorData(request_error).Throw();
-	}
+	HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::GET_REQUEST, result.display_url);
 	throw GetReadHTTPError(handle, result);
 }
 

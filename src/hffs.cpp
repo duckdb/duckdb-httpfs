@@ -1,6 +1,5 @@
 #include "hffs.hpp"
 
-#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/path.hpp"
@@ -60,12 +59,7 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	// Return failed responses so the checks below can report a listing error.
 	get_request.try_request = true;
 	auto res = session.Request(get_request);
-	if (res->HasRequestError()) {
-		// Request errors may contain plain text or a serialized exception.
-		const ErrorData error(res->GetRequestError());
-		const auto &message = error.Type() == ExceptionType::INVALID ? res->GetRequestError() : error.RawMessage();
-		throw IOException("%s error for HTTP GET to '%s'", message, next_page_url);
-	}
+	HTTPFSUtil::ThrowIfRequestError(*res, RequestType::GET_REQUEST, next_page_url);
 	if (res->status != HTTPStatusCode::OK_200) {
 		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", next_page_url);
 	}
