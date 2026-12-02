@@ -1018,15 +1018,31 @@ bool HTTPFileHandle::TryLoadFileInfoWithoutRequest() {
 	return false;
 }
 
+static bool CanProbeFileInfoWithRange(HTTPStatusCode status) {
+	switch (status) {
+	case HTTPStatusCode::BadRequest_400:
+		// A GET body can expose an S3 region correction that HEAD cannot report.
+		return true;
+	case HTTPStatusCode::Unauthorized_401:
+	case HTTPStatusCode::Forbidden_403:
+		// Preserve GET fallback for method-specific authorization and fuller error details.
+		return true;
+	case HTTPStatusCode::MethodNotAllowed_405:
+	case HTTPStatusCode::NotImplemented_501:
+		// HEAD may be unsupported even when GET works.
+		return true;
+	default:
+		return false;
+	}
+}
+
 unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, timestamp_t &request_time,
                                                          timestamp_t &response_time) {
 	request_time = Timestamp::GetCurrentTimestamp();
 	auto result = hfs.HeadRequest(*this, path, {});
 	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
-	// FIXME: With the core error contract update, replace this retryability check with an explicit HEAD fallback policy.
-	// For now, preserve core's previous throwing behavior rather than granting a fresh GET retry budget.
-	if (response->HasRequestError() || HTTPUtil::IsRetryableStatus(response->status)) {
+	if (response->HasRequestError()) {
 		hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
 	}
 	if (response->status == HTTPStatusCode::OK_200) {
@@ -1044,8 +1060,7 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, ti
 		length = 0;
 		return nullptr;
 	}
-	if (flags.OpenForReading() && response->status != HTTPStatusCode::NotFound_404 &&
-	    response->status != HTTPStatusCode::MovedPermanently_301) {
+	if (flags.OpenForReading() && CanProbeFileInfoWithRange(response->status)) {
 		return RetryFileInfoWithRange(hfs, request_time, response_time);
 	}
 	hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
@@ -1078,17 +1093,15 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 		auto head_result = hfs.HeadRequest(*this, path, {});
 		auto &head_response = head_result.response;
 		response_time = Timestamp::GetCurrentTimestamp();
-		// FIXME: Revisit status reporting with the core error contract update, this preserves core's previous HTTP error.
-		if (head_response->HasRequestError() || HTTPUtil::IsRetryableStatus(head_response->status)) {
+		if (head_response->HasRequestError()) {
 			hfs.ThrowRequestError(head_result, RequestType::HEAD_REQUEST);
 		}
 		if (head_response->status == HTTPStatusCode::OK_200) {
 			return std::move(head_response);
 		}
-		throw IOException("Unable to determine the size of \"%s\": the HEAD request failed with %d, and the ranged GET "
-		                  "used instead did not expose Content-Range (a browser hides it unless the server's CORS "
-		                  "rules expose it)",
-		                  head_result.display_url, static_cast<int>(head_response->status));
+		const ErrorData error(hfs.GetHTTPError(head_result, RequestType::HEAD_REQUEST));
+		error.Throw("Unable to determine the file size: the ranged GET did not expose "
+		            "Content-Range (a browser hides it unless the server's CORS rules expose it).\n\n");
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 || response->status == HTTPStatusCode::Accepted_202 ||
 	    response->status == HTTPStatusCode::OK_200) {

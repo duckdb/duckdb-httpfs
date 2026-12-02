@@ -354,6 +354,91 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 	con.Rollback();
 }
 
+TEST_CASE("HTTP metadata probes only follow eligible HEAD responses", "[httpfs][head][range-probe]") {
+	class MetadataHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit MetadataHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &) override {
+			if (request.type == RequestType::HEAD_REQUEST) {
+				head_requests++;
+				auto response = make_uniq<HTTPResponse>(
+				    follow_up && head_requests == 1 ? HTTPStatusCode::MethodNotAllowed_405 : head_status);
+				response->reason = "HEAD rejected";
+				response->headers.Set("X-Request-Id", "head-response");
+				return response;
+			}
+			REQUIRE(request.type == RequestType::GET_REQUEST);
+			get_requests++;
+			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::PartialContent_206);
+			response->headers.Set("Content-Length", "2");
+			if (!follow_up) {
+				response->headers.Set("Content-Range", "bytes 0-1/1234");
+			}
+			return response;
+		}
+
+		HTTPStatusCode head_status = HTTPStatusCode::OK_200;
+		bool follow_up = false;
+		idx_t head_requests = 0;
+		idx_t get_requests = 0;
+	};
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, "curl", false);
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	auto provider = make_shared_ptr<MetadataHTTPUtil>(*db.instance);
+	bool expect_probe_success = false;
+	SECTION("method and authorization failures allow a range probe") {
+		provider->head_status =
+		    GENERATE(HTTPStatusCode::BadRequest_400, HTTPStatusCode::Unauthorized_401, HTTPStatusCode::Forbidden_403,
+		             HTTPStatusCode::MethodNotAllowed_405, HTTPStatusCode::NotImplemented_501);
+		expect_probe_success = true;
+	}
+	SECTION("other statuses do not start a range probe") {
+		provider->head_status = GENERATE(HTTPStatusCode::MovedPermanently_301, HTTPStatusCode::NotFound_404,
+		                                 HTTPStatusCode::Conflict_409, HTTPStatusCode::Gone_410,
+		                                 HTTPStatusCode::TooManyRequests_429, HTTPStatusCode::InternalServerError_500);
+	}
+	SECTION("a rejected follow-up HEAD retains its HTTP error and explains the missing size") {
+		provider->follow_up = true;
+		provider->head_status = GENERATE(HTTPStatusCode::Forbidden_403, HTTPStatusCode::InternalServerError_500);
+	}
+	CAPTURE(provider->head_status, provider->follow_up);
+	db.instance->config.SetHTTPUtil(provider);
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	ErrorData error;
+	unique_ptr<FileHandle> handle;
+	try {
+		handle =
+		    fs.OpenFile("http://127.0.0.1:1/metadata", FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	} catch (const std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	INFO(error.Message());
+	if (expect_probe_success) {
+		REQUIRE_FALSE(error.HasError());
+		REQUIRE(handle);
+		CHECK(handle->GetFileSize() == 1234);
+	} else {
+		REQUIRE(error.HasError());
+		REQUIRE(error.Type() == ExceptionType::HTTP);
+		CHECK(error.ExtraInfo().at("status_code") == to_string(static_cast<int>(provider->head_status)));
+		CHECK(error.ExtraInfo().at("reason") == "HEAD rejected");
+		CHECK(error.ExtraInfo().at("header_X-Request-Id") == "head-response");
+		CHECK(StringUtil::Contains(error.RawMessage(), "http://127.0.0.1:1/metadata"));
+		if (provider->follow_up) {
+			CHECK(StringUtil::Contains(error.RawMessage(), "did not expose Content-Range"));
+		}
+	}
+	CHECK(provider->head_requests == (provider->follow_up ? 2 : 1));
+	CHECK(provider->get_requests == (expect_probe_success || provider->follow_up ? 1 : 0));
+	con.Rollback();
+}
+
 TEST_CASE("HTTP request error reporting preserves error types and context", "[httpfs][errors]") {
 	HTTPResponse response(HTTPStatusCode::OK_200);
 	const string display_url = "s3://bucket/object";
