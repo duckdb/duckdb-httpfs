@@ -46,7 +46,7 @@ SELECT * FROM glob('s3://allowed-bucket/*.csv');
 statement error
 COPY (SELECT 42 AS i) TO 's3://allowed-bucket/out.csv';
 ----
-<REGEX>:.*IO Error.*s3://allowed-bucket/out\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP PUT to 's3://allowed-bucket/out\.csv'.*
 
 statement error
 SELECT * FROM read_csv('s3://other-bucket/x.csv');
