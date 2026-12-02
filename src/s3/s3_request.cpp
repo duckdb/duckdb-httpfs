@@ -452,22 +452,6 @@ static bool IsAuthRefreshErrorBody(const string &body) {
 	return error.code == "ExpiredToken" || error.code == "InvalidToken" || error.code == "TokenRefreshRequired";
 }
 
-static bool IsAuthRefreshStatus(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto entry = extra_info.find("status_code");
-	if (entry == extra_info.end()) {
-		return false;
-	}
-	if (entry->second == "401" || entry->second == "403") {
-		return true;
-	}
-	if (entry->second != "400") {
-		return false;
-	}
-	auto body_entry = extra_info.find("response_body");
-	return body_entry != extra_info.end() && IsAuthRefreshErrorBody(body_entry->second);
-}
-
 static bool IsAuthRefreshStatus(const HTTPResponse &response) {
 	if (response.status == HTTPStatusCode::Unauthorized_401 || response.status == HTTPStatusCode::Forbidden_403) {
 		return true;
@@ -631,25 +615,6 @@ static optional_idx GetRegionRedirect(const HTTPResponse &response, const S3Auth
 	return RegionRedirectFrom(header_region, response.body, auth_params, region_out);
 }
 
-static optional_idx GetRegionRedirect(const ErrorData &error, const S3AuthParams &auth_params, string &region_out) {
-	auto &extra_info = error.ExtraInfo();
-	auto entry = extra_info.find("status_code");
-	if (entry == extra_info.end() || (entry->second != "301" && entry->second != "400")) {
-		return {};
-	}
-	string header_region;
-	auto new_region = extra_info.find("header_x-amz-bucket-region");
-	if (new_region != extra_info.end()) {
-		header_region = new_region->second;
-	}
-	string body;
-	auto body_entry = extra_info.find("response_body");
-	if (body_entry != extra_info.end()) {
-		body = body_entry->second;
-	}
-	return RegionRedirectFrom(header_region, body, auth_params, region_out);
-}
-
 // Core's status-based retry can't catch this: the discriminator is only in the S3 error body.
 bool S3RequestUtil::IsRequestTimeout(const HTTPResponse &response) {
 	if (response.status != HTTPStatusCode::BadRequest_400 || response.body.empty()) {
@@ -673,12 +638,6 @@ bool S3RequestUtil::IsRetryableReceivedResponse(const HTTPResponse &response) {
 	}
 	return error.code == "InternalError" || error.code == "OperationAborted" || error.code == "SlowDown" ||
 	       error.code == "ServiceUnavailable" || error.code == "TooManyRequests" || error.code == "RequestTimeout";
-}
-
-bool S3RequestUtil::IsThrottledError(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto entry = extra_info.find("status_code");
-	return entry != extra_info.end() && (entry->second == "429" || entry->second == "503");
 }
 
 static bool IsS3RequestTimeoutError(const ErrorData &error) {
@@ -740,71 +699,72 @@ static bool IsThrottledReceivedResponse(const S3RequestData &request_data, const
 	return HasThrottlingErrorCode(response);
 }
 
+bool S3RequestExecutor::RepairState::TryRepairRequest(const S3RequestData &request_data, const HTTPResponse &response,
+                                                      const RefreshCallback &refresh_auth_params,
+                                                      const SetRegionCallback &set_region) {
+	D_ASSERT(!response.HasRequestError());
+	// Refresh first, it may change the endpoint and invalidate this response's region hint.
+	if (!retried_auth_refresh && IsAuthRefreshStatus(response) && refresh_auth_params(request_data)) {
+		retried_auth_refresh = true;
+		return true;
+	}
+	string correct_region;
+	if (!retried_region && GetRegionRedirect(response, request_data.auth_params, correct_region).IsValid()) {
+		set_region(request_data, correct_region);
+		retried_region = true;
+		return true;
+	}
+	return false;
+}
+
+HTTPRetryDecision S3RequestExecutor::ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+                                                     const FreshConnectionCallback &fresh_connection,
+                                                     const ReceivedResponseCallback &response_callback) {
+	D_ASSERT(!response.HasRequestError());
+	// Preserve throttling's retry allowance and backoff even if another check also requests a retry.
+	const bool throttled = IsThrottledReceivedResponse(request_data, response);
+	string retry_after;
+	if (throttled && response.HasHeader("Retry-After")) {
+		retry_after = response.GetHeaderValue("Retry-After");
+	}
+	bool should_retry = throttled || ShouldRetryReceivedResponse(request_data, response);
+	if (response_callback &&
+	    response_callback(request_data, response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
+		D_ASSERT(fresh_connection);
+		// Discard the suspect connection even if the budget cannot admit another attempt.
+		fresh_connection(request_data);
+		should_retry = true;
+	}
+	if (!should_retry) {
+		return HTTPRetryDecision::Finish();
+	}
+	return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
+}
+
 S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequestSession &session,
                                        const S3RequestSpec &spec, const RequestCallback &request,
                                        const RefreshCallback &refresh_auth_params, const SetRegionCallback &set_region,
                                        const FreshConnectionCallback &fresh_connection,
                                        const ReceivedResponseCallback &response_callback) {
-	bool retried_auth_refresh = false;
-	bool retried_region = false;
+	// Allow one credential refresh and one region correction per operation.
+	RepairState repairs;
 	HTTPRetryBudget retry_budget(session.Capture().snapshot->Params());
 	S3RequestResult result {};
 	retry_budget.Run([&]() {
-		// Only bounded auth/region corrections bypass transient retry admission.
-		for (;;) {
-			auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
-			try {
-				auto response = request(request_data);
-				auto received_response = response && !response->HasRequestError();
-				if (received_response && !retried_auth_refresh && IsAuthRefreshStatus(*response) &&
-				    refresh_auth_params(request_data)) {
-					retried_auth_refresh = true;
-					continue;
-				}
-				string correct_region;
-				if (received_response && !retried_region &&
-				    GetRegionRedirect(*response, request_data.auth_params, correct_region).IsValid()) {
-					set_region(request_data, correct_region);
-					retried_region = true;
-					continue;
-				}
-				// A throttled request gets core's throttled retries: more of them, backed off further, and counted as
-				// throttled. Checked first, as it holds for operations that are otherwise not sent again.
-				const bool throttled = received_response && IsThrottledReceivedResponse(request_data, *response);
-				string retry_after;
-				if (throttled && response->HasHeader("Retry-After")) {
-					retry_after = response->GetHeaderValue("Retry-After");
-				}
-				bool should_retry =
-				    throttled || (received_response && ShouldRetryReceivedResponse(request_data, *response));
-				if (received_response && response_callback &&
-				    response_callback(request_data, *response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
-					D_ASSERT(fresh_connection);
-					fresh_connection(request_data);
-					should_retry = true;
-				}
-				result = {std::move(response),
-				          S3RequestContext {request_data.operation, std::move(request_data.captured),
-				                            std::move(request_data.display_url)}};
-				if (!should_retry) {
-					return HTTPRetryDecision::Finish();
-				}
-				return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
-			} catch (std::exception &ex) {
-				ErrorData error(ex);
-				if (!retried_auth_refresh && IsAuthRefreshStatus(error) && refresh_auth_params(request_data)) {
-					retried_auth_refresh = true;
-					continue;
-				}
-				string correct_region;
-				if (!retried_region && GetRegionRedirect(error, request_data.auth_params, correct_region).IsValid()) {
-					set_region(request_data, correct_region);
-					retried_region = true;
-					continue;
-				}
-				throw;
+		auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
+		auto response = request(request_data);
+		auto decision = HTTPRetryDecision::Finish();
+		if (response && !response->HasRequestError()) {
+			if (repairs.TryRepairRequest(request_data, *response, refresh_auth_params, set_region)) {
+				decision = HTTPRetryDecision::Correction();
+			} else {
+				decision = ProcessResponse(request_data, *response, fresh_connection, response_callback);
 			}
 		}
+		// Keep the last response if the budget refuses another send.
+		result = {std::move(response), S3RequestContext {request_data.operation, std::move(request_data.captured),
+		                                                 std::move(request_data.display_url)}};
+		return decision;
 	});
 	result.context.throttled_retries = retry_budget.ThrottledRetries();
 	return result;
@@ -1080,6 +1040,11 @@ unique_ptr<HTTPResponse> S3FileSystem::HeadRequest(FileHandle &handle, const str
 	    .response;
 }
 
+HTTPException S3FileSystem::GetReadHTTPError(FileHandle &, const HTTPReadResult &result) {
+	S3RequestContext context {S3RequestOperation::GET_OBJECT, result.captured, result.display_url};
+	return S3RequestUtil::GetRequestError(context, *result.response);
+}
+
 HTTPReadResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
                                         const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
@@ -1087,12 +1052,10 @@ HTTPReadResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPH
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		return RunGetRequest(
-		    s3_handle, request_data.http_url, request_data.headers, params, read_config, download,
-		    [&](const HTTPResponse &response) { return S3RequestUtil::GetRequestError(request_data, response); },
-		    [&](BaseRequest &request) {
-			    return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		    });
+		return RunGetRequest(s3_handle, request_data.http_url, request_data.headers, params, read_config, download,
+		                     [&](BaseRequest &request) {
+			                     return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		                     });
 	});
 	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
 }
@@ -1105,13 +1068,10 @@ HTTPReadResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, 
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		return RunGetRangeRequest(
-		    s3_handle, request_data.http_url, request_data.headers, params, read_config, file_offset, buffer_out,
-		    buffer_out_len,
-		    [&](const HTTPResponse &response) { return S3RequestUtil::GetRequestError(request_data, response); },
-		    [&](BaseRequest &request) {
-			    return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		    });
+		return RunGetRangeRequest(s3_handle, request_data.http_url, request_data.headers, params, read_config,
+		                          file_offset, buffer_out, buffer_out_len, [&](BaseRequest &request) {
+			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		                          });
 	});
 	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
 }
@@ -1142,6 +1102,7 @@ S3RequestResult S3FileSystem::DeleteRequest(HTTPRequestSession &session, S3Reque
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    return RunDeleteRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
+			    request.try_request = true;
 			    return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		    });
 	    });
