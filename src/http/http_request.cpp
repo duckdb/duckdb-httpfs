@@ -292,6 +292,20 @@ const char *HTTPFSUtil::GetRequestMethod(RequestType request_type) {
 	throw InternalException("Unsupported HTTP request type");
 }
 
+void HTTPFSUtil::ThrowIfRequestError(const HTTPResponse &response, RequestType request_type,
+                                     const string &display_url) {
+	if (!response.HasRequestError()) {
+		return;
+	}
+	auto &request_error = response.GetRequestError();
+	// Core may return a serialized exception instead of a transport error.
+	const ErrorData error(request_error);
+	if (error.Type() != ExceptionType::INVALID) {
+		error.Throw();
+	}
+	throw IOException("%s error for HTTP %s to '%s'", request_error, GetRequestMethod(request_type), display_url);
+}
+
 //! The transport error of a failed response: the message of a serialized exception, or the raw client error.
 static string DescribeTransportFailure(const HTTPResponse &response) {
 	if (!response.HasRequestError()) {
