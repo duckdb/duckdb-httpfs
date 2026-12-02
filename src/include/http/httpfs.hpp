@@ -46,7 +46,8 @@ public:
 	explicit RangeRequestNotSupportedException() = delete;
 
 public:
-	static void Throw();
+	[[noreturn]] static void Throw();
+	[[noreturn]] static void Throw(const string &display_url);
 
 public:
 	static constexpr ExceptionType TYPE = ExceptionType::HTTP;
@@ -189,10 +190,10 @@ public:
 	optional_ptr<HTTPMetadataCache> GetGlobalCache();
 	virtual HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
 	                                   const string &url);
-	//! Throw a failed response's request error: a serialized exception is rethrown as itself, a raw transport
-	//! error is wrapped with the request's context.
-	[[noreturn]] void ThrowRequestError(FileHandle &handle, const HTTPResponse &response, RequestType request_type,
-	                                    const string &url);
+	//! Format a read failure using its retained request context.
+	virtual HTTPException GetReadHTTPError(FileHandle &handle, const HTTPReadResult &result);
+	//! Report a read response the caller has already rejected.
+	[[noreturn]] void ThrowReadError(FileHandle &handle, HTTPReadResult result);
 
 	//! HTTP request overrides
 	virtual unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
@@ -210,7 +211,6 @@ public:
 
 protected:
 	using HTTPSendCallback = std::function<unique_ptr<HTTPResponse>(BaseRequest &)>;
-	using HTTPErrorCallback = std::function<HTTPException(const HTTPResponse &)>;
 
 	//! FileSystem extension points used by HTTP handle setup.
 	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
@@ -243,13 +243,11 @@ protected:
 	                                              const HTTPSendCallback &send_request);
 	unique_ptr<HTTPResponse> RunGetRequest(HTTPFileHandle &handle, const string &url, const HTTPHeaders &header_map,
 	                                       HTTPFSParams &http_params, const HTTPReadConfig &read_config,
-	                                       CachedFileDownload &download, const HTTPErrorCallback &get_error,
-	                                       const HTTPSendCallback &send_request);
+	                                       CachedFileDownload &download, const HTTPSendCallback &send_request);
 	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const string &url,
 	                                            const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                            const HTTPReadConfig &read_config, idx_t file_offset,
 	                                            data_ptr_t buffer_out, idx_t buffer_out_len,
-	                                            const HTTPErrorCallback &get_error,
 	                                            const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation
@@ -260,7 +258,7 @@ protected:
 private:
 	void ValidateCachedFile(HTTPFileHandle &handle, const HTTPReadConfig &read_config, const CachedFileHandle &cached);
 	void ThrowIfReadConditionFailed(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                                const HTTPResponse &response);
+	                                const HTTPReadResult &result);
 
 private:
 	//! Global metadata cache

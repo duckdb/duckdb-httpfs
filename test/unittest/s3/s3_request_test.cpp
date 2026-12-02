@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
@@ -908,10 +909,11 @@ static void RunDirectDeleteSuccessScenario(const string &client_implementation, 
 	REQUIRE(observations[0].status == status);
 }
 
-static void RunDirectDeleteErrorScenario(const string &client_implementation) {
+static void RunDirectDeleteErrorScenario(const string &client_implementation, bool disconnect = false) {
 	MockS3ServerConfig config;
 	config.auth.stale_key_id = "DELETE_ONLY_KEY";
 	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.failures.transient_delete_disconnects = disconnect ? 2 : 0;
 	config.http_response.object_delete_status = 404;
 	config.http_response.object_delete_body =
 	    "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>";
@@ -921,6 +923,8 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation) {
 	Connection con(db);
 	S3TestHelper::LoadExtension(db);
 	ConfigureDirectDelete(con, server, client_implementation);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=1");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	ErrorData error;
@@ -933,16 +937,25 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation) {
 		threw = true;
 	}
 	REQUIRE(threw);
-	REQUIRE(error.Type() == ExceptionType::HTTP);
-	REQUIRE(error.ExtraInfo().at("status_code") == "404");
-	REQUIRE(StringUtil::Contains(error.ExtraInfo().at("response_body"), "NoSuchKey"));
+	if (disconnect) {
+		REQUIRE(error.Type() == ExceptionType::IO);
+		CHECK(StringUtil::Contains(error.RawMessage(), "transport failure"));
+	} else {
+		REQUIRE(error.Type() == ExceptionType::HTTP);
+		REQUIRE(error.ExtraInfo().at("status_code") == "404");
+		REQUIRE(StringUtil::Contains(error.ExtraInfo().at("response_body"), "NoSuchKey"));
+	}
+	CHECK(StringUtil::Contains(error.RawMessage(), S3TestHelper::S3_PATH));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), server.Endpoint()));
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	REQUIRE(observations.size() == 1);
-	REQUIRE(observations[0].method == "DELETE");
-	REQUIRE(observations[0].status == 404);
+	REQUIRE(observations.size() == (disconnect ? 2 : 1));
+	for (const auto &observation : observations) {
+		REQUIRE(observation.method == "DELETE");
+		REQUIRE(observation.status == (disconnect ? 200 : 404));
+	}
 }
 
 static S3AuthParams ReadSecretAuthParams(Connection &con, KeyValueSecret &secret,
@@ -2177,10 +2190,16 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 	CHECK(error.ExtraInfo().at("response_body") == response.body);
 	CHECK(error.ExtraInfo().at("header_x-test-request-id") == "request-42");
 	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error reading 's3://bucket/key'"));
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden by test)"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "InvalidAccessKeyId: bad credentials"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Invalid Access Key: \"test-key\""));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Authentication Failure"));
 	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "hidden"));
+
+	response.reason.clear();
+	error = ErrorData(S3RequestUtil::GetError(auth_params, response, RequestType::GET_REQUEST, "reading", display_url));
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden)"));
+	CHECK(error.ExtraInfo().at("reason").empty());
 }
 
 TEST_CASE("S3 HTTP diagnostics stay within their provider", "[httpfs][s3][provider][error]") {
@@ -2223,8 +2242,9 @@ TEST_CASE("S3 error classification requires valid XML but accepts code-only erro
 }
 
 TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][shared_retry]") {
+	const bool body_redirect = GENERATE(false, true);
 	for (bool throw_redirect : {false, true}) {
-		CAPTURE(throw_redirect);
+		CAPTURE(throw_redirect, body_redirect);
 		HTTPFSUtil http_util;
 		HTTPFSParams params(http_util);
 		params.retries = 1;
@@ -2237,26 +2257,145 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 		::AESStateSSLFactory encryption_util;
 		S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::LIST_OBJECTS, {}, "", "", ""};
 		idx_t attempts = 0;
-		auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, [&](S3RequestData &request) {
+		auto request = [&](S3RequestData &request_data) {
 			attempts++;
-			if (attempts == 2) {
-				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::MovedPermanently_301);
-				response->headers.InsertIfAbsent("x-amz-bucket-region", "eu-west-1");
+			if (attempts == 2 || attempts == 3) {
+				const string region = attempts == 2 ? "eu-west-1" : "eu-central-1";
+				auto response = make_uniq<HTTPResponse>(body_redirect ? HTTPStatusCode::BadRequest_400
+				                                                      : HTTPStatusCode::MovedPermanently_301);
+				if (body_redirect) {
+					response->body =
+					    "<Error><Code>AuthorizationHeaderMalformed</Code><Region>" + region + "</Region></Error>";
+				} else {
+					response->headers.InsertIfAbsent("x-amz-bucket-region", region);
+				}
 				if (throw_redirect) {
 					throw HTTPException(*response, "region correction");
 				}
 				return response;
 			}
-			if (attempts > 2) {
-				REQUIRE(request.auth_params.GetCredentials().region == "eu-west-1");
+			if (attempts > 3) {
+				REQUIRE(request_data.auth_params.GetCredentials().region == "eu-central-1");
 			}
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
 			response->body = "<Error><Code>RequestTimeout</Code></Error>";
 			return response;
-		});
-		REQUIRE(attempts == 3);
-		REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+		};
+		if (throw_redirect) {
+			REQUIRE_THROWS_WITH(S3RequestExecutor::RunSession(encryption_util, session, spec, request),
+			                    Catch::Contains("region correction"));
+			REQUIRE(attempts == 2);
+		} else {
+			auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, request);
+			REQUIRE(attempts == 4);
+			REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+		}
+		CHECK(session.Capture().snapshot->Cast<S3RequestSnapshot>().auth_params.GetCredentials().region ==
+		      (throw_redirect ? "us-east-1" : "eu-central-1"));
 	}
+}
+
+TEST_CASE("S3 repairs share core's correction limit", "[httpfs][s3][retry][shared_retry]") {
+	const string correction = GENERATE("authentication", "region", "mixed");
+	CAPTURE(correction);
+	HTTPFSUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.retry_wait_ms = 0;
+	auto config = TestAuthConfig();
+	config.credentials.region = "us-east-1";
+	config.credentials.access_key_id = "key-0";
+	config.credentials.secret_access_key = "secret";
+	auto snapshot = make_shared_ptr<S3RequestSnapshot>(params, ResolveTestAuth(config), OpenFileInfo("s3://bucket/key"),
+	                                                   weak_ptr<ClientContext>(), false);
+	HTTPRequestSession session(snapshot);
+	::AESStateSSLFactory encryption_util;
+	S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::GET_OBJECT, {}, "", "", ""};
+	idx_t attempts = 0;
+	shared_ptr<const HTTPRequestSnapshot> last_snapshot;
+	auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, [&](S3RequestData &request_data) {
+		attempts++;
+		REQUIRE(attempts <= HTTPRetryBudget::MAX_CORRECTIONS + 1);
+		last_snapshot = request_data.captured.snapshot;
+		const bool refresh = correction == "authentication" || (correction == "mixed" && attempts % 2 != 0);
+		auto response =
+		    make_uniq<HTTPResponse>(refresh ? HTTPStatusCode::Forbidden_403 : HTTPStatusCode::MovedPermanently_301);
+		response->headers.InsertIfAbsent("X-Request-Id", to_string(attempts));
+		if (refresh) {
+			// Publish refreshed credentials while the failed request is in flight.
+			auto replacement = request_data.captured.snapshot->Cast<S3RequestSnapshot>().Copy();
+			config.credentials.access_key_id = "key-" + to_string(attempts);
+			config.credentials.region = request_data.auth_params.GetCredentials().region;
+			replacement->auth_params = ResolveTestAuth(config);
+			replacement->credential_generation++;
+			REQUIRE(session.TryPublish(request_data.captured.snapshot, std::move(replacement)).published);
+		} else {
+			const auto region =
+			    request_data.auth_params.GetCredentials().region == "us-east-1" ? "eu-west-1" : "us-east-1";
+			response->headers.InsertIfAbsent("x-amz-bucket-region", region);
+		}
+		return response;
+	});
+	REQUIRE(attempts == HTTPRetryBudget::MAX_CORRECTIONS + 1);
+	REQUIRE(result.response);
+	CHECK(result.response->headers.GetHeaderValue("X-Request-Id") == to_string(attempts));
+	CHECK(result.context.captured.snapshot == last_snapshot);
+}
+
+TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[httpfs][s3][refresh][retry]") {
+	const bool throw_failure = GENERATE(false, true);
+	const bool request_error = GENERATE(false, true);
+	CAPTURE(throw_failure, request_error);
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureEndpointRefresh(db, con, "127.0.0.1:1", "127.0.0.1:1", "curl", true);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	ClientContextFileOpener opener(con.context->GetContext());
+	FileOpenerInfo info {S3TestHelper::S3_PATH};
+	auto session = S3RequestExecutor::CreateSession(opener, info.file, S3AuthResolver::Resolve(opener, info));
+	auto initial = session->Capture().snapshot;
+	::AESStateSSLFactory encryption_util;
+	S3RequestSpec spec {S3TestHelper::S3_PATH, S3RequestOperation::GET_OBJECT, {}, "", "", ""};
+	idx_t attempts = 0;
+	auto request = [&](S3RequestData &request_data) {
+		attempts++;
+		if (attempts > 1) {
+			CHECK(request_data.auth_params.GetCredentials().access_key_id == S3TestHelper::FRESH_KEY_ID);
+			return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		}
+		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
+		if (request_error) {
+			response->request_error = "incomplete response";
+		}
+		if (throw_failure) {
+			throw HTTPException(*response, "authentication failure");
+		}
+		return response;
+	};
+	if (throw_failure) {
+		REQUIRE_THROWS_WITH(S3RequestExecutor::RunSession(encryption_util, *session, spec, request),
+		                    Catch::Contains("authentication failure"));
+		CHECK(attempts == 1);
+		CHECK(session->Capture().snapshot == initial);
+		S3TestHelper::AssertNoRefresh(test_id);
+	} else if (request_error) {
+		auto result = S3RequestExecutor::RunSession(encryption_util, *session, spec, request);
+		REQUIRE(result.response);
+		CHECK(result.response->HasRequestError());
+		CHECK(attempts == 1);
+		CHECK(session->Capture().snapshot == initial);
+		S3TestHelper::AssertNoRefresh(test_id);
+	} else {
+		auto result = S3RequestExecutor::RunSession(encryption_util, *session, spec, request);
+		CHECK(attempts == 2);
+		REQUIRE(result.response);
+		CHECK(result.response->status == HTTPStatusCode::OK_200);
+		CHECK(session->Capture().snapshot->Cast<S3RequestSnapshot>().credential_generation == 1);
+		S3TestHelper::AssertSingleRefresh(test_id);
+	}
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
 TEST_CASE("S3 malformed response cleanup does not require retry admission", "[httpfs][s3][retry][shared_retry]") {
@@ -2746,6 +2885,121 @@ TEST_CASE("S3 request queries share canonical and wire encoding", "[httpfs][s3][
 	}
 }
 
+TEST_CASE("S3 GET missing-file responses honor the open flags", "[httpfs][s3][errors]") {
+	const bool full_download = GENERATE(false, true);
+	const bool return_null = GENERATE(false, true);
+	CAPTURE(full_download, return_null);
+	MockS3ServerConfig config;
+	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
+	config.auth.stale_status = 404;
+	config.auth.stale_error_code = "NoSuchKey";
+	if (!full_download) {
+		// A failed HEAD makes opening probe the file with a ranged GET.
+		config.failures.transient_head_failures = 1;
+		config.failures.failure_is_request_timeout = false;
+	}
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, StringUtil::Format("SET force_download=%s", full_download ? "true" : "false"));
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+	if (return_null) {
+		REQUIRE_FALSE(fs.OpenFile(S3TestHelper::S3_PATH, flags | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS));
+	} else {
+		REQUIRE_THROWS_WITH(fs.OpenFile(S3TestHelper::S3_PATH, flags), Catch::Contains("NoSuchKey"));
+	}
+	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 404, full_download ? "" : "bytes=0-1") == 1);
+	S3TestHelper::AssertNoRefresh(test_id);
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
+TEST_CASE("S3 read failures retain their final request context", "[httpfs][s3][errors][request-session]") {
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(full_download);
+	MockS3ServerConfig config;
+	config.auth.stale_key_id.clear();
+	config.failures.transient_get_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &hfh = handle->Cast<HTTPFileHandle>();
+	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	HTTPReadResult result;
+	if (full_download) {
+		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
+		REQUIRE(download);
+		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
+	} else {
+		char buffer;
+		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+	}
+	REQUIRE(result.response);
+	REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+	auto expected_body = result.response->body;
+	string previous_region;
+	REQUIRE(S3RequestExecutor::SetSessionRegion(*hfh.request_session, "published-region", previous_region));
+	ErrorData error;
+	try {
+		httpfs.ThrowReadError(hfh, std::move(result));
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	REQUIRE(error.HasError());
+	REQUIRE(error.Type() == ExceptionType::HTTP);
+	CHECK(error.ExtraInfo().at("status_code") == "400");
+	CHECK(error.ExtraInfo().at("response_body") == expected_body);
+	CHECK(StringUtil::Contains(error.RawMessage(), "Provided region is: \"us-east-1\""));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "published-region"));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "private-parameter"));
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
+TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[httpfs][s3][errors]") {
+	const bool metadata_probe = GENERATE(false, true);
+	const bool fallback_setting = GENERATE(false, true);
+	CAPTURE(metadata_probe, fallback_setting);
+	MockS3ServerConfig config;
+	config.auth.stale_key_id.clear();
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.failures.transient_head_failures = metadata_probe ? 1 : 0;
+	config.failures.failure_is_request_timeout = false;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	S3TestHelper::RequireQueryOk(
+	    con, StringUtil::Format("SET auto_fallback_to_full_download=%s", fallback_setting ? "true" : "false"));
+	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto read = [&]() {
+		auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		char buffer;
+		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+	};
+	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
+	                                   S3TestHelper::S3_PATH);
+	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::HTTP, Catch::Equals(expected)));
+	// S3 must not turn an ignored range into a full-file GET.
+	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200, "") == 0);
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
 TEST_CASE("S3 read results retain their final request snapshot", "[httpfs][s3][request-session]") {
 	const bool full_download = GENERATE(false, true);
 	CAPTURE(full_download);
@@ -2889,6 +3143,9 @@ TEST_CASE("S3 single-object delete does not probe object metadata", "[httpfs][s3
 		DYNAMIC_SECTION(client_implementation << " preserves an actual DELETE 404") {
 			RunDirectDeleteErrorScenario(client_implementation);
 		}
+	}
+	SECTION("curl preserves an exhausted DELETE transport error") {
+		RunDirectDeleteErrorScenario("curl", true);
 	}
 }
 

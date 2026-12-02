@@ -132,6 +132,7 @@ public:
 	unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
 	HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
 	                           const string &url) override;
+	HTTPException GetReadHTTPError(FileHandle &handle, const HTTPReadResult &result) override;
 
 	//! Database services used by S3 requests and uploads.
 	EncryptionUtil &GetEncryptionUtil();

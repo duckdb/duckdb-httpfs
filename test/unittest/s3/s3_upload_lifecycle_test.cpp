@@ -2,10 +2,12 @@
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
+#include "http/httpfs_client.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/config.hpp"
 
 #include <atomic>
 #include <thread>
@@ -688,6 +690,50 @@ struct S3UploadLifecycleTest {
 };
 
 } // namespace
+
+TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][upload]") {
+	class FailedAbortHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailedAbortHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (request.type == RequestType::DELETE_REQUEST) {
+				abort_attempts++;
+				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::NoContent_204);
+				response->request_error = "incomplete abort response";
+				return response;
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		idx_t abort_attempts = 0;
+	};
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.upload.initial_published_object = "existing object";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3UploadLifecycleTest::Configure(db, con, server, "curl");
+	auto provider = make_shared_ptr<FailedAbortHTTPUtil>(*db.instance);
+	db.instance->config.SetHTTPUtil(provider);
+	con.BeginTransaction();
+	auto handle = S3UploadLifecycleTest::OpenWriter(con);
+	auto payload = S3UploadLifecycleTest::MultipartPayload();
+	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	ErrorData error;
+	auto message = S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }, error);
+	CHECK(error.Type() == ExceptionType::IO);
+	CHECK(StringUtil::Contains(message, "the cleanup request could not be completed"));
+	handle->AbortWrite();
+	CHECK(provider->abort_attempts == 1);
+	CHECK(StringUtil::Contains(S3UploadLifecycleTest::RequireError([&]() { handle->Close(); }),
+	                           "Cannot finalize an aborted S3 upload"));
+	handle.reset();
+	con.Rollback();
+	CHECK(server.UploadedObject() == "existing object");
+}
 
 TEST_CASE("S3 upload lifecycle safety", "[httpfs][s3][upload]") {
 	SECTION("curl") {

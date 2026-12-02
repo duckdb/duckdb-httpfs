@@ -244,6 +244,9 @@ shared_ptr<const ErrorData> S3UploadSession::AbortMultipartUpload(const string &
 		auto request_result =
 		    s3fs.get().DeleteRequest(*request_session, S3RequestOperation::ABORT_MULTIPART_UPLOAD, path, query);
 		auto &response = request_result.response;
+		if (response->HasRequestError()) {
+			throw IOException(response->GetRequestError());
+		}
 		if (response->status == HTTPStatusCode::NoContent_204) {
 			return nullptr;
 		}

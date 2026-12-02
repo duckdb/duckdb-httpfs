@@ -1,0 +1,37 @@
+# name: test/sql/httpfs/get_status_error.test
+# description: Failed GETs preserve the HTTP response and do not retry a 404
+# group: [httpfs]
+
+require httpfs
+
+require-env PYTHON_HTTP_SERVER_URL
+
+set ignore_error_messages
+
+statement ok
+SET httpfs_client_implementation='curl';
+
+statement ok
+SET force_download=true;
+
+statement ok
+SET http_retries=3;
+
+statement ok
+SET http_retry_wait_ms=0;
+
+statement ok
+CALL enable_logging('HTTP');
+
+statement error
+SELECT * FROM read_blob('{PYTHON_HTTP_SERVER_URL}/httpfs-get-status-error-missing.bin');
+----
+<REGEX>:.*HTTP Error: HTTP GET error on '[^']*/httpfs-get-status-error-missing.bin' \(HTTP 404 Not Found\).*
+
+# One GET, with the received response recorded even though the read failed.
+query TTTI
+SELECT request.type, response.status, response.reason, starts_with(response.headers['Content-Type'], 'text/html')
+FROM duckdb_logs_parsed('HTTP')
+WHERE request.url = '{PYTHON_HTTP_SERVER_URL}/httpfs-get-status-error-missing.bin';
+----
+GET	NotFound_404	Not Found	true
