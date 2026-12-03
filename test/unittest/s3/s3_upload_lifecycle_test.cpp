@@ -127,6 +127,7 @@ struct S3UploadLifecycleTest {
 		auto first_error = RequireError([&]() { handle->Sync(); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, "InternalError"));
+		REQUIRE_FALSE(StringUtil::Contains(first_error, "outcome is unknown"));
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -165,10 +166,10 @@ struct S3UploadLifecycleTest {
 		REQUIRE(abort_error == first_error);
 		handle->AbortWrite();
 		REQUIRE(StringUtil::Contains(first_error, error_fragment));
-		if (behavior != MockS3MultipartCompletionBehavior::COMMIT_THEN_DISCONNECT) {
-			REQUIRE(StringUtil::Contains(first_error, "outcome is unknown"));
-			REQUIRE(StringUtil::Contains(first_error, "No further completion or abort request will be issued"));
-		}
+		REQUIRE(StringUtil::Contains(first_error, "outcome is unknown"));
+		REQUIRE(first_error.find("outcome is unknown") == first_error.rfind("outcome is unknown"));
+		REQUIRE(StringUtil::Contains(first_error, "object may have been published"));
+		REQUIRE(StringUtil::Contains(first_error, "No further completion or abort request will be issued"));
 		REQUIRE_FALSE(StringUtil::Contains(first_error, upload_id));
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
@@ -210,9 +211,9 @@ struct S3UploadLifecycleTest {
 		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, error_fragment));
-		if (behavior == MockS3MultipartInitializationBehavior::MALFORMED_SUCCESS) {
-			REQUIRE(StringUtil::Contains(first_error, "cannot be aborted without an upload ID"));
-		}
+		REQUIRE(StringUtil::Contains(first_error, "upload may have been created"));
+		REQUIRE(StringUtil::Contains(first_error, "cannot be aborted without an upload ID"));
+		REQUIRE(first_error.find("cannot be aborted") == first_error.rfind("cannot be aborted"));
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -574,6 +575,7 @@ struct S3UploadLifecycleTest {
 		REQUIRE_FALSE(first_error.empty());
 		REQUIRE(first_error == second_error);
 		REQUIRE(StringUtil::Contains(first_error, "S3 writes must be sequential"));
+		REQUIRE_FALSE(StringUtil::Contains(first_error, "cannot be aborted without an upload ID"));
 		RequireStableError(*handle, first_error);
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
@@ -835,7 +837,13 @@ TEST_CASE("S3 multipart processing errors preserve their cause without aborting"
 	    error);
 	CHECK(error.Type() == ExceptionType::INVALID_INPUT);
 	CHECK(error.ExtraInfo() == provider->extra_info);
-	CHECK(error.RawMessage() == "multipart processing failed");
+	CHECK(StringUtil::StartsWith(error.RawMessage(), "multipart processing failed"));
+	const auto context = provider->initialization ? "cannot be aborted without an upload ID"
+	                                              : "No further completion or abort request will be issued";
+	CHECK(StringUtil::Contains(error.RawMessage(), context));
+	CHECK(error.RawMessage().find(context) == error.RawMessage().rfind(context));
+	CHECK(StringUtil::Contains(error.RawMessage(), provider->initialization ? "upload may have been created"
+	                                                                        : "object may have been published"));
 	S3UploadLifecycleTest::RequireStableError(*handle, first_error);
 	CHECK(S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }) == first_error);
 	handle->AbortWrite();
