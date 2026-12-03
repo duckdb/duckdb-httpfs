@@ -2998,7 +2998,16 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 	auto read = [&]() {
 		auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
-		char buffer;
+		auto &hfh = handle->Cast<HTTPFileHandle>();
+		auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+		char buffer = '\0';
+		auto result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		CHECK(result.range_not_supported);
+		REQUIRE(result.response);
+		CHECK(result.response->status == HTTPStatusCode::OK_200);
+		CHECK_FALSE(result.response->HasRequestError());
+		CHECK(result.captured.snapshot == hfh.request_session->Capture().snapshot);
+		CHECK(result.display_url == S3TestHelper::S3_PATH);
 		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
 	};
 	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,

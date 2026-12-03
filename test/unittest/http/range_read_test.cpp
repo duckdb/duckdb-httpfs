@@ -336,6 +336,11 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 		REQUIRE_FALSE(outcomes[i].failed);
 		REQUIRE(outcomes[i].data == expected_data.substr(offsets[i], READ_LENGTH));
 	}
+	auto &hfh = handles[0]->Cast<HTTPFileHandle>();
+	auto &httpfs = hfh.file_system.Cast<HTTPFileSystem>();
+	auto cached_result = httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, nullptr, 1);
+	CHECK(cached_result.range_not_supported);
+	CHECK_FALSE(cached_result.response);
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
 	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);

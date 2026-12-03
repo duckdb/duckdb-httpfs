@@ -32,10 +32,6 @@
 
 namespace duckdb {
 
-void RangeRequestNotSupportedException::Throw() {
-	throw HTTPException(MESSAGE);
-}
-
 void RangeRequestNotSupportedException::Throw(const string &display_url) {
 	throw HTTPException(Exception::ConstructMessage("%s error for HTTP GET to '%s'", MESSAGE, display_url));
 }
@@ -406,18 +402,12 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 }
 
 void HTTPFileSystem::ThrowRequestError(const HTTPRequestResult &result, RequestType request_type) {
+	if (result.range_not_supported) {
+		RangeRequestNotSupportedException::Throw(result.display_url);
+	}
 	D_ASSERT(result.response);
 	HTTPFSUtil::ThrowIfRequestError(*result.response, request_type, result.display_url);
 	throw GetHTTPError(result, request_type);
-}
-
-static bool RespondedWithRangeRequestNotSupported(const HTTPResponse &res) {
-	if (!res.HasRequestError()) {
-		return false;
-	}
-	ErrorData error(res.GetRequestError());
-	return error.Type() == RangeRequestNotSupportedException::TYPE &&
-	       error.RawMessage() == RangeRequestNotSupportedException::MESSAGE;
 }
 
 bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, const HTTPHeaders &header_map,
@@ -428,16 +418,16 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 	auto result = GetRangeRequest(handle, url, header_map, read_config, file_offset, buffer_out, buffer_out_len);
 	auto &res = result.response;
 
+	// Special case: we can do a retry with a full file download
+	if (result.range_not_supported) {
+		if (read_config.auto_fallback_to_full_download) {
+			return false;
+		}
+		ThrowRequestError(result, RequestType::GET_REQUEST);
+	}
 	if (res) {
 		// Request failed and we have a request error
 		if (res->HasRequestError()) {
-			// Special case: we can do a retry with a full file download
-			if (RespondedWithRangeRequestNotSupported(*res)) {
-				if (read_config.auto_fallback_to_full_download) {
-					return false;
-				}
-				RangeRequestNotSupportedException::Throw(result.display_url);
-			}
 			ThrowRequestError(result, RequestType::GET_REQUEST);
 		}
 		ThrowIfReadConditionFailed(hfh, read_config, result);
@@ -1073,15 +1063,16 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 	auto result = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
 	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
+	if (result.range_not_supported) {
+		if (config.auto_fallback_to_full_download) {
+			force_full_download = true;
+			return std::move(response);
+		}
+		hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
+	}
+	D_ASSERT(response);
 	// A failed transfer can retain a successful status, do not accept its metadata or issue another HEAD.
 	if (response->HasRequestError()) {
-		if (RespondedWithRangeRequestNotSupported(*response)) {
-			if (config.auto_fallback_to_full_download) {
-				force_full_download = true;
-				return std::move(response);
-			}
-			RangeRequestNotSupportedException::Throw(result.display_url);
-		}
 		hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 &&

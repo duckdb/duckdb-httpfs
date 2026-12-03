@@ -1053,14 +1053,20 @@ HTTPRequestResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_ur
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
+	HTTPRequestResult range_result;
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		return RunGetRangeRequest(s3_handle, request_data.target, request_data.headers, params, read_config,
-		                          file_offset, buffer_out, buffer_out_len, [&](BaseRequest &request) {
-			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		                          });
+		range_result =
+		    RunGetRangeRequest(s3_handle, request_data.target, request_data.headers, params, read_config, file_offset,
+		                       buffer_out, buffer_out_len, [&](BaseRequest &request) {
+			                       return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		                       });
+		return std::move(range_result.response);
 	});
-	return {std::move(result.response), std::move(result.context.captured), std::move(result.context.display_url)};
+	range_result.response = std::move(result.response);
+	range_result.captured = std::move(result.context.captured);
+	range_result.display_url = std::move(result.context.display_url);
+	return range_result;
 }
 
 unique_ptr<HTTPResponse> S3FileSystem::DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
