@@ -433,6 +433,48 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 	con.Rollback();
 }
 
+TEST_CASE("HTTP cached range fallback honors null-if-not-exists", "[httpfs][head][range-probe][full-download]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.range.advertise = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.failures.transient_head_failures = 2;
+	config.failures.failure_is_request_timeout = false;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer missing-file";
+	config.auth.stale_status = 404;
+	config.auth.stale_error_code = "NoSuchKey";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, client);
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET missing_file (TYPE http, SCOPE '" + server.HTTPPath() +
+	                                        "', BEARER_TOKEN 'missing-file')");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+	// Learn that ranges are unsupported without publishing a cached download or metadata.
+	REQUIRE_THROWS_MATCHES(fs.OpenFile(server.HTTPPath(), flags), std::exception,
+	                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("HTTP 404")));
+	unique_ptr<FileHandle> handle;
+	ErrorData error;
+	try {
+		handle = fs.OpenFile(server.HTTPPath(), flags | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+	} catch (const std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	INFO(error.Message());
+	auto observations = server.Observations();
+	CHECK(HTTPTestHelper::CountRequests(observations, "HEAD", 400) == 2);
+	CHECK(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 404) == 2);
+	REQUIRE_FALSE(error.HasError());
+	CHECK_FALSE(handle);
+	con.Rollback();
+}
+
 TEST_CASE("HTTP metadata probes only follow eligible HEAD responses", "[httpfs][head][range-probe]") {
 	class MetadataHTTPUtil : public HTTPFSCurlUtil {
 	public:

@@ -1271,7 +1271,11 @@ void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMe
 			if (read_config.condition.type == HTTPReadConditionType::ETAG) {
 				read_config.condition = HTTPReadCondition();
 			}
-			length = hfs.FullDownload(*this, GetReadConfig(), should_write_cache)->GetSize();
+			auto cached_file = hfs.FullDownload(*this, GetReadConfig(), should_write_cache);
+			if (!cached_file) {
+				return;
+			}
+			length = cached_file->GetSize();
 		}
 		if (should_write_cache && (cache->OverridesResponseCachePolicy() || CanReuseCachedData())) {
 			cache->Insert(path, GetCacheEntry());
