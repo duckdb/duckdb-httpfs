@@ -53,6 +53,11 @@ TEST_CASE("HTTP file options select a named secret over path and bearer secrets"
 }
 
 TEST_CASE("HTTP request results retain their request snapshot", "[httpfs][request-session]") {
+	class DisplayPathHTTPFileSystem : public HTTPFileSystem {
+		HTTPRequestTarget ResolveRequestTarget(FileHandle &, const string &url) override {
+			return {url, "http://redacted.invalid/file"};
+		}
+	};
 	const auto target =
 	    GENERATE(MockS3RefreshTarget::HEAD, MockS3RefreshTarget::FULL_GET, MockS3RefreshTarget::RANGE_GET);
 	CAPTURE(target);
@@ -65,7 +70,7 @@ TEST_CASE("HTTP request results retain their request snapshot", "[httpfs][reques
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 	auto &hfh = handle->Cast<HTTPFileHandle>();
-	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	DisplayPathHTTPFileSystem httpfs;
 	auto captured = hfh.request_session->Capture();
 	HTTPRequestResult result;
 	if (target == MockS3RefreshTarget::HEAD) {
@@ -82,7 +87,7 @@ TEST_CASE("HTTP request results retain their request snapshot", "[httpfs][reques
 	REQUIRE(result.response);
 	CHECK(result.response->status ==
 	      (target == MockS3RefreshTarget::RANGE_GET ? HTTPStatusCode::PartialContent_206 : HTTPStatusCode::OK_200));
-	CHECK(result.display_url == server.HTTPPath());
+	CHECK(result.display_url == "http://redacted.invalid/file");
 
 	auto params = captured.snapshot->Params();
 	params.user_agent = "new-session-agent";

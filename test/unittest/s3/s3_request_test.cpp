@@ -1893,7 +1893,7 @@ TEST_CASE("GCS generation URL validation and signing", "[httpfs][s3][gcs-generat
 			auto expected = S3RequestUtil::CreateHeaders(encryption_util, parsed, operation,
 			                                             S3RequestQuery({{"generation", "123"}}), auth,
 			                                             timestamp.substr(0, 8), timestamp);
-			REQUIRE(request.http_url == parsed.GetHTTPUrl("generation=123"));
+			REQUIRE(request.target.http_url == parsed.GetHTTPUrl("generation=123"));
 			REQUIRE(request.headers.GetHeaderValue("Authorization") == expected.GetHeaderValue("Authorization"));
 			return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
 		});
@@ -1921,7 +1921,7 @@ TEST_CASE("GCS generation conditions are owned and omitted from HMAC requests", 
 		                                 timestamp.substr(0, 8), timestamp, "", "", "", {}, spec.read_condition);
 		auto unconditional = S3RequestUtil::CreateHeaders(encryption_util, parsed, spec.operation, S3RequestQuery(),
 		                                                  auth, timestamp.substr(0, 8), timestamp);
-		REQUIRE(request.http_url == parsed.GetHTTPUrl());
+		REQUIRE(request.target.http_url == parsed.GetHTTPUrl());
 		// GCS rejects x-goog-* headers on AWS4-HMAC-SHA256 requests with 400 ExcessHeaderValues.
 		REQUIRE_FALSE(request.headers.HasHeader("x-goog-if-generation-match"));
 		REQUIRE(request.headers.GetHeaderValue("Authorization") == expected.GetHeaderValue("Authorization"));
@@ -3007,6 +3007,40 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 	// S3 must not turn an ignored range into a full-file GET.
 	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200, "") == 0);
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
+TEST_CASE("S3 response validation uses the sanitized display path", "[httpfs][s3][errors][etag]") {
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(full_download);
+	MockS3ServerConfig config;
+	config.auth.stale_key_id.clear();
+	config.metadata.get_etag = "\"changed-etag\"";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
+	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto read = [&]() {
+		if (full_download) {
+			auto &hfh = handle->Cast<HTTPFileHandle>();
+			bool write_cache = false;
+			handle->file_system.Cast<HTTPFileSystem>().FullDownload(hfh, hfh.GetReadConfig(), write_cache);
+		} else {
+			char buffer;
+			handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+		}
+	};
+	REQUIRE_THROWS_MATCHES(
+	    read(), std::exception,
+	    ExceptionMatches(ExceptionType::HTTP,
+	                     Catch::Contains("ETag on reading file \"s3://refresh-bucket/object.bin\"")));
+	con.Rollback();
+	REQUIRE(server.Observations().size() == 2);
 }
 
 TEST_CASE("S3 request results retain their final request snapshot", "[httpfs][s3][request-session]") {
