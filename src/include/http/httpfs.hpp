@@ -37,15 +37,18 @@ struct HTTPRequestTarget {
 	string display_url;
 };
 
-struct HTTPRequestResult {
+struct HTTPResultBase {
 	//! Null when a previous probe already ruled out range requests.
 	unique_ptr<HTTPResponse> response;
+	//! Range validation failed without a request error, or a previous probe already ruled out ranges.
+	bool range_not_supported = false;
+};
+
+struct HTTPRequestResult : public HTTPResultBase {
 	//! Snapshot selected for the final request attempt.
 	CapturedHTTPRequestSnapshot captured;
 	//! Provider-selected path for diagnostics.
 	string display_url;
-	//! Range validation failed without a request error, or a previous probe already ruled out ranges.
-	bool range_not_supported = false;
 };
 
 class RangeRequestNotSupportedException {
@@ -252,10 +255,10 @@ protected:
 	                                       const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                       const HTTPReadConfig &read_config, CachedFileDownload &download,
 	                                       const HTTPSendCallback &send_request);
-	HTTPRequestResult RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
-	                                     const HTTPHeaders &header_map, HTTPFSParams &http_params,
-	                                     const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
-	                                     idx_t buffer_out_len, const HTTPSendCallback &send_request);
+	HTTPResultBase RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
+	                                  const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
+	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation
 	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,

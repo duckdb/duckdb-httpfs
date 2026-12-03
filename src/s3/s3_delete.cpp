@@ -286,10 +286,12 @@ S3RequestResult S3FileSystem::RunS3BulkDeleteRequest(HTTPRequestSession &session
 		    }
 		    result.clear();
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunPostRequest(request_data.target, request_data.headers, params, result,
-		                          const_data_ptr_cast(body.data()), body.length(), [&](BaseRequest &request) {
-			                          return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                          });
+		    auto response =
+		        RunPostRequest(request_data.target, request_data.headers, params, result,
+		                       const_data_ptr_cast(body.data()), body.length(), [&](BaseRequest &request) {
+			                       return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		                       });
+		    return HTTPResultBase {std::move(response)};
 	    });
 }
 

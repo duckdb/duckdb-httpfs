@@ -148,9 +148,8 @@ public:
 		return true;
 	}
 
-	HTTPRequestResult Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
-		HTTPRequestResult result;
-		result.response = std::move(response_p);
+	HTTPResultBase Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
+		HTTPResultBase result {std::move(response_p)};
 		auto &response = result.response;
 		if (response && response->HasRequestError()) {
 			return result;
@@ -223,11 +222,11 @@ private:
 	bool range_request_not_supported = false;
 };
 
-HTTPRequestResult HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
-                                                     const HTTPHeaders &header_map, HTTPFSParams &http_params,
-                                                     const HTTPReadConfig &read_config, idx_t file_offset,
-                                                     data_ptr_t buffer_out, idx_t buffer_out_len,
-                                                     const HTTPSendCallback &send_request) {
+HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
+                                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
+                                                  const HTTPReadConfig &read_config, idx_t file_offset,
+                                                  data_ptr_t buffer_out, idx_t buffer_out_len,
+                                                  const HTTPSendCallback &send_request) {
 	auto range_expr = "bytes=" + to_string(file_offset) + "-" + to_string(file_offset + buffer_out_len - 1);
 	auto request_headers = header_map;
 	request_headers.Set("Range", range_expr);
@@ -236,7 +235,7 @@ HTTPRequestResult HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const 
 	D_ASSERT(hfh.file_state);
 	auto range_request = hfh.file_state->BeginRangeRequest(read_config.auto_fallback_to_full_download);
 	if (range_request.Support() == RangeRequestSupport::NOT_SUPPORTED && read_config.auto_fallback_to_full_download) {
-		HTTPRequestResult result;
+		HTTPResultBase result;
 		result.range_not_supported = true;
 		return result;
 	}
@@ -267,7 +266,7 @@ HTTPRequestResult HTTPFileSystem::HeadRequest(FileHandle &handle, const string &
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
 	auto response = RunHeadRequest(target, session_request.headers, *session_request.params,
 	                               [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(target.display_url)};
+	return {{std::move(response)}, std::move(captured), std::move(target.display_url)};
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
@@ -398,7 +397,7 @@ HTTPRequestResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTT
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
 	auto response = RunGetRequest(hfh, target, session_request.headers, *session_request.params, read_config, download,
 	                              [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(target.display_url)};
+	return {{std::move(response)}, std::move(captured), std::move(target.display_url)};
 }
 
 HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
@@ -411,9 +410,7 @@ HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url
 	auto result = RunGetRangeRequest(hfh, target, session_request.headers, *session_request.params, read_config,
 	                                 file_offset, buffer_out, buffer_out_len,
 	                                 [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	result.captured = std::move(captured);
-	result.display_url = std::move(target.display_url);
-	return result;
+	return {std::move(result), std::move(captured), std::move(target.display_url)};
 }
 
 } // namespace duckdb

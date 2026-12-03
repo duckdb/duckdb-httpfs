@@ -555,7 +555,7 @@ static S3ListRequestResult RequestS3List(EncryptionUtil &encryption_util, HTTPRe
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		    GetRequestInfo get_request(request_data.target.http_url, request_data.headers, params, nullptr, nullptr);
-		    return S3RequestExecutor::SendSessionRequest(session, request_data, get_request);
+		    return HTTPResultBase {S3RequestExecutor::SendSessionRequest(session, request_data, get_request)};
 	    },
 	    [&](const S3RequestData &request_data, const string &previous_region, const string &correct_region) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();

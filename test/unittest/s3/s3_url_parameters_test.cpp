@@ -420,7 +420,7 @@ TEST_CASE("S3 URL policy preserves the configured HTTP redirect setting", "[http
 				auto context_error = ErrorData(S3RequestUtil::GetRequestError(context, redirect));
 				REQUIRE(context_error.RawMessage() == error.RawMessage());
 				called = true;
-				return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+				return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 			});
 			REQUIRE(called);
 			REQUIRE(snapshot->Params().follow_location == follow_location);

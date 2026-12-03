@@ -572,9 +572,9 @@ CREATE SECRET refresh_s3_endpoint_mode (
 		if (observed_modes.size() == 1) {
 			auto result = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
 			result->body = "<Error><Code>AccessDenied</Code><Message>stale credentials</Message></Error>";
-			return result;
+			return HTTPResultBase {std::move(result)};
 		}
-		return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 	});
 	REQUIRE(result.response);
 	REQUIRE(result.response->status == HTTPStatusCode::OK_200);
