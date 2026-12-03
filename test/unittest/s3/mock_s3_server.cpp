@@ -1424,6 +1424,10 @@ public:
 			if (range.empty()) {
 				response.status = 200;
 				SetGetHeaders(response, generation);
+				for (const auto &header : config.full_get.response_headers) {
+					response.headers.erase(header.first);
+					response.set_header(header.first, header.second);
+				}
 				if (config.full_get.block_until_released) {
 					response.set_content_provider(
 					    data.size(), "application/octet-stream",

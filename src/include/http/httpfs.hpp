@@ -95,8 +95,8 @@ protected:
 	virtual shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const;
 	virtual HTTPReadConfig BuildReadConfig() const;
 	virtual HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const;
-	//! Perform a HEAD request to get the file info (if not yet loaded)
-	void LoadFileInfo();
+	//! Discover file metadata, retaining the request outcome if a full download is needed.
+	HTTPRequestResult LoadFileInfo();
 	void InitializeLogger(FileOpener &opener);
 
 	virtual void InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_entry) DUCKDB_EXCLUDES(cache_policy_lock);
@@ -105,10 +105,10 @@ protected:
 private:
 	void FinalizeReadConfig();
 	bool TryLoadFileInfoWithoutRequest();
-	unique_ptr<HTTPResponse> RequestFileInfo(HTTPFileSystem &file_system, timestamp_t &request_time,
+	HTTPRequestResult RequestFileInfo(HTTPFileSystem &file_system, timestamp_t &request_time,
+	                                  timestamp_t &response_time);
+	HTTPRequestResult RetryFileInfoWithRange(HTTPFileSystem &file_system, timestamp_t &request_time,
 	                                         timestamp_t &response_time);
-	unique_ptr<HTTPResponse> RetryFileInfoWithRange(HTTPFileSystem &file_system, timestamp_t &request_time,
-	                                                timestamp_t &response_time);
 	HTTPMetadataCacheEntry ReadFileInfo(const HTTPResponse &response, timestamp_t request_time,
 	                                    timestamp_t response_time);
 	void InitializeRequestState(const OpenFileInfo &file, optional_ptr<FileOpener> opener);

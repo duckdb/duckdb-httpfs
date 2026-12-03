@@ -433,7 +433,7 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 	con.Rollback();
 }
 
-TEST_CASE("HTTP cached range fallback honors null-if-not-exists", "[httpfs][head][range-probe][full-download]") {
+TEST_CASE("HTTP range fallback completes metadata discovery", "[httpfs][head][range-probe][full-download]") {
 	const string client = GENERATE("curl", "httplib");
 	CAPTURE(client);
 	MockS3ServerConfig config;
@@ -441,37 +441,55 @@ TEST_CASE("HTTP cached range fallback honors null-if-not-exists", "[httpfs][head
 	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
 	config.failures.transient_head_failures = 2;
 	config.failures.failure_is_request_timeout = false;
-	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
-	config.auth.stale_authorization = "Bearer missing-file";
-	config.auth.stale_status = 404;
-	config.auth.stale_error_code = "NoSuchKey";
+	bool missing_file = false;
+	timestamp_t expected_last_modified;
+	SECTION("missing files honor null-if-not-exists") {
+		missing_file = true;
+		config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+		config.auth.stale_authorization = "Bearer missing-file";
+		config.auth.stale_status = 404;
+		config.auth.stale_error_code = "NoSuchKey";
+	}
+	SECTION("metadata comes from the completed download") {
+		config.metadata.get_response_headers = {{"Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT"}};
+		const string last_modified = "Thu, 02 Jan 2020 00:00:00 GMT";
+		config.full_get.response_headers = {{"ETag", "\"download-etag\""}, {"Last-Modified", last_modified}};
+		REQUIRE(HTTPFileSystem::TryParseLastModifiedTime(last_modified, expected_last_modified));
+	}
 	MockS3Server server(std::move(config));
 	DuckDB db(nullptr);
 	Connection con(db);
 	HTTPTestHelper::Configure(db, con, 0, client);
 	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
-	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET missing_file (TYPE http, SCOPE '" + server.HTTPPath() +
-	                                        "', BEARER_TOKEN 'missing-file')");
+	if (missing_file) {
+		HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET missing_file (TYPE http, SCOPE '" + server.HTTPPath() +
+		                                        "', BEARER_TOKEN 'missing-file')");
+	}
 	con.BeginTransaction();
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
-	// Learn that ranges are unsupported without publishing a cached download or metadata.
-	REQUIRE_THROWS_MATCHES(fs.OpenFile(server.HTTPPath(), flags), std::exception,
-	                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("HTTP 404")));
-	unique_ptr<FileHandle> handle;
-	ErrorData error;
-	try {
-		handle = fs.OpenFile(server.HTTPPath(), flags | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
-	} catch (const std::exception &ex) {
-		error = ErrorData(ex);
+	const auto flags =
+	    FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
+	for (idx_t open_idx = 0; open_idx < 2; open_idx++) {
+		CAPTURE(open_idx);
+		unique_ptr<FileHandle> handle;
+		CHECK_NOTHROW(handle = fs.OpenFile(server.HTTPPath(), flags));
+		if (missing_file) {
+			CHECK_FALSE(handle);
+		} else {
+			REQUIRE(handle);
+			auto &hfh = handle->Cast<HTTPFileHandle>();
+			CHECK(hfh.initialized);
+			CHECK(handle->GetFileSize() == server.ObjectData().size());
+			CHECK(hfh.etag == "\"download-etag\"");
+			CHECK(hfh.last_modified == expected_last_modified);
+			// Keep the range probe, but make the next open discover metadata and download again.
+			hfh.file_state->InvalidateCachedFile();
+		}
 	}
-	INFO(error.Message());
 	auto observations = server.Observations();
 	CHECK(HTTPTestHelper::CountRequests(observations, "HEAD", 400) == 2);
 	CHECK(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
-	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 404) == 2);
-	REQUIRE_FALSE(error.HasError());
-	CHECK_FALSE(handle);
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", missing_file ? 404 : 200) == 2);
 	con.Rollback();
 }
 
