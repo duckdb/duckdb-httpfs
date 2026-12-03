@@ -32,41 +32,42 @@ static HTTPHeaders PrepareFullGetHeaders(const HTTPHeaders &headers, const HTTPR
 	return result;
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunHeadRequest(const string &url, const HTTPHeaders &header_map,
+unique_ptr<HTTPResponse> HTTPFileSystem::RunHeadRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
                                                         HTTPFSParams &http_params,
                                                         const HTTPSendCallback &send_request) {
 	auto request_headers = RemoveRangeHeader(header_map);
 	http_params.extra_headers.erase("Range");
-	HeadRequestInfo head_request(url, request_headers, http_params);
+	HeadRequestInfo head_request(target.http_url, request_headers, http_params);
+	head_request.try_request = true;
 	return send_request(head_request);
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunDeleteRequest(const string &url, const HTTPHeaders &header_map,
-                                                          HTTPFSParams &http_params,
+unique_ptr<HTTPResponse> HTTPFileSystem::RunDeleteRequest(const HTTPRequestTarget &target,
+                                                          const HTTPHeaders &header_map, HTTPFSParams &http_params,
                                                           const HTTPSendCallback &send_request) {
-	DeleteRequestInfo delete_request(url, header_map, http_params);
+	DeleteRequestInfo delete_request(target.http_url, header_map, http_params);
 	return send_request(delete_request);
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunPostRequest(const string &url, const HTTPHeaders &header_map,
+unique_ptr<HTTPResponse> HTTPFileSystem::RunPostRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
                                                         HTTPFSParams &http_params, string &buffer_out,
                                                         const_data_ptr_t buffer_in, idx_t buffer_in_len,
                                                         const HTTPSendCallback &send_request) {
-	PostRequestInfo post_request(url, header_map, http_params, buffer_in, buffer_in_len);
+	PostRequestInfo post_request(target.http_url, header_map, http_params, buffer_in, buffer_in_len);
 	auto result = send_request(post_request);
 	buffer_out = std::move(post_request.buffer_out);
 	return result;
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunPutRequest(const string &url, const HTTPHeaders &header_map,
+unique_ptr<HTTPResponse> HTTPFileSystem::RunPutRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
                                                        HTTPFSParams &http_params, const_data_ptr_t buffer_in,
                                                        idx_t buffer_in_len, const string &content_type,
                                                        const HTTPSendCallback &send_request) {
-	PutRequestInfo put_request(url, header_map, http_params, buffer_in, buffer_in_len, content_type);
+	PutRequestInfo put_request(target.http_url, header_map, http_params, buffer_in, buffer_in_len, content_type);
 	return send_request(put_request);
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, const string &url,
+unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
                                                        const HTTPHeaders &header_map, HTTPFSParams &http_params,
                                                        const HTTPReadConfig &read_config, CachedFileDownload &download,
                                                        const HTTPSendCallback &send_request) {
@@ -74,13 +75,13 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 	http_params.extra_headers.erase("Range");
 	const auto request_time = Timestamp::GetCurrentTimestamp();
 	GetRequestInfo get_request(
-	    url, request_headers, http_params,
+	    target.http_url, request_headers, http_params,
 	    [&](const HTTPResponse &response) {
 		    if (static_cast<int>(response.status) >= 400) {
 			    return true;
 		    }
 		    if (static_cast<int>(response.status) < 300) {
-			    ValidateResponseVersion(hfh, read_config, response);
+			    ValidateResponseVersion(hfh, target, read_config, response);
 			    hfh.ApplyCachePolicy(response, request_time, Timestamp::GetCurrentTimestamp());
 		    }
 		    download.Reset();
@@ -118,10 +119,10 @@ static void SetRangeRequestNotSupported(HTTPResponse &response) {
 
 struct HTTPRangeRequestContext {
 public:
-	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string url_p, string range_expression_p, data_ptr_t buffer_out_p,
-	                        idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
+	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string display_url_p, string range_expression_p,
+	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
 	                        std::function<void(const HTTPResponse &)> validate_response_p)
-	    : handle(handle_p), url(std::move(url_p)), range_expression(std::move(range_expression_p)),
+	    : handle(handle_p), display_url(std::move(display_url_p)), range_expression(std::move(range_expression_p)),
 	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), range_request(std::move(range_request_p)),
 	      validate_response(std::move(validate_response_p)) {
 	}
@@ -195,7 +196,7 @@ private:
 			return;
 		}
 		throw IOException("Short read for HTTP GET to '%s': requested range %s (%llu bytes), but received %llu bytes",
-		                  url, range_expression, static_cast<uint64_t>(buffer_out_len),
+		                  display_url, range_expression, static_cast<uint64_t>(buffer_out_len),
 		                  static_cast<uint64_t>(out_offset));
 	}
 
@@ -215,7 +216,7 @@ private:
 
 private:
 	HTTPFileHandle &handle;
-	const string url;
+	const string display_url;
 	const string range_expression;
 	data_ptr_t buffer_out;
 	const idx_t buffer_out_len;
@@ -225,7 +226,7 @@ private:
 	bool range_request_not_supported = false;
 };
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const string &url,
+unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
                                                             const HTTPHeaders &header_map, HTTPFSParams &http_params,
                                                             const HTTPReadConfig &read_config, idx_t file_offset,
                                                             data_ptr_t buffer_out, idx_t buffer_out_len,
@@ -244,13 +245,13 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh,
 	}
 
 	const auto request_time = Timestamp::GetCurrentTimestamp();
-	HTTPRangeRequestContext context(hfh, url, range_expr, buffer_out, buffer_out_len, std::move(range_request),
-	                                [&](const HTTPResponse &response) {
-		                                ValidateResponseVersion(hfh, read_config, response);
+	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, buffer_out, buffer_out_len,
+	                                std::move(range_request), [&](const HTTPResponse &response) {
+		                                ValidateResponseVersion(hfh, target, read_config, response);
 		                                hfh.ApplyCachePolicy(response, request_time, Timestamp::GetCurrentTimestamp());
 	                                });
 	GetRequestInfo get_request(
-	    url, request_headers, http_params,
+	    target.http_url, request_headers, http_params,
 	    [&](const HTTPResponse &response) { return context.HandleResponse(response); },
 	    [&](const_data_ptr_t data, idx_t data_length) { return context.HandleContent(data, data_length); });
 
@@ -258,19 +259,26 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh,
 	return context.Finalize(send_request(get_request), get_request);
 }
 
-unique_ptr<HTTPResponse> HTTPFileSystem::HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
+HTTPRequestTarget HTTPFileSystem::ResolveRequestTarget(FileHandle &, const string &url) {
+	return {url, url};
+}
+
+HTTPRequestResult HTTPFileSystem::HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
+	auto target = ResolveRequestTarget(handle, url);
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	return RunHeadRequest(url, session_request.headers, *session_request.params,
-	                      [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	auto response = RunHeadRequest(target, session_request.headers, *session_request.params,
+	                               [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	return {std::move(response), std::move(captured), std::move(target.display_url)};
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
+	auto target = ResolveRequestTarget(handle, url);
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	return RunDeleteRequest(url, session_request.headers, *session_request.params,
+	return RunDeleteRequest(target, session_request.headers, *session_request.params,
 	                        [&](BaseRequest &request) { return hfh.request_session->Request(request); });
 }
 
@@ -292,51 +300,47 @@ const char *HTTPFSUtil::GetRequestMethod(RequestType request_type) {
 	throw InternalException("Unsupported HTTP request type");
 }
 
-//! The transport error of a failed response: the message of a serialized exception, or the raw client error.
-static string DescribeTransportFailure(const HTTPResponse &response) {
+void HTTPFSUtil::ThrowIfRequestError(const HTTPResponse &response, RequestType request_type,
+                                     const string &display_url) {
 	if (!response.HasRequestError()) {
-		return "transport failure: the request ended before a response arrived";
+		return;
 	}
 	auto &request_error = response.GetRequestError();
-	if (!request_error.empty() && request_error[0] == '{') {
-		return ErrorData(request_error).RawMessage();
+	// Core may return a serialized exception instead of a transport error.
+	const ErrorData error(request_error);
+	if (error.Type() != ExceptionType::INVALID) {
+		error.Throw();
 	}
-	return request_error;
+	throw IOException("%s error for HTTP %s to '%s'", request_error, GetRequestMethod(request_type), display_url);
 }
 
 HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
                                              const string &operation, const string &display_url,
                                              const string &details) {
-	if (static_cast<int>(response.status) == 0) {
-		return HTTPException(response, "HTTP %s error %s '%s': no HTTP response (%s)%s", GetRequestMethod(request_type),
-		                     operation, display_url, DescribeTransportFailure(response), details);
+	D_ASSERT(!response.HasRequestError());
+	// An out-of-range status can become INVALID without a request error.
+	if (response.status == HTTPStatusCode::INVALID) {
+		return HTTPException(response,
+		                     "HTTP %s error %s '%s': no HTTP response (transport failure: the request ended before a "
+		                     "response arrived)%s",
+		                     GetRequestMethod(request_type), operation, display_url, details);
 	}
 	const auto reason = response.reason.empty() ? GetStatusMessage(response.status) : response.reason;
-	if (response.HasRequestError()) {
-		return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s; %s)%s", GetRequestMethod(request_type),
-		                     operation, display_url, response.status, reason, DescribeTransportFailure(response),
-		                     details);
-	}
 	return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
 	                     display_url, response.status, reason, details);
 }
 
-HTTPException HTTPFileSystem::GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
-                                           const string &url) {
+HTTPException HTTPFileSystem::GetHTTPError(const HTTPRequestResult &result, RequestType request_type) {
 	string details;
-	if (response.status == HTTPStatusCode::RangeNotSatisfiable_416) {
+	if (result.response->status == HTTPStatusCode::RangeNotSatisfiable_416) {
 		details = " This could mean the file was changed. Try disabling the duckdb http metadata cache "
 		          "if enabled, and confirm the server supports range requests.";
 	}
-	return HTTPFSUtil::GetHTTPStatusError(response, request_type, "on", url, details);
+	return HTTPFSUtil::GetHTTPStatusError(*result.response, request_type, "on", result.display_url, details);
 }
 
-HTTPException HTTPFileSystem::GetReadHTTPError(FileHandle &handle, const HTTPReadResult &result) {
-	return GetHTTPError(handle, *result.response, RequestType::GET_REQUEST, result.display_url);
-}
-
-void HTTPFileSystem::ValidateResponseVersion(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
-                                             const HTTPResponse &response) {
+void HTTPFileSystem::ValidateResponseVersion(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
+                                             const HTTPReadConfig &read_config, const HTTPResponse &response) {
 	if (!read_config.validate_etag || read_config.etag.empty() || !response.HasHeader("ETag")) {
 		return;
 	}
@@ -351,7 +355,7 @@ void HTTPFileSystem::ValidateResponseVersion(HTTPFileHandle &hfh, const HTTPRead
 	    "the remote file has changed.\nFor parquet or similar single table sources, consider "
 	    "retrying the query, for persistent FileHandles such as databases consider `DETACH` and re-`ATTACH` "
 	    "\nYou can disable checking etags via `SET unsafe_disable_etag_checks = true;`",
-	    hfh.path, read_config.etag, response_etag);
+	    target.display_url, read_config.etag, response_etag);
 }
 
 void HTTPFileSystem::ValidateCachedFile(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
@@ -377,7 +381,7 @@ void HTTPFileSystem::ValidateCachedFile(HTTPFileHandle &hfh, const HTTPReadConfi
 }
 
 void HTTPFileSystem::ThrowIfReadConditionFailed(HTTPFileHandle &hfh, const HTTPReadConfig &read_config,
-                                                const HTTPReadResult &result) {
+                                                const HTTPRequestResult &result) {
 	auto &response = *result.response;
 	if (response.status != HTTPStatusCode::PreconditionFailed_412 ||
 	    read_config.condition.type == HTTPReadConditionType::NONE) {
@@ -389,26 +393,28 @@ void HTTPFileSystem::ThrowIfReadConditionFailed(HTTPFileHandle &hfh, const HTTPR
 	                    result.display_url, read_config.condition.value);
 }
 
-HTTPReadResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-                                          const HTTPReadConfig &read_config, CachedFileDownload &download) {
+HTTPRequestResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+                                             const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
+	auto target = ResolveRequestTarget(handle, url);
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	auto response = RunGetRequest(hfh, url, session_request.headers, *session_request.params, read_config, download,
+	auto response = RunGetRequest(hfh, target, session_request.headers, *session_request.params, read_config, download,
 	                              [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(url)};
+	return {std::move(response), std::move(captured), std::move(target.display_url)};
 }
 
-HTTPReadResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-                                               const HTTPReadConfig &read_config, idx_t file_offset,
-                                               data_ptr_t buffer_out, idx_t buffer_out_len) {
+HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+                                                  const HTTPReadConfig &read_config, idx_t file_offset,
+                                                  data_ptr_t buffer_out, idx_t buffer_out_len) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
+	auto target = ResolveRequestTarget(handle, url);
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	auto response = RunGetRangeRequest(hfh, url, session_request.headers, *session_request.params, read_config,
+	auto response = RunGetRangeRequest(hfh, target, session_request.headers, *session_request.params, read_config,
 	                                   file_offset, buffer_out, buffer_out_len,
 	                                   [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(url)};
+	return {std::move(response), std::move(captured), std::move(target.display_url)};
 }
 
 } // namespace duckdb

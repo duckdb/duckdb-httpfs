@@ -28,18 +28,18 @@ SET s3_enable_deprecated_url_parameters=true;
 statement error
 SELECT * FROM read_blob('http://127.0.0.1:1/full-download-transport-error');
 ----
-<REGEX>:.*HTTP Error: HTTP GET error on 'http://127\.0\.0\.1:1/full-download-transport-error': no HTTP response \(transport failure:.*
+<REGEX>:.*IO Error: transport failure: .* error for HTTP GET to 'http://127\.0\.0\.1:1/full-download-transport-error'.*
 
 statement error
 SELECT * FROM read_blob('s3://transport-errors/file.bin');
 ----
-<REGEX>:.*HTTP Error: HTTP GET error reading 's3://transport-errors/file.bin': no HTTP response \(transport failure:.*
+<REGEX>:.*IO Error: transport failure: .* error for HTTP GET to 's3://transport-errors/file.bin'.*
 
 # Diagnostics must not expose credentials passed in a legacy URL parameter.
 statement error
 SELECT * FROM read_blob('s3://transport-errors/file.bin?s3_secret_access_key=private-parameter');
 ----
-<REGEX>:.*HTTP Error: HTTP GET error reading 's3://transport-errors/file.bin': no HTTP response \(transport failure:.*
+<REGEX>:.*IO Error: transport failure: .* error for HTTP GET to 's3://transport-errors/file.bin'.*
 
 statement error
 SELECT * FROM read_blob('s3://transport-errors/file.bin?s3_secret_access_key=private-parameter');
@@ -50,4 +50,4 @@ SELECT * FROM read_blob('s3://transport-errors/file.bin?s3_secret_access_key=pri
 statement error
 SELECT * FROM glob('s3://transport-errors/*.bin');
 ----
-<REGEX>:.*IO Error: .* error for HTTP GET to 's3://transport-errors'.*
+<REGEX>:.*IO Error: .* error for HTTP GET to 's3://transport-errors/'.*

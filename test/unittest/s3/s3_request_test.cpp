@@ -1893,7 +1893,7 @@ TEST_CASE("GCS generation URL validation and signing", "[httpfs][s3][gcs-generat
 			auto expected = S3RequestUtil::CreateHeaders(encryption_util, parsed, operation,
 			                                             S3RequestQuery({{"generation", "123"}}), auth,
 			                                             timestamp.substr(0, 8), timestamp);
-			REQUIRE(request.http_url == parsed.GetHTTPUrl("generation=123"));
+			REQUIRE(request.target.http_url == parsed.GetHTTPUrl("generation=123"));
 			REQUIRE(request.headers.GetHeaderValue("Authorization") == expected.GetHeaderValue("Authorization"));
 			return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
 		});
@@ -1921,7 +1921,7 @@ TEST_CASE("GCS generation conditions are owned and omitted from HMAC requests", 
 		                                 timestamp.substr(0, 8), timestamp, "", "", "", {}, spec.read_condition);
 		auto unconditional = S3RequestUtil::CreateHeaders(encryption_util, parsed, spec.operation, S3RequestQuery(),
 		                                                  auth, timestamp.substr(0, 8), timestamp);
-		REQUIRE(request.http_url == parsed.GetHTTPUrl());
+		REQUIRE(request.target.http_url == parsed.GetHTTPUrl());
 		// GCS rejects x-goog-* headers on AWS4-HMAC-SHA256 requests with 400 ExcessHeaderValues.
 		REQUIRE_FALSE(request.headers.HasHeader("x-goog-if-generation-match"));
 		REQUIRE(request.headers.GetHeaderValue("Authorization") == expected.GetHeaderValue("Authorization"));
@@ -2916,12 +2916,15 @@ TEST_CASE("S3 GET missing-file responses honor the open flags", "[httpfs][s3][er
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
-TEST_CASE("S3 read failures retain their final request context", "[httpfs][s3][errors][request-session]") {
-	const bool full_download = GENERATE(false, true);
-	CAPTURE(full_download);
+TEST_CASE("S3 request failures retain their final request context", "[httpfs][s3][errors][request-session]") {
+	const auto target =
+	    GENERATE(MockS3RefreshTarget::HEAD, MockS3RefreshTarget::FULL_GET, MockS3RefreshTarget::RANGE_GET);
+	CAPTURE(target);
+	const bool head_request = target == MockS3RefreshTarget::HEAD;
 	MockS3ServerConfig config;
 	config.auth.stale_key_id.clear();
-	config.failures.transient_get_failures = 1;
+	config.failures.transient_head_failures = head_request ? 1 : 0;
+	config.failures.transient_get_failures = head_request ? 0 : 1;
 	config.failures.failure_is_request_timeout = false;
 	MockS3Server server(std::move(config));
 	DuckDB db(nullptr);
@@ -2933,11 +2936,17 @@ TEST_CASE("S3 read failures retain their final request context", "[httpfs][s3][e
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
+	if (head_request) {
+		// Open through GET so the explicit HEAD below receives the failure.
+		S3TestHelper::RequireQueryOk(con, "SET force_download=true");
+	}
 	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 	auto &hfh = handle->Cast<HTTPFileHandle>();
 	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
-	HTTPReadResult result;
-	if (full_download) {
+	HTTPRequestResult result;
+	if (head_request) {
+		result = httpfs.HeadRequest(hfh, path, {});
+	} else if (target == MockS3RefreshTarget::FULL_GET) {
 		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
 		REQUIRE(download);
 		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
@@ -2952,7 +2961,7 @@ TEST_CASE("S3 read failures retain their final request context", "[httpfs][s3][e
 	REQUIRE(S3RequestExecutor::SetSessionRegion(*hfh.request_session, "published-region", previous_region));
 	ErrorData error;
 	try {
-		httpfs.ThrowReadError(hfh, std::move(result));
+		httpfs.ThrowRequestError(result, head_request ? RequestType::HEAD_REQUEST : RequestType::GET_REQUEST);
 	} catch (std::exception &ex) {
 		error = ErrorData(ex);
 	}
@@ -3000,11 +3009,46 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
-TEST_CASE("S3 read results retain their final request snapshot", "[httpfs][s3][request-session]") {
+TEST_CASE("S3 response validation uses the sanitized display path", "[httpfs][s3][errors][etag]") {
 	const bool full_download = GENERATE(false, true);
 	CAPTURE(full_download);
 	MockS3ServerConfig config;
-	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
+	config.auth.stale_key_id.clear();
+	config.metadata.get_etag = "\"changed-etag\"";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
+	S3TestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto read = [&]() {
+		if (full_download) {
+			auto &hfh = handle->Cast<HTTPFileHandle>();
+			bool write_cache = false;
+			handle->file_system.Cast<HTTPFileSystem>().FullDownload(hfh, hfh.GetReadConfig(), write_cache);
+		} else {
+			char buffer;
+			handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+		}
+	};
+	REQUIRE_THROWS_MATCHES(
+	    read(), std::exception,
+	    ExceptionMatches(ExceptionType::HTTP,
+	                     Catch::Contains("ETag on reading file \"s3://refresh-bucket/object.bin\"")));
+	con.Rollback();
+	REQUIRE(server.Observations().size() == 2);
+}
+
+TEST_CASE("S3 request results retain their final request snapshot", "[httpfs][s3][request-session]") {
+	const auto target =
+	    GENERATE(MockS3RefreshTarget::HEAD, MockS3RefreshTarget::FULL_GET, MockS3RefreshTarget::RANGE_GET);
+	CAPTURE(target);
+	MockS3ServerConfig config;
+	config.auth.refresh_target = target;
 	MockS3Server server(std::move(config));
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -3014,12 +3058,18 @@ TEST_CASE("S3 read results retain their final request snapshot", "[httpfs][s3][r
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto path = string(S3TestHelper::S3_PATH) + "?s3_region=us-east-1";
+	if (target == MockS3RefreshTarget::HEAD) {
+		// Open through GET so the explicit HEAD below refreshes the credentials.
+		S3TestHelper::RequireQueryOk(con, "SET force_download=true");
+	}
 	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 	auto &hfh = handle->Cast<HTTPFileHandle>();
 	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
 	auto initial = hfh.request_session->Capture();
-	HTTPReadResult result;
-	if (full_download) {
+	HTTPRequestResult result;
+	if (target == MockS3RefreshTarget::HEAD) {
+		result = httpfs.HeadRequest(hfh, path, {});
+	} else if (target == MockS3RefreshTarget::FULL_GET) {
 		auto download = make_shared_ptr<CachedFile>()->StartDownload(*hfh.buffer_allocator);
 		REQUIRE(download);
 		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
@@ -3029,7 +3079,8 @@ TEST_CASE("S3 read results retain their final request snapshot", "[httpfs][s3][r
 		CHECK(buffer == 'a');
 	}
 	REQUIRE(result.response);
-	CHECK(result.response->status == (full_download ? HTTPStatusCode::OK_200 : HTTPStatusCode::PartialContent_206));
+	CHECK(result.response->status ==
+	      (target == MockS3RefreshTarget::RANGE_GET ? HTTPStatusCode::PartialContent_206 : HTTPStatusCode::OK_200));
 	CHECK(result.display_url == S3TestHelper::S3_PATH);
 	REQUIRE(result.captured.snapshot);
 	CHECK(result.captured.snapshot.get() != initial.snapshot.get());

@@ -405,14 +405,10 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 	return true;
 }
 
-void HTTPFileSystem::ThrowReadError(FileHandle &handle, HTTPReadResult result) {
+void HTTPFileSystem::ThrowRequestError(const HTTPRequestResult &result, RequestType request_type) {
 	D_ASSERT(result.response);
-	auto &request_error = result.response->GetRequestError();
-	if (!request_error.empty() && request_error[0] == '{') {
-		// a serialized exception from a response handler: rethrow it as itself
-		ErrorData(request_error).Throw();
-	}
-	throw GetReadHTTPError(handle, result);
+	HTTPFSUtil::ThrowIfRequestError(*result.response, request_type, result.display_url);
+	throw GetHTTPError(result, request_type);
 }
 
 static bool RespondedWithRangeRequestNotSupported(const HTTPResponse &res) {
@@ -442,7 +438,7 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 				}
 				RangeRequestNotSupportedException::Throw(result.display_url);
 			}
-			ThrowReadError(handle, std::move(result));
+			ThrowRequestError(result, RequestType::GET_REQUEST);
 		}
 		ThrowIfReadConditionFailed(hfh, read_config, result);
 
@@ -451,7 +447,7 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 			return true;
 		}
 
-		ThrowReadError(handle, std::move(result));
+		ThrowRequestError(result, RequestType::GET_REQUEST);
 	}
 	throw IOException("Unknown error for HTTP %s to '%s'", EnumUtil::ToString(RequestType::GET_REQUEST),
 	                  result.display_url);
@@ -723,7 +719,7 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 		auto result = GetRequest(hfh, hfh.path, {}, read_config, *download);
 		auto &full_download_result = result.response;
 		if (full_download_result->HasRequestError()) {
-			ThrowReadError(hfh, std::move(result));
+			ThrowRequestError(result, RequestType::GET_REQUEST);
 		}
 		ThrowIfReadConditionFailed(hfh, read_config, result);
 		if (!hfh.initialized && hfh.flags.ReturnNullIfNotExists() &&
@@ -732,7 +728,7 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 			return nullptr;
 		}
 		if (full_download_result->status != HTTPStatusCode::OK_200) {
-			ThrowReadError(hfh, std::move(result));
+			ThrowRequestError(result, RequestType::GET_REQUEST);
 		}
 		auto metadata = hfh.ReadFileInfo(*full_download_result, request_time, Timestamp::GetCurrentTimestamp());
 		// A successful conditional or version-selected GET also identifies bytes when a response header is absent.
@@ -1022,13 +1018,35 @@ bool HTTPFileHandle::TryLoadFileInfoWithoutRequest() {
 	return false;
 }
 
+static bool CanProbeFileInfoWithRange(HTTPStatusCode status) {
+	switch (status) {
+	case HTTPStatusCode::BadRequest_400:
+		// A GET body can expose an S3 region correction that HEAD cannot report.
+		return true;
+	case HTTPStatusCode::Unauthorized_401:
+	case HTTPStatusCode::Forbidden_403:
+		// Preserve GET fallback for method-specific authorization and fuller error details.
+		return true;
+	case HTTPStatusCode::MethodNotAllowed_405:
+	case HTTPStatusCode::NotImplemented_501:
+		// HEAD may be unsupported even when GET works.
+		return true;
+	default:
+		return false;
+	}
+}
+
 unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, timestamp_t &request_time,
                                                          timestamp_t &response_time) {
 	request_time = Timestamp::GetCurrentTimestamp();
-	auto response = hfs.HeadRequest(*this, path, {});
+	auto result = hfs.HeadRequest(*this, path, {});
+	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
+	if (response->HasRequestError()) {
+		hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
+	}
 	if (response->status == HTTPStatusCode::OK_200) {
-		return response;
+		return std::move(response);
 	}
 	if (flags.ReturnNullIfNotExists() && response->status == HTTPStatusCode::NotFound_404) {
 		file_not_found = true;
@@ -1042,11 +1060,10 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, ti
 		length = 0;
 		return nullptr;
 	}
-	if (flags.OpenForReading() && response->status != HTTPStatusCode::NotFound_404 &&
-	    response->status != HTTPStatusCode::MovedPermanently_301) {
+	if (flags.OpenForReading() && CanProbeFileInfoWithRange(response->status)) {
 		return RetryFileInfoWithRange(hfs, request_time, response_time);
 	}
-	throw hfs.GetHTTPError(*this, *response, RequestType::HEAD_REQUEST, path);
+	hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
 }
 
 unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &hfs, timestamp_t &request_time,
@@ -1065,7 +1082,7 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 			}
 			RangeRequestNotSupportedException::Throw(result.display_url);
 		}
-		hfs.ThrowReadError(*this, std::move(result));
+		hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 &&
 	    !HTTPFileInfoParser::TryParseContentRange(response->headers).IsValid()) {
@@ -1073,15 +1090,18 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 		// Content-Length is the length of the range. The probe may have corrected the request (an S3 region found
 		// in its error body), after which a HEAD succeeds where the first did not, so it is asked once more.
 		request_time = Timestamp::GetCurrentTimestamp();
-		auto head_response = hfs.HeadRequest(*this, path, {});
+		auto head_result = hfs.HeadRequest(*this, path, {});
+		auto &head_response = head_result.response;
 		response_time = Timestamp::GetCurrentTimestamp();
-		if (head_response->status == HTTPStatusCode::OK_200) {
-			return head_response;
+		if (head_response->HasRequestError()) {
+			hfs.ThrowRequestError(head_result, RequestType::HEAD_REQUEST);
 		}
-		throw IOException("Unable to determine the size of \"%s\": the HEAD request failed with %d, and the ranged GET "
-		                  "used instead did not expose Content-Range (a browser hides it unless the server's CORS "
-		                  "rules expose it)",
-		                  result.display_url, static_cast<int>(head_response->status));
+		if (head_response->status == HTTPStatusCode::OK_200) {
+			return std::move(head_response);
+		}
+		const ErrorData error(hfs.GetHTTPError(head_result, RequestType::HEAD_REQUEST));
+		error.Throw("Unable to determine the file size: the ranged GET did not expose "
+		            "Content-Range (a browser hides it unless the server's CORS rules expose it).\n\n");
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 || response->status == HTTPStatusCode::Accepted_202 ||
 	    response->status == HTTPStatusCode::OK_200) {
@@ -1091,7 +1111,7 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 		file_not_found = true;
 		return nullptr;
 	}
-	hfs.ThrowReadError(*this, std::move(result));
+	hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
 }
 
 HTTPMetadataCacheEntry HTTPFileHandle::ReadFileInfo(const HTTPResponse &response, timestamp_t request_time,

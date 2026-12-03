@@ -1,6 +1,5 @@
 #include "hffs.hpp"
 
-#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/path.hpp"
@@ -55,19 +54,14 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	if (!StringUtil::StartsWith(fragment_next_page_url, "/")) {
 		fragment_next_page_url = "/" + fragment_next_page_url;
 	}
-	GetRequestInfo get_request(url.endpoint + fragment_next_page_url, session_request.headers, http_params, nullptr,
-	                           nullptr);
+	const HTTPRequestTarget target {url.endpoint + fragment_next_page_url, next_page_url};
+	GetRequestInfo get_request(target.http_url, session_request.headers, http_params, nullptr, nullptr);
 	// Return failed responses so the checks below can report a listing error.
 	get_request.try_request = true;
 	auto res = session.Request(get_request);
-	if (res->HasRequestError()) {
-		// Request errors may contain plain text or a serialized exception.
-		const ErrorData error(res->GetRequestError());
-		const auto &message = error.Type() == ExceptionType::INVALID ? res->GetRequestError() : error.RawMessage();
-		throw IOException("%s error for HTTP GET to '%s'", message, next_page_url);
-	}
+	HTTPFSUtil::ThrowIfRequestError(*res, RequestType::GET_REQUEST, target.display_url);
 	if (res->status != HTTPStatusCode::OK_200) {
-		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", next_page_url);
+		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", target.display_url);
 	}
 
 	const auto link_header_result = res->HasHeader("Link") ? res->GetHeaderValue("Link") : string();
@@ -286,31 +280,9 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener 
 	return result;
 }
 
-unique_ptr<HTTPResponse> HuggingFaceFileSystem::HeadRequest(FileHandle &handle, const string &hf_url,
-                                                            HTTPHeaders header_map) {
+HTTPRequestTarget HuggingFaceFileSystem::ResolveRequestTarget(FileHandle &handle, const string &url) {
 	auto &hf_handle = handle.Cast<HFFileHandle>();
-	auto http_url = HuggingFaceFileSystem::GetFileUrl(hf_handle.parsed_url);
-	return HTTPFileSystem::HeadRequest(handle, http_url, header_map);
-}
-
-HTTPReadResult HuggingFaceFileSystem::GetRequest(FileHandle &handle, string hf_url, HTTPHeaders header_map,
-                                                 const HTTPReadConfig &read_config, CachedFileDownload &download) {
-	auto &hf_handle = handle.Cast<HFFileHandle>();
-	auto http_url = HuggingFaceFileSystem::GetFileUrl(hf_handle.parsed_url);
-	auto result = HTTPFileSystem::GetRequest(handle, http_url, header_map, read_config, download);
-	result.display_url = std::move(hf_url);
-	return result;
-}
-
-HTTPReadResult HuggingFaceFileSystem::GetRangeRequest(FileHandle &handle, string hf_url, HTTPHeaders header_map,
-                                                      const HTTPReadConfig &read_config, idx_t file_offset,
-                                                      data_ptr_t buffer_out, idx_t buffer_out_len) {
-	auto &hf_handle = handle.Cast<HFFileHandle>();
-	auto http_url = HuggingFaceFileSystem::GetFileUrl(hf_handle.parsed_url);
-	auto result = HTTPFileSystem::GetRangeRequest(handle, http_url, header_map, read_config, file_offset, buffer_out,
-	                                              buffer_out_len);
-	result.display_url = std::move(hf_url);
-	return result;
+	return {GetFileUrl(hf_handle.parsed_url), url};
 }
 
 unique_ptr<HTTPFileHandle> HuggingFaceFileSystem::CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,

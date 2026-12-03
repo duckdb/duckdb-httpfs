@@ -32,7 +32,12 @@ struct HTTPReadConfig {
 	bool auto_fallback_to_full_download = false;
 };
 
-struct HTTPReadResult {
+struct HTTPRequestTarget {
+	string http_url;
+	string display_url;
+};
+
+struct HTTPRequestResult {
 	unique_ptr<HTTPResponse> response;
 	//! Snapshot used by the final request attempt.
 	CapturedHTTPRequestSnapshot captured;
@@ -188,22 +193,20 @@ public:
 	string PathSeparator(const string &path) override;
 
 	optional_ptr<HTTPMetadataCache> GetGlobalCache();
-	virtual HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
-	                                   const string &url);
-	//! Format a read failure using its retained request context.
-	virtual HTTPException GetReadHTTPError(FileHandle &handle, const HTTPReadResult &result);
-	//! Report a read response the caller has already rejected.
-	[[noreturn]] void ThrowReadError(FileHandle &handle, HTTPReadResult result);
+	//! Format a HEAD or GET failure using its retained request context.
+	virtual HTTPException GetHTTPError(const HTTPRequestResult &result, RequestType request_type);
+	//! Report a response the caller has already rejected.
+	[[noreturn]] void ThrowRequestError(const HTTPRequestResult &result, RequestType request_type);
 
 	//! HTTP request overrides
-	virtual unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
+	virtual HTTPRequestResult HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
 	//! GET exactly buffer_out_len bytes from the URL
-	virtual HTTPReadResult GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-	                                       const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
-	                                       idx_t buffer_out_len);
+	virtual HTTPRequestResult GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+	                                          const HTTPReadConfig &read_config, idx_t file_offset,
+	                                          data_ptr_t buffer_out, idx_t buffer_out_len);
 	//! GET the complete file without a range
-	virtual HTTPReadResult GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-	                                  const HTTPReadConfig &read_config, CachedFileDownload &download);
+	virtual HTTPRequestResult GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+	                                     const HTTPReadConfig &read_config, CachedFileDownload &download);
 	virtual unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
 	//! Fully download a file, or wait for an in-progress download of the same path
 	unique_ptr<CachedFileHandle> FullDownload(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
@@ -228,37 +231,41 @@ protected:
 	void ReadAtWithFallback(FileHandle &handle, data_ptr_t buffer, idx_t read_size, idx_t location,
 	                        const HTTPReadConfig &read_config);
 
+	//! Resolve the transport URL and diagnostic path before sending a request.
+	virtual HTTPRequestTarget ResolveRequestTarget(FileHandle &handle, const string &url);
+
 	//! Shared request runners used by subclasses with custom request setup
-	static unique_ptr<HTTPResponse> RunHeadRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunHeadRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                               HTTPFSParams &http_params, const HTTPSendCallback &send_request);
-	static unique_ptr<HTTPResponse> RunDeleteRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunDeleteRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                                 HTTPFSParams &http_params, const HTTPSendCallback &send_request);
-	static unique_ptr<HTTPResponse> RunPostRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunPostRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                               HTTPFSParams &http_params, string &result,
 	                                               const_data_ptr_t buffer_in, idx_t buffer_in_len,
 	                                               const HTTPSendCallback &send_request);
-	static unique_ptr<HTTPResponse> RunPutRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunPutRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                              HTTPFSParams &http_params, const_data_ptr_t buffer_in,
 	                                              idx_t buffer_in_len, const string &content_type,
 	                                              const HTTPSendCallback &send_request);
-	unique_ptr<HTTPResponse> RunGetRequest(HTTPFileHandle &handle, const string &url, const HTTPHeaders &header_map,
-	                                       HTTPFSParams &http_params, const HTTPReadConfig &read_config,
-	                                       CachedFileDownload &download, const HTTPSendCallback &send_request);
-	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const string &url,
+	unique_ptr<HTTPResponse> RunGetRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                                       const HTTPHeaders &header_map, HTTPFSParams &http_params,
+	                                       const HTTPReadConfig &read_config, CachedFileDownload &download,
+	                                       const HTTPSendCallback &send_request);
+	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                                            const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                            const HTTPReadConfig &read_config, idx_t file_offset,
 	                                            data_ptr_t buffer_out, idx_t buffer_out_len,
 	                                            const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation
-	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                                     const HTTPResponse &response);
+	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                                     const HTTPReadConfig &read_config, const HTTPResponse &response);
 	void EraseGlobalCacheEntry(const string &path) DUCKDB_EXCLUDES(global_cache_lock);
 
 private:
 	void ValidateCachedFile(HTTPFileHandle &handle, const HTTPReadConfig &read_config, const CachedFileHandle &cached);
 	void ThrowIfReadConditionFailed(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                                const HTTPReadResult &result);
+	                                const HTTPRequestResult &result);
 
 private:
 	//! Global metadata cache
