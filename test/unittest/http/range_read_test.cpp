@@ -345,10 +345,12 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 
 } // namespace
 
-TEST_CASE("HTTP exhausted HEAD failures use the HTTP formatter without probing", "[httpfs][head][range-probe]") {
+TEST_CASE("HTTP HEAD failures use the HTTP formatter without probing", "[httpfs][head][range-probe]") {
+	const auto status = GENERATE(503, 700);
+	CAPTURE(status);
 	MockS3ServerConfig config;
 	config.auth.stale_authorization = "Bearer head-test";
-	config.auth.stale_status = 503;
+	config.auth.stale_status = status;
 	MockS3Server server(std::move(config));
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -357,15 +359,16 @@ TEST_CASE("HTTP exhausted HEAD failures use the HTTP formatter without probing",
 	HTTPTestHelper::RequireQueryOk(con, "SET extra_http_headers=MAP {'Authorization': 'Bearer head-test'}");
 	con.BeginTransaction();
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	REQUIRE_THROWS_MATCHES(
-	    fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO), std::exception,
-	    ExceptionMatches(ExceptionType::HTTP, Catch::Contains("HTTP HEAD error on '" + server.HTTPPath() + "'")));
+	auto expected_error = "HTTP HEAD error on '" + server.HTTPPath() + "'";
+	expected_error += status == 700 ? ": no HTTP response" : " (HTTP 503";
+	REQUIRE_THROWS_MATCHES(fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO),
+	                       std::exception, ExceptionMatches(ExceptionType::HTTP, Catch::Contains(expected_error)));
 	con.Rollback();
 	const auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	const auto expected_attempts = 2 + HTTPRetryBudget::THROTTLE_EXTRA_RETRIES;
+	const auto expected_attempts = status == 503 ? 2 + HTTPRetryBudget::THROTTLE_EXTRA_RETRIES : 1;
 	CHECK(observations.size() == expected_attempts);
-	CHECK(HTTPTestHelper::CountRequests(observations, "HEAD", 503) == expected_attempts);
+	CHECK(HTTPTestHelper::CountRequests(observations, "HEAD", status) == expected_attempts);
 }
 
 TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their status", "[httpfs][errors][head]") {
