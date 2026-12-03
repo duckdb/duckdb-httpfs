@@ -1,10 +1,12 @@
 #include "catch.hpp"
 #include "test_exception_matcher.hpp"
 
+#include "hffs.hpp"
 #include "http/http_test_helper.hpp"
 #include "http/httpfs.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -158,7 +160,7 @@ static void RunTransientShortRead() {
 	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 2);
 }
 
-static void RunSuccessfulShortResponse() {
+static void RunSuccessfulShortResponse(const string &scheme) {
 	static constexpr idx_t READ_OFFSET = 113;
 	static constexpr idx_t READ_LENGTH = 1024;
 	const string expected_range = "bytes=113-1136";
@@ -168,21 +170,64 @@ static void RunSuccessfulShortResponse() {
 	config.range.behavior = MockS3RangeBehavior::SHORT_SUCCESS;
 	config.range.behavior_requests = 1;
 	config.range.truncated_bytes = 17;
+	if (scheme == "hf") {
+		config.object.bucket = "datasets";
+		config.object.key = "test/repo/resolve/main/file.bin";
+	}
 	MockS3Server server(std::move(config));
 
 	DuckDB db(nullptr);
 	Connection con(db);
-	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::Configure(db, con, 2);
+	if (scheme == "s3") {
+		HTTPTestHelper::RequireQueryOk(con,
+		                               "CREATE SECRET short_read (TYPE S3, KEY_ID 'test-key', SECRET 'test-secret', "
+		                               "REGION 'us-east-1', ENDPOINT '" +
+		                                   server.Endpoint() + "', URL_STYLE 'path', USE_SSL false)");
+		HTTPTestHelper::RequireQueryOk(con, "SET s3_enable_deprecated_url_parameters=true");
+	}
 
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	string display_url;
+	HTTPReadOutcome outcome;
+	if (scheme == "hf") {
+		display_url = "hf://datasets/test/repo/file.bin";
+		ParsedHFUrl url;
+		url.endpoint = "http://" + server.Endpoint();
+		url.repository = "test/repo";
+		url.path = "/file.bin";
+		ClientContextFileOpener opener(con.context->GetContext());
+		FileOpenerInfo info = {display_url};
+		auto session = HTTPRequestSession::Create(&opener, &info);
+		HuggingFaceFileSystem fs;
+		HFFileHandle handle(fs, std::move(url), info.file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO,
+		                    std::move(session));
+		handle.Initialize(info.file, &opener);
+		outcome = HTTPTestHelper::TryReadHandle(con, handle, READ_OFFSET, READ_LENGTH);
+	} else {
+		display_url = scheme == "s3" ? server.S3Path() : server.HTTPPath();
+		auto path = display_url;
+		if (scheme == "s3") {
+			path += "?s3_secret_access_key=private-parameter";
+		}
+		outcome = HTTPTestHelper::TryReadRange(con, path, READ_OFFSET, READ_LENGTH);
+	}
 	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
 	INFO(outcome.error);
 	REQUIRE(outcome.failed);
-	REQUIRE_FALSE(outcome.internal_error);
-	REQUIRE(outcome.error.find("Short read for HTTP GET") != string::npos);
+	const ErrorData error(outcome.error);
+	CHECK(error.Type() == ExceptionType::IO);
+	CHECK(StringUtil::Contains(error.RawMessage(), "Short read for HTTP GET to '" + display_url + "'"));
+	CHECK(StringUtil::Contains(error.RawMessage(),
+	                           "requested range bytes=113-1136 (1024 bytes), but received 1007 bytes"));
+	if (scheme != "http") {
+		CHECK_FALSE(StringUtil::Contains(error.RawMessage(), server.Endpoint()));
+	}
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "private-parameter"));
+	REQUIRE(observations.size() == 2);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "HEAD", 200) == 1);
 	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 1);
 }
 
@@ -613,7 +658,9 @@ TEST_CASE("HTTP range reads reject truncated response bodies", "[httpfs][short-r
 		RunTransientShortRead();
 	}
 	SECTION("a cleanly terminated short response is rejected") {
-		RunSuccessfulShortResponse();
+		const auto scheme = GENERATE("http", "s3", "hf");
+		CAPTURE(scheme);
+		RunSuccessfulShortResponse(scheme);
 	}
 }
 

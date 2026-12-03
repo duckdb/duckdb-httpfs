@@ -161,8 +161,7 @@ public:
 	S3AuthParams auth_params;
 	unique_ptr<HTTPParams> http_params;
 	CapturedHTTPRequestSnapshot captured;
-	string http_url;
-	string display_url;
+	HTTPRequestTarget target;
 	HTTPHeaders headers;
 
 private:

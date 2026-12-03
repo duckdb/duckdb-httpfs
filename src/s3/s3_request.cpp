@@ -565,16 +565,16 @@ S3RequestData S3RequestExecutor::CreateRequestData(EncryptionUtil &encryption_ut
 		throw NotImplementedException("%s is only supported for reading",
 		                              S3Provider::GetVersionParameterName(version.GetType()));
 	}
-	result.display_url = S3Url::GetDisplayUrl(spec.url, result.auth_params);
+	result.target.display_url = S3Url::GetDisplayUrl(spec.url, result.auth_params);
 	auto query = spec.create_query ? spec.create_query(parsed_s3_url) : S3RequestQuery();
 	if (version.IsSet()) {
 		D_ASSERT(!spec.create_query);
 		query =
 		    S3RequestQuery({{result.auth_params.GetProvider().GetVersionQueryParameter(version), version.GetValue()}});
 	}
-	result.http_url = operation_info.target == S3RequestTarget::BUCKET
-	                      ? parsed_s3_url.GetBucketHTTPUrl(query.WireQuery())
-	                      : parsed_s3_url.GetHTTPUrl(query.WireQuery());
+	result.target.http_url = operation_info.target == S3RequestTarget::BUCKET
+	                             ? parsed_s3_url.GetBucketHTTPUrl(query.WireQuery())
+	                             : parsed_s3_url.GetHTTPUrl(query.WireQuery());
 	auto database = result.http_params->http_util.Cast<HTTPFSUtil>().TryGetDatabase();
 	result.headers = S3RequestUtil::CreateHeaders(
 	    encryption_util, parsed_s3_url, spec.operation, query, result.auth_params, "", "", spec.payload_hash,
@@ -748,7 +748,7 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 		}
 		// Keep the last response if the budget refuses another send.
 		result = {std::move(response), S3RequestContext {request_data.operation, std::move(request_data.captured),
-		                                                 std::move(request_data.display_url)}};
+		                                                 std::move(request_data.target.display_url)}};
 		return decision;
 	});
 	result.context.throttled_retries = retry_budget.ThrottledRetries();
@@ -860,7 +860,7 @@ S3RequestResult S3RequestExecutor::RunHandle(EncryptionUtil &encryption_util, S3
 			        params.logger,
 			        "Read S3 file \"%s\" from incorrect region \"%s\" - retrying with updated region \"%s\".\n"
 			        "Consider setting the S3 region to this explicitly to avoid extra round-trips.",
-			        request_data.display_url, previous_region, correct_region);
+			        request_data.target.display_url, previous_region, correct_region);
 		    }
 	    },
 	    {});
@@ -899,7 +899,7 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendHandleRequest(S3FileHandle &s3_h
 HTTPException S3RequestUtil::GetRequestError(const S3RequestData &request_data, const HTTPResponse &response) {
 	auto &operation_info = GetOperationInfo(request_data.operation);
 	return S3RequestUtil::GetError(request_data.auth_params, response, operation_info.request_type,
-	                               operation_info.description, request_data.display_url);
+	                               operation_info.description, request_data.target.display_url);
 }
 
 HTTPException S3RequestUtil::GetRequestError(const S3RequestContext &request_context, const HTTPResponse &response) {
@@ -955,7 +955,7 @@ S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3Request
 	    [&](S3RequestData &request_data) {
 		    result.clear();
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunPostRequest(request_data.http_url, request_data.headers, params, result, buffer_in, buffer_in_len,
+		    return RunPostRequest(request_data.target, request_data.headers, params, result, buffer_in, buffer_in_len,
 		                          [&](BaseRequest &request) {
 			                          return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		                          });
@@ -974,15 +974,15 @@ S3RequestResult S3FileSystem::PutRequest(HTTPRequestSession &session, S3RequestO
 	    S3RequestSpec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""},
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunPutRequest(request_data.http_url, request_data.headers, params, buffer_in, buffer_in_len,
+		    return RunPutRequest(request_data.target, request_data.headers, params, buffer_in, buffer_in_len,
 		                         content_type, [&](BaseRequest &request) {
 			                         return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		                         });
 	    });
 }
 
-void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-                                           const HTTPResponse &response) {
+void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+                                           const HTTPReadConfig &read_config, const HTTPResponse &response) {
 	optional_ptr<const string> expected;
 	if (read_config.object_version.GetType() == HTTPObjectVersionType::GCS_GENERATION) {
 		expected = &read_config.object_version.GetValue();
@@ -990,7 +990,7 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRea
 		expected = &read_config.condition.value;
 	}
 	if (!expected) {
-		HTTPFileSystem::ValidateResponseVersion(handle, read_config, response);
+		HTTPFileSystem::ValidateResponseVersion(handle, target, read_config, response);
 		return;
 	}
 	HTTPObjectVersion actual;
@@ -1006,7 +1006,7 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRea
 	    (actual.GetType() != HTTPObjectVersionType::GCS_GENERATION || actual.GetValue() != *expected)) {
 		EraseGlobalCacheEntry(handle.path);
 		throw HTTPException(response, "GCS generation on reading file \"%s\" was initially %s and now it returned %s",
-		                    handle.path, *expected, actual.GetValue());
+		                    target.display_url, *expected, actual.GetValue());
 	}
 }
 
@@ -1017,7 +1017,7 @@ HTTPRequestResult S3FileSystem::HeadRequest(FileHandle &handle, const string &s3
 	    S3RequestSpec {s3_url, S3RequestOperation::HEAD_OBJECT, {}, "", "", "", s3_handle.requested_version},
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunHeadRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
+		    return RunHeadRequest(request_data.target, request_data.headers, params, [&](BaseRequest &request) {
 			    return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
 		    });
 	    });
@@ -1039,7 +1039,7 @@ HTTPRequestResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HT
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		return RunGetRequest(s3_handle, request_data.http_url, request_data.headers, params, read_config, download,
+		return RunGetRequest(s3_handle, request_data.target, request_data.headers, params, read_config, download,
 		                     [&](BaseRequest &request) {
 			                     return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
 		                     });
@@ -1055,7 +1055,7 @@ HTTPRequestResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_ur
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		return RunGetRangeRequest(s3_handle, request_data.http_url, request_data.headers, params, read_config,
+		return RunGetRangeRequest(s3_handle, request_data.target, request_data.headers, params, read_config,
 		                          file_offset, buffer_out, buffer_out_len, [&](BaseRequest &request) {
 			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
 		                          });
@@ -1069,7 +1069,7 @@ unique_ptr<HTTPResponse> S3FileSystem::DeleteRequest(FileHandle &handle, const s
 	                                    S3RequestSpec {s3_url, S3RequestOperation::DELETE_OBJECT, {}, "", "", ""},
 	                                    [&](S3RequestData &request_data) {
 		                                    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		                                    return RunDeleteRequest(request_data.http_url, request_data.headers, params,
+		                                    return RunDeleteRequest(request_data.target, request_data.headers, params,
 		                                                            [&](BaseRequest &request) {
 			                                                            return S3RequestExecutor::SendHandleRequest(
 			                                                                s3_handle, request_data, request);
@@ -1088,7 +1088,7 @@ S3RequestResult S3FileSystem::DeleteRequest(HTTPRequestSession &session, S3Reque
 	    S3RequestSpec {s3_url, operation, [&](const ParsedS3Url &) { return query; }, "", "", ""},
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunDeleteRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
+		    return RunDeleteRequest(request_data.target, request_data.headers, params, [&](BaseRequest &request) {
 			    return S3RequestExecutor::SendSessionRequest(session, request_data, request);
 		    });
 	    });

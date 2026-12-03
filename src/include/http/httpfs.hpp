@@ -32,6 +32,11 @@ struct HTTPReadConfig {
 	bool auto_fallback_to_full_download = false;
 };
 
+struct HTTPRequestTarget {
+	string http_url;
+	string display_url;
+};
+
 struct HTTPRequestResult {
 	unique_ptr<HTTPResponse> response;
 	//! Snapshot used by the final request attempt.
@@ -226,31 +231,35 @@ protected:
 	void ReadAtWithFallback(FileHandle &handle, data_ptr_t buffer, idx_t read_size, idx_t location,
 	                        const HTTPReadConfig &read_config);
 
+	//! Resolve the transport URL and diagnostic path before sending a request.
+	virtual HTTPRequestTarget ResolveRequestTarget(FileHandle &handle, const string &url);
+
 	//! Shared request runners used by subclasses with custom request setup
-	static unique_ptr<HTTPResponse> RunHeadRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunHeadRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                               HTTPFSParams &http_params, const HTTPSendCallback &send_request);
-	static unique_ptr<HTTPResponse> RunDeleteRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunDeleteRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                                 HTTPFSParams &http_params, const HTTPSendCallback &send_request);
-	static unique_ptr<HTTPResponse> RunPostRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunPostRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                               HTTPFSParams &http_params, string &result,
 	                                               const_data_ptr_t buffer_in, idx_t buffer_in_len,
 	                                               const HTTPSendCallback &send_request);
-	static unique_ptr<HTTPResponse> RunPutRequest(const string &url, const HTTPHeaders &header_map,
+	static unique_ptr<HTTPResponse> RunPutRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
 	                                              HTTPFSParams &http_params, const_data_ptr_t buffer_in,
 	                                              idx_t buffer_in_len, const string &content_type,
 	                                              const HTTPSendCallback &send_request);
-	unique_ptr<HTTPResponse> RunGetRequest(HTTPFileHandle &handle, const string &url, const HTTPHeaders &header_map,
-	                                       HTTPFSParams &http_params, const HTTPReadConfig &read_config,
-	                                       CachedFileDownload &download, const HTTPSendCallback &send_request);
-	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const string &url,
+	unique_ptr<HTTPResponse> RunGetRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                                       const HTTPHeaders &header_map, HTTPFSParams &http_params,
+	                                       const HTTPReadConfig &read_config, CachedFileDownload &download,
+	                                       const HTTPSendCallback &send_request);
+	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                                            const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                            const HTTPReadConfig &read_config, idx_t file_offset,
 	                                            data_ptr_t buffer_out, idx_t buffer_out_len,
 	                                            const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation
-	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                                     const HTTPResponse &response);
+	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                                     const HTTPReadConfig &read_config, const HTTPResponse &response);
 	void EraseGlobalCacheEntry(const string &path) DUCKDB_EXCLUDES(global_cache_lock);
 
 private:

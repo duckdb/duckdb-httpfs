@@ -138,8 +138,8 @@ public:
 
 protected:
 	//! FileSystem extension points for S3 reads, open/list/glob.
-	void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                             const HTTPResponse &response) override;
+	void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                             const HTTPReadConfig &read_config, const HTTPResponse &response) override;
 	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
 	                       optional_ptr<FileOpener> opener) override;
 	bool SupportsListFilesExtended() const override;
