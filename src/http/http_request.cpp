@@ -314,31 +314,18 @@ void HTTPFSUtil::ThrowIfRequestError(const HTTPResponse &response, RequestType r
 	throw IOException("%s error for HTTP %s to '%s'", request_error, GetRequestMethod(request_type), display_url);
 }
 
-//! The transport error of a failed response: the message of a serialized exception, or the raw client error.
-static string DescribeTransportFailure(const HTTPResponse &response) {
-	if (!response.HasRequestError()) {
-		return "transport failure: the request ended before a response arrived";
-	}
-	auto &request_error = response.GetRequestError();
-	if (!request_error.empty() && request_error[0] == '{') {
-		return ErrorData(request_error).RawMessage();
-	}
-	return request_error;
-}
-
 HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
                                              const string &operation, const string &display_url,
                                              const string &details) {
-	if (static_cast<int>(response.status) == 0) {
-		return HTTPException(response, "HTTP %s error %s '%s': no HTTP response (%s)%s", GetRequestMethod(request_type),
-		                     operation, display_url, DescribeTransportFailure(response), details);
+	D_ASSERT(!response.HasRequestError());
+	// An out-of-range status can become INVALID without a request error.
+	if (response.status == HTTPStatusCode::INVALID) {
+		return HTTPException(response,
+		                     "HTTP %s error %s '%s': no HTTP response (transport failure: the request ended before a "
+		                     "response arrived)%s",
+		                     GetRequestMethod(request_type), operation, display_url, details);
 	}
 	const auto reason = response.reason.empty() ? GetStatusMessage(response.status) : response.reason;
-	if (response.HasRequestError()) {
-		return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s; %s)%s", GetRequestMethod(request_type),
-		                     operation, display_url, response.status, reason, DescribeTransportFailure(response),
-		                     details);
-	}
 	return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
 	                     display_url, response.status, reason, details);
 }
