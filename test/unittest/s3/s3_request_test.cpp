@@ -1895,7 +1895,7 @@ TEST_CASE("GCS generation URL validation and signing", "[httpfs][s3][gcs-generat
 			                                             timestamp.substr(0, 8), timestamp);
 			REQUIRE(request.target.http_url == parsed.GetHTTPUrl("generation=123"));
 			REQUIRE(request.headers.GetHeaderValue("Authorization") == expected.GetHeaderValue("Authorization"));
-			return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+			return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 		});
 	}
 }
@@ -1926,7 +1926,7 @@ TEST_CASE("GCS generation conditions are owned and omitted from HMAC requests", 
 		REQUIRE_FALSE(request.headers.HasHeader("x-goog-if-generation-match"));
 		REQUIRE(request.headers.GetHeaderValue("Authorization") == expected.GetHeaderValue("Authorization"));
 		REQUIRE(request.headers.GetHeaderValue("Authorization") == unconditional.GetHeaderValue("Authorization"));
-		return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 	});
 	auto bearer_config = TestAuthConfig(S3ProviderType::GCS);
 	bearer_config.credentials.oauth2_bearer_token = "gcs-token";
@@ -2165,7 +2165,7 @@ TEST_CASE("S3 rejects configured header conflicts before request dispatch", "[ht
 	                    ""};
 	REQUIRE_THROWS(S3RequestExecutor::RunSession(encryption_util, session, spec, [&](S3RequestData &) {
 		request_count++;
-		return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 	}));
 	REQUIRE(request_count == 0);
 }
@@ -2272,14 +2272,14 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 				if (throw_redirect) {
 					throw HTTPException(*response, "region correction");
 				}
-				return response;
+				return HTTPResultBase {std::move(response)};
 			}
 			if (attempts > 3) {
 				REQUIRE(request_data.auth_params.GetCredentials().region == "eu-central-1");
 			}
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
 			response->body = "<Error><Code>RequestTimeout</Code></Error>";
-			return response;
+			return HTTPResultBase {std::move(response)};
 		};
 		if (throw_redirect) {
 			REQUIRE_THROWS_WITH(S3RequestExecutor::RunSession(encryption_util, session, spec, request),
@@ -2334,7 +2334,7 @@ TEST_CASE("S3 repairs share core's correction limit", "[httpfs][s3][retry][share
 			    request_data.auth_params.GetCredentials().region == "us-east-1" ? "eu-west-1" : "us-east-1";
 			response->headers.InsertIfAbsent("x-amz-bucket-region", region);
 		}
-		return response;
+		return HTTPResultBase {std::move(response)};
 	});
 	REQUIRE(attempts == HTTPRetryBudget::MAX_CORRECTIONS + 1);
 	REQUIRE(result.response);
@@ -2363,7 +2363,7 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		attempts++;
 		if (attempts > 1) {
 			CHECK(request_data.auth_params.GetCredentials().access_key_id == S3TestHelper::FRESH_KEY_ID);
-			return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+			return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 		}
 		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
 		if (request_error) {
@@ -2372,7 +2372,7 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		if (throw_failure) {
 			throw HTTPException(*response, "authentication failure");
 		}
-		return response;
+		return HTTPResultBase {std::move(response)};
 	};
 	if (throw_failure) {
 		REQUIRE_THROWS_WITH(S3RequestExecutor::RunSession(encryption_util, *session, spec, request),
@@ -2431,7 +2431,7 @@ TEST_CASE("S3 malformed response cleanup does not require retry admission", "[ht
 					    response->status = HTTPStatusCode::BadRequest_400;
 					    response->body = "<Error><Code>RequestTimeout</Code></Error>";
 				    }
-				    return response;
+				    return HTTPResultBase {std::move(response)};
 			    },
 			    {},
 			    [](const S3RequestData &, const HTTPResponse &) {
@@ -2469,7 +2469,7 @@ TEST_CASE("Overlapping S3 operations have independent retry budgets", "[httpfs][
 	auto timeout = []() {
 		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
 		response->body = "<Error><Code>RequestTimeout</Code></Error>";
-		return response;
+		return HTTPResultBase {std::move(response)};
 	};
 	idx_t outer_attempts = 0;
 	idx_t inner_attempts = 0;
@@ -2510,7 +2510,7 @@ TEST_CASE("S3 request error context belongs to the final attempt", "[httpfs][s3]
 		auto result = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
 		result->reason = "Bad Request";
 		result->body = "<Error><Code>InvalidRequest</Code></Error>";
-		return result;
+		return HTTPResultBase {std::move(result)};
 	});
 
 	REQUIRE(result.response);
@@ -2980,14 +2980,14 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 	const bool fallback_setting = GENERATE(false, true);
 	CAPTURE(metadata_probe, fallback_setting);
 	MockS3ServerConfig config;
-	config.auth.stale_key_id.clear();
+	config.auth.refresh_target = MockS3RefreshTarget::RANGE_GET;
 	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
 	config.failures.transient_head_failures = metadata_probe ? 1 : 0;
 	config.failures.failure_is_request_timeout = false;
 	MockS3Server server(std::move(config));
 	DuckDB db(nullptr);
 	Connection con(db);
-	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, "curl", false);
 	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
 	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
 	S3TestHelper::RequireQueryOk(
@@ -2998,14 +2998,32 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 	auto read = [&]() {
 		auto path = string(S3TestHelper::S3_PATH) + "?s3_secret_access_key=private-parameter";
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
-		char buffer;
+		auto &hfh = handle->Cast<HTTPFileHandle>();
+		auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+		auto initial = hfh.request_session->Capture();
+		char buffer = '\0';
+		auto result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		CHECK(result.range_not_supported);
+		REQUIRE(result.response);
+		CHECK(result.response->status == HTTPStatusCode::OK_200);
+		CHECK_FALSE(result.response->HasRequestError());
+		REQUIRE(result.captured.snapshot);
+		CHECK(result.captured.snapshot != initial.snapshot);
+		CHECK(result.captured.snapshot == hfh.request_session->Capture().snapshot);
+		CHECK(result.captured.snapshot->Cast<S3RequestSnapshot>().auth_params.GetCredentials().access_key_id ==
+		      S3TestHelper::FRESH_KEY_ID);
+		CHECK(result.display_url == S3TestHelper::S3_PATH);
+		CHECK(buffer == '\0');
 		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
 	};
 	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
 	                                   S3TestHelper::S3_PATH);
 	REQUIRE_THROWS_MATCHES(read(), std::exception, ExceptionMatches(ExceptionType::HTTP, Catch::Equals(expected)));
 	// S3 must not turn an ignored range into a full-file GET.
-	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200, "") == 0);
+	auto observations = server.Observations();
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 200, "") == 0);
+	CHECK(HTTPTestHelper::CountRangeRequests(observations, 403) == 1);
+	S3TestHelper::AssertSingleRefresh(test_id);
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 

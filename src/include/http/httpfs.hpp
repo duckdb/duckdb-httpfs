@@ -37,9 +37,15 @@ struct HTTPRequestTarget {
 	string display_url;
 };
 
-struct HTTPRequestResult {
+struct HTTPResultBase {
+	//! Null when a previous probe already ruled out range requests.
 	unique_ptr<HTTPResponse> response;
-	//! Snapshot used by the final request attempt.
+	//! Range validation failed without a request error, or a previous probe already ruled out ranges.
+	bool range_not_supported = false;
+};
+
+struct HTTPRequestResult : public HTTPResultBase {
+	//! Snapshot selected for the final request attempt.
 	CapturedHTTPRequestSnapshot captured;
 	//! Provider-selected path for diagnostics.
 	string display_url;
@@ -51,11 +57,9 @@ public:
 	explicit RangeRequestNotSupportedException() = delete;
 
 public:
-	[[noreturn]] static void Throw();
 	[[noreturn]] static void Throw(const string &display_url);
 
 public:
-	static constexpr ExceptionType TYPE = ExceptionType::HTTP;
 	static constexpr const char *MESSAGE =
 	    "Content-Length from server mismatches requested range, server may not support range requests. You can try to "
 	    "resolve this by enabling `SET force_download=true`";
@@ -94,8 +98,8 @@ protected:
 	virtual shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const;
 	virtual HTTPReadConfig BuildReadConfig() const;
 	virtual HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const;
-	//! Perform a HEAD request to get the file info (if not yet loaded)
-	void LoadFileInfo();
+	//! Discover file metadata, retaining the request outcome if a full download is needed.
+	HTTPRequestResult LoadFileInfo();
 	void InitializeLogger(FileOpener &opener);
 
 	virtual void InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_entry) DUCKDB_EXCLUDES(cache_policy_lock);
@@ -104,10 +108,10 @@ protected:
 private:
 	void FinalizeReadConfig();
 	bool TryLoadFileInfoWithoutRequest();
-	unique_ptr<HTTPResponse> RequestFileInfo(HTTPFileSystem &file_system, timestamp_t &request_time,
+	HTTPRequestResult RequestFileInfo(HTTPFileSystem &file_system, timestamp_t &request_time,
+	                                  timestamp_t &response_time);
+	HTTPRequestResult RetryFileInfoWithRange(HTTPFileSystem &file_system, timestamp_t &request_time,
 	                                         timestamp_t &response_time);
-	unique_ptr<HTTPResponse> RetryFileInfoWithRange(HTTPFileSystem &file_system, timestamp_t &request_time,
-	                                                timestamp_t &response_time);
 	HTTPMetadataCacheEntry ReadFileInfo(const HTTPResponse &response, timestamp_t request_time,
 	                                    timestamp_t response_time);
 	void InitializeRequestState(const OpenFileInfo &file, optional_ptr<FileOpener> opener);
@@ -251,11 +255,10 @@ protected:
 	                                       const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                       const HTTPReadConfig &read_config, CachedFileDownload &download,
 	                                       const HTTPSendCallback &send_request);
-	unique_ptr<HTTPResponse> RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
-	                                            const HTTPHeaders &header_map, HTTPFSParams &http_params,
-	                                            const HTTPReadConfig &read_config, idx_t file_offset,
-	                                            data_ptr_t buffer_out, idx_t buffer_out_len,
-	                                            const HTTPSendCallback &send_request);
+	HTTPResultBase RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
+	                                  const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
+	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation
 	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,

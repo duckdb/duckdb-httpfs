@@ -129,8 +129,7 @@ struct S3RequestContext {
 	}
 };
 
-struct S3RequestResult {
-	unique_ptr<HTTPResponse> response;
+struct S3RequestResult : public HTTPResultBase {
 	S3RequestContext context;
 };
 
@@ -191,7 +190,7 @@ struct S3RequestUtil {
 
 struct S3RequestExecutor {
 	//! Callbacks run synchronously and must not retain request data.
-	using RequestCallback = std::function<unique_ptr<HTTPResponse>(S3RequestData &)>;
+	using RequestCallback = std::function<HTTPResultBase(S3RequestData &)>;
 	using RegionRedirectCallback = std::function<void(const S3RequestData &, const string &, const string &)>;
 	using ReceivedResponseCallback =
 	    std::function<S3ReceivedResponseAction(const S3RequestData &, const HTTPResponse &)>;

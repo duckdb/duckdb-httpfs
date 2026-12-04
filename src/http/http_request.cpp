@@ -108,15 +108,6 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 	return send_request(get_request);
 }
 
-static void SetRangeRequestNotSupported(HTTPResponse &response) {
-	try {
-		RangeRequestNotSupportedException::Throw();
-	} catch (HTTPException &ex) {
-		response.request_error = ex.what();
-		response.success = false;
-	}
-}
-
 struct HTTPRangeRequestContext {
 public:
 	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string display_url_p, string range_expression_p,
@@ -157,18 +148,23 @@ public:
 		return true;
 	}
 
-	unique_ptr<HTTPResponse> Finalize(unique_ptr<HTTPResponse> response, const GetRequestInfo &request) {
+	HTTPResultBase Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
+		HTTPResultBase result {std::move(response_p)};
+		auto &response = result.response;
+		if (response && response->HasRequestError()) {
+			return result;
+		}
 		if (range_request_not_supported) {
 			D_ASSERT(response);
-			SetRangeRequestNotSupported(*response);
-			return response;
+			result.range_not_supported = true;
+			return result;
 		}
 		ValidateReadLength(response);
 		if (IsSuccessfulResponse(response)) {
 			range_request.MarkSupported();
 			RecordNetworkSample(request);
 		}
-		return response;
+		return result;
 	}
 
 private:
@@ -226,11 +222,11 @@ private:
 	bool range_request_not_supported = false;
 };
 
-unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
-                                                            const HTTPHeaders &header_map, HTTPFSParams &http_params,
-                                                            const HTTPReadConfig &read_config, idx_t file_offset,
-                                                            data_ptr_t buffer_out, idx_t buffer_out_len,
-                                                            const HTTPSendCallback &send_request) {
+HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
+                                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
+                                                  const HTTPReadConfig &read_config, idx_t file_offset,
+                                                  data_ptr_t buffer_out, idx_t buffer_out_len,
+                                                  const HTTPSendCallback &send_request) {
 	auto range_expr = "bytes=" + to_string(file_offset) + "-" + to_string(file_offset + buffer_out_len - 1);
 	auto request_headers = header_map;
 	request_headers.Set("Range", range_expr);
@@ -239,9 +235,9 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh,
 	D_ASSERT(hfh.file_state);
 	auto range_request = hfh.file_state->BeginRangeRequest(read_config.auto_fallback_to_full_download);
 	if (range_request.Support() == RangeRequestSupport::NOT_SUPPORTED && read_config.auto_fallback_to_full_download) {
-		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-		SetRangeRequestNotSupported(*response);
-		return response;
+		HTTPResultBase result;
+		result.range_not_supported = true;
+		return result;
 	}
 
 	const auto request_time = Timestamp::GetCurrentTimestamp();
@@ -270,7 +266,7 @@ HTTPRequestResult HTTPFileSystem::HeadRequest(FileHandle &handle, const string &
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
 	auto response = RunHeadRequest(target, session_request.headers, *session_request.params,
 	                               [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(target.display_url)};
+	return {{std::move(response)}, std::move(captured), std::move(target.display_url)};
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map) {
@@ -401,7 +397,7 @@ HTTPRequestResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTT
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
 	auto response = RunGetRequest(hfh, target, session_request.headers, *session_request.params, read_config, download,
 	                              [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(target.display_url)};
+	return {{std::move(response)}, std::move(captured), std::move(target.display_url)};
 }
 
 HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
@@ -411,10 +407,10 @@ HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url
 	auto target = ResolveRequestTarget(handle, url);
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	auto response = RunGetRangeRequest(hfh, target, session_request.headers, *session_request.params, read_config,
-	                                   file_offset, buffer_out, buffer_out_len,
-	                                   [&](BaseRequest &request) { return hfh.request_session->Request(request); });
-	return {std::move(response), std::move(captured), std::move(target.display_url)};
+	auto result = RunGetRangeRequest(hfh, target, session_request.headers, *session_request.params, read_config,
+	                                 file_offset, buffer_out, buffer_out_len,
+	                                 [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	return {std::move(result), std::move(captured), std::move(target.display_url)};
 }
 
 } // namespace duckdb

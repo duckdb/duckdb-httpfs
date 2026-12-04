@@ -198,6 +198,8 @@ struct MockS3RangeConfig {
 };
 
 struct MockS3FullGetConfig {
+	//! Replace these response headers on full GETs
+	vector<pair<string, string>> response_headers;
 	//! Send successful responses with chunked transfer encoding and no Content-Length
 	bool chunked = false;
 	//! Hold the response body until ReleaseFullGet is called

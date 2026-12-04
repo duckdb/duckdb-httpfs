@@ -32,10 +32,6 @@
 
 namespace duckdb {
 
-void RangeRequestNotSupportedException::Throw() {
-	throw HTTPException(MESSAGE);
-}
-
 void RangeRequestNotSupportedException::Throw(const string &display_url) {
 	throw HTTPException(Exception::ConstructMessage("%s error for HTTP GET to '%s'", MESSAGE, display_url));
 }
@@ -406,18 +402,12 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 }
 
 void HTTPFileSystem::ThrowRequestError(const HTTPRequestResult &result, RequestType request_type) {
+	if (result.range_not_supported) {
+		RangeRequestNotSupportedException::Throw(result.display_url);
+	}
 	D_ASSERT(result.response);
 	HTTPFSUtil::ThrowIfRequestError(*result.response, request_type, result.display_url);
 	throw GetHTTPError(result, request_type);
-}
-
-static bool RespondedWithRangeRequestNotSupported(const HTTPResponse &res) {
-	if (!res.HasRequestError()) {
-		return false;
-	}
-	ErrorData error(res.GetRequestError());
-	return error.Type() == RangeRequestNotSupportedException::TYPE &&
-	       error.RawMessage() == RangeRequestNotSupportedException::MESSAGE;
 }
 
 bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, const HTTPHeaders &header_map,
@@ -428,16 +418,16 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 	auto result = GetRangeRequest(handle, url, header_map, read_config, file_offset, buffer_out, buffer_out_len);
 	auto &res = result.response;
 
+	// Special case: we can do a retry with a full file download
+	if (result.range_not_supported) {
+		if (read_config.auto_fallback_to_full_download) {
+			return false;
+		}
+		ThrowRequestError(result, RequestType::GET_REQUEST);
+	}
 	if (res) {
 		// Request failed and we have a request error
 		if (res->HasRequestError()) {
-			// Special case: we can do a retry with a full file download
-			if (RespondedWithRangeRequestNotSupported(*res)) {
-				if (read_config.auto_fallback_to_full_download) {
-					return false;
-				}
-				RangeRequestNotSupportedException::Throw(result.display_url);
-			}
 			ThrowRequestError(result, RequestType::GET_REQUEST);
 		}
 		ThrowIfReadConditionFailed(hfh, read_config, result);
@@ -1036,8 +1026,8 @@ static bool CanProbeFileInfoWithRange(HTTPStatusCode status) {
 	}
 }
 
-unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, timestamp_t &request_time,
-                                                         timestamp_t &response_time) {
+HTTPRequestResult HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, timestamp_t &request_time,
+                                                  timestamp_t &response_time) {
 	request_time = Timestamp::GetCurrentTimestamp();
 	auto result = hfs.HeadRequest(*this, path, {});
 	auto &response = result.response;
@@ -1046,11 +1036,11 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, ti
 		hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
 	}
 	if (response->status == HTTPStatusCode::OK_200) {
-		return std::move(response);
+		return result;
 	}
 	if (flags.ReturnNullIfNotExists() && response->status == HTTPStatusCode::NotFound_404) {
 		file_not_found = true;
-		return nullptr;
+		return {};
 	}
 	if (flags.OpenForWriting() && response->status == HTTPStatusCode::NotFound_404) {
 		if (!flags.CreateFileIfNotExists() && !flags.OverwriteExistingFile()) {
@@ -1058,7 +1048,7 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, ti
 			                  path);
 		}
 		length = 0;
-		return nullptr;
+		return {};
 	}
 	if (flags.OpenForReading() && CanProbeFileInfoWithRange(response->status)) {
 		return RetryFileInfoWithRange(hfs, request_time, response_time);
@@ -1066,22 +1056,22 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RequestFileInfo(HTTPFileSystem &hfs, ti
 	hfs.ThrowRequestError(result, RequestType::HEAD_REQUEST);
 }
 
-unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &hfs, timestamp_t &request_time,
-                                                                timestamp_t &response_time) {
+HTTPRequestResult HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &hfs, timestamp_t &request_time,
+                                                         timestamp_t &response_time) {
 	auto config = BuildReadConfig();
 	request_time = Timestamp::GetCurrentTimestamp();
 	auto result = hfs.GetRangeRequest(*this, path, {}, config, 0, nullptr, 2);
 	auto &response = result.response;
 	response_time = Timestamp::GetCurrentTimestamp();
+	if (result.range_not_supported) {
+		if (config.auto_fallback_to_full_download) {
+			return result;
+		}
+		hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
+	}
+	D_ASSERT(response);
 	// A failed transfer can retain a successful status, do not accept its metadata or issue another HEAD.
 	if (response->HasRequestError()) {
-		if (RespondedWithRangeRequestNotSupported(*response)) {
-			if (config.auto_fallback_to_full_download) {
-				force_full_download = true;
-				return std::move(response);
-			}
-			RangeRequestNotSupportedException::Throw(result.display_url);
-		}
 		hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 &&
@@ -1097,7 +1087,7 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 			hfs.ThrowRequestError(head_result, RequestType::HEAD_REQUEST);
 		}
 		if (head_response->status == HTTPStatusCode::OK_200) {
-			return std::move(head_response);
+			return head_result;
 		}
 		const ErrorData error(hfs.GetHTTPError(head_result, RequestType::HEAD_REQUEST));
 		error.Throw("Unable to determine the file size: the ranged GET did not expose "
@@ -1105,11 +1095,11 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 	}
 	if (response->status == HTTPStatusCode::PartialContent_206 || response->status == HTTPStatusCode::Accepted_202 ||
 	    response->status == HTTPStatusCode::OK_200) {
-		return std::move(response);
+		return result;
 	}
 	if (flags.ReturnNullIfNotExists() && response->status == HTTPStatusCode::NotFound_404) {
 		file_not_found = true;
-		return nullptr;
+		return {};
 	}
 	hfs.ThrowRequestError(result, RequestType::GET_REQUEST);
 }
@@ -1147,17 +1137,19 @@ HTTPMetadataCacheEntry HTTPFileHandle::ReadFileInfo(const HTTPResponse &response
 	return result;
 }
 
-void HTTPFileHandle::LoadFileInfo() {
+HTTPRequestResult HTTPFileHandle::LoadFileInfo() {
 	if (TryLoadFileInfoWithoutRequest()) {
-		return;
+		return {};
 	}
 	auto &hfs = file_system.Cast<HTTPFileSystem>();
 	timestamp_t request_time;
 	timestamp_t response_time;
-	auto response = RequestFileInfo(hfs, request_time, response_time);
-	if (response) {
-		InitializeFromCacheEntry(ReadFileInfo(*response, request_time, response_time));
+	auto result = RequestFileInfo(hfs, request_time, response_time);
+	// A rejected probe does not finish opening, the full download supplies the metadata.
+	if (result.response && !result.range_not_supported) {
+		InitializeFromCacheEntry(ReadFileInfo(*result.response, request_time, response_time));
 	}
+	return result;
 }
 
 void HTTPFileHandle::InitializeLogger(FileOpener &opener) {
@@ -1260,7 +1252,7 @@ bool HTTPFileHandle::TryInitializeRead(HTTPFileSystem &hfs, optional_ptr<HTTPMet
 
 void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMetadataCache> cache,
                                         bool should_write_cache) {
-	LoadFileInfo();
+	auto result = LoadFileInfo();
 	if (file_not_found) {
 		return;
 	}
@@ -1269,7 +1261,7 @@ void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMe
 	if (flags.OpenForReading()) {
 		auto request_snapshot = request_session->Capture().snapshot;
 		const auto has_cache_state = (request_snapshot->Params().state != nullptr) && (length == 0);
-		const auto always_download = force_full_download;
+		const auto always_download = force_full_download || result.range_not_supported;
 		const auto meets_threshold = (length < request_snapshot->Params().force_download_threshold) && (length != 0);
 		const auto should_full_download = has_cache_state || meets_threshold || always_download;
 
@@ -1280,7 +1272,11 @@ void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMe
 			if (read_config.condition.type == HTTPReadConditionType::ETAG) {
 				read_config.condition = HTTPReadCondition();
 			}
-			length = hfs.FullDownload(*this, GetReadConfig(), should_write_cache)->GetSize();
+			auto cached_file = hfs.FullDownload(*this, GetReadConfig(), should_write_cache);
+			if (!cached_file) {
+				return;
+			}
+			length = cached_file->GetSize();
 		}
 		if (should_write_cache && (cache->OverridesResponseCachePolicy() || CanReuseCachedData())) {
 			cache->Insert(path, GetCacheEntry());

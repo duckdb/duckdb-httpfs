@@ -336,6 +336,11 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 		REQUIRE_FALSE(outcomes[i].failed);
 		REQUIRE(outcomes[i].data == expected_data.substr(offsets[i], READ_LENGTH));
 	}
+	auto &hfh = handles[0]->Cast<HTTPFileHandle>();
+	auto &httpfs = hfh.file_system.Cast<HTTPFileSystem>();
+	auto cached_result = httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, nullptr, 1);
+	CHECK(cached_result.range_not_supported);
+	CHECK_FALSE(cached_result.response);
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
 	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
@@ -425,6 +430,66 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 	                                                      "to 'http://127.0.0.1:1/metadata'")));
 	CHECK(provider->head_requests == (provider->probe_first ? 2 : 1));
 	CHECK(provider->get_requests == (provider->probe_first ? 1 : 0));
+	con.Rollback();
+}
+
+TEST_CASE("HTTP range fallback completes metadata discovery", "[httpfs][head][range-probe][full-download]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.range.advertise = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.failures.transient_head_failures = 2;
+	config.failures.failure_is_request_timeout = false;
+	bool missing_file = false;
+	timestamp_t expected_last_modified;
+	SECTION("missing files honor null-if-not-exists") {
+		missing_file = true;
+		config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+		config.auth.stale_authorization = "Bearer missing-file";
+		config.auth.stale_status = 404;
+		config.auth.stale_error_code = "NoSuchKey";
+	}
+	SECTION("metadata comes from the completed download") {
+		config.metadata.get_response_headers = {{"Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT"}};
+		const string last_modified = "Thu, 02 Jan 2020 00:00:00 GMT";
+		config.full_get.response_headers = {{"ETag", "\"download-etag\""}, {"Last-Modified", last_modified}};
+		REQUIRE(HTTPFileSystem::TryParseLastModifiedTime(last_modified, expected_last_modified));
+	}
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, client);
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	if (missing_file) {
+		HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET missing_file (TYPE http, SCOPE '" + server.HTTPPath() +
+		                                        "', BEARER_TOKEN 'missing-file')");
+	}
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags =
+	    FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
+	for (idx_t open_idx = 0; open_idx < 2; open_idx++) {
+		CAPTURE(open_idx);
+		unique_ptr<FileHandle> handle;
+		CHECK_NOTHROW(handle = fs.OpenFile(server.HTTPPath(), flags));
+		if (missing_file) {
+			CHECK_FALSE(handle);
+		} else {
+			REQUIRE(handle);
+			auto &hfh = handle->Cast<HTTPFileHandle>();
+			CHECK(hfh.initialized);
+			CHECK(handle->GetFileSize() == server.ObjectData().size());
+			CHECK(hfh.etag == "\"download-etag\"");
+			CHECK(hfh.last_modified == expected_last_modified);
+			// Keep the range probe, but make the next open discover metadata and download again.
+			hfh.file_state->InvalidateCachedFile();
+		}
+	}
+	auto observations = server.Observations();
+	CHECK(HTTPTestHelper::CountRequests(observations, "HEAD", 400) == 2);
+	CHECK(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", missing_file ? 404 : 200) == 2);
 	con.Rollback();
 }
 
