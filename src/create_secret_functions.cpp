@@ -256,13 +256,12 @@ static void PublishRefreshedSecret(ClientContext &context, const SecretEntry &se
 }
 
 //! Function that will automatically try to refresh a secret
-S3CredentialRefresh CreateS3SecretFunctions::TryRefreshS3Secret(ClientContext &context,
-                                                                const SecretEntry &secret_to_refresh) {
+bool CreateS3SecretFunctions::TryRefreshS3Secret(ClientContext &context, const SecretEntry &secret_to_refresh) {
 	const auto &kv_secret = secret_to_refresh.secret->Cast<KeyValueSecret>();
 
 	Value refresh_info;
 	if (!kv_secret.TryGetValue("refresh_info", refresh_info)) {
-		return S3CredentialRefresh::NONE;
+		return false;
 	}
 	auto refresh_input = GenerateRefreshSecretInfo(secret_to_refresh, refresh_info);
 
@@ -275,7 +274,6 @@ S3CredentialRefresh CreateS3SecretFunctions::TryRefreshS3Secret(ClientContext &c
 		// Another connection may have refreshed these credentials already: reuse its result
 		auto stale_credentials = S3SecretRefreshState::FingerprintCredentials(kv_secret);
 		auto refreshed = lineage.TryGetSuccessor(stale_credentials);
-		auto result = refreshed ? S3CredentialRefresh::REUSED : S3CredentialRefresh::REFRESHED;
 		if (!refreshed) {
 			refreshed = DeriveRefreshedSecret(context, refresh_input);
 			auto &new_secret = refreshed->Cast<KeyValueSecret>();
@@ -287,7 +285,7 @@ S3CredentialRefresh CreateS3SecretFunctions::TryRefreshS3Secret(ClientContext &c
 			}
 		}
 		PublishRefreshedSecret(context, secret_to_refresh, refresh_input, *refreshed);
-		return result;
+		return true;
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		string new_message = StringUtil::Format("Exception thrown while trying to refresh secret %s. To fix this, "

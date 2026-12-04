@@ -467,21 +467,16 @@ S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil 
 	return S3RefreshableHTTPParams(*params);
 }
 
-//! Combine refreshes of several secrets: any reuse makes the whole refresh unverified
-static S3CredentialRefresh CombineRefresh(S3CredentialRefresh left, S3CredentialRefresh right) {
-	return MaxValue(left, right);
-}
-
-static S3CredentialRefresh TryRefreshS3SecretForPath(ClientContext &context, const string &path) {
+static bool TryRefreshS3SecretForPath(ClientContext &context, const string &path) {
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
-	auto result = S3CredentialRefresh::NONE;
+	bool refreshed_secret = false;
 	for (const auto type : S3SecretConfig::SecretTypes()) {
 		auto res = context.db->GetSecretManager().LookupSecret(transaction, path, type);
 		if (res.HasMatch()) {
-			result = CombineRefresh(result, CreateS3SecretFunctions::TryRefreshS3Secret(context, *res.secret_entry));
+			refreshed_secret |= CreateS3SecretFunctions::TryRefreshS3Secret(context, *res.secret_entry);
 		}
 	}
-	return result;
+	return refreshed_secret;
 }
 
 bool S3RequestExecutor::CredentialRefreshEnabled(optional_ptr<FileOpener> opener) {
@@ -518,44 +513,36 @@ static bool ReloadS3AuthMaterial(optional_ptr<FileOpener> opener, const OpenFile
 	return true;
 }
 
-static S3CredentialRefresh TryRefreshS3AuthMaterial(optional_ptr<ClientContext> context,
-                                                    optional_ptr<FileOpener> opener, const OpenFileInfo &file,
-                                                    S3AuthParams &auth_params, HTTPFSParams &http_params,
-                                                    bool credential_refresh_enabled, bool preserve_region = false) {
+static bool TryRefreshS3AuthMaterial(optional_ptr<ClientContext> context, optional_ptr<FileOpener> opener,
+                                     const OpenFileInfo &file, S3AuthParams &auth_params, HTTPFSParams &http_params,
+                                     bool credential_refresh_enabled, bool preserve_region = false) {
 	if (!credential_refresh_enabled) {
-		return S3CredentialRefresh::NONE;
+		return false;
 	}
 	if (!context) {
-		return S3CredentialRefresh::NONE;
+		return false;
 	}
 	if (ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
-		return S3CredentialRefresh::REFRESHED;
+		return true;
 	}
 
 	auto http_state = HTTPState::TryGetState(*context);
-	auto result = S3CredentialRefresh::NONE;
-	http_state->RunCredentialRefresh([&]() {
+	return http_state->RunCredentialRefresh([&]() {
 		if (ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
-			result = S3CredentialRefresh::REFRESHED;
 			return true;
 		}
 		string secret_name;
 		if (file.extended_info && file.extended_info->TryGetSecretName(secret_name)) {
 			auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*context);
 			auto secret = SecretManager::Get(*context).GetSecretByName(transaction, secret_name);
-			if (secret) {
-				result = CreateS3SecretFunctions::TryRefreshS3Secret(*context, *secret);
+			if (!secret || !CreateS3SecretFunctions::TryRefreshS3Secret(*context, *secret)) {
+				return false;
 			}
-		} else {
-			result = TryRefreshS3SecretForPath(*context, file.path);
+		} else if (!TryRefreshS3SecretForPath(*context, file.path)) {
+			return false;
 		}
-		if (result != S3CredentialRefresh::NONE &&
-		    !ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
-			result = S3CredentialRefresh::NONE;
-		}
-		return result != S3CredentialRefresh::NONE;
+		return ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region);
 	});
-	return result;
 }
 
 S3RequestData S3RequestExecutor::CreateRequestData(EncryptionUtil &encryption_util,
@@ -751,7 +738,7 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 		if (response && !response->HasRequestError()) {
 			string correct_region;
 			// Refresh first, it may change the endpoint and invalidate this response's region hint.
-			if (IsAuthRefreshStatus(*response) && refresh_auth_params(request_data) != S3CredentialRefresh::NONE) {
+			if (IsAuthRefreshStatus(*response) && refresh_auth_params(request_data)) {
 				decision = HTTPRetryDecision::Correction();
 			} else if (GetRegionRedirect(*response, request_data.auth_params, correct_region).IsValid()) {
 				set_region(request_data, correct_region);
@@ -769,44 +756,35 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 	return result;
 }
 
-//! How the credentials of a snapshot another request already refreshed were obtained
-static S3CredentialRefresh RefreshOf(const S3RequestSnapshot &snapshot) {
-	return snapshot.credentials_reused ? S3CredentialRefresh::REUSED : S3CredentialRefresh::REFRESHED;
-}
-
-S3CredentialRefresh S3RequestExecutor::TryRefreshSession(HTTPRequestSession &session,
-                                                         const S3RequestData &request_data) {
+bool S3RequestExecutor::TryRefreshSession(HTTPRequestSession &session, const S3RequestData &request_data) {
 	auto current = session.Capture();
 	auto &failed_snapshot = request_data.captured.snapshot->Cast<S3RequestSnapshot>();
 	auto &current_snapshot = current.snapshot->Cast<S3RequestSnapshot>();
 	if (current_snapshot.credential_generation != failed_snapshot.credential_generation) {
-		return RefreshOf(current_snapshot);
+		return true;
 	}
 	if (!current_snapshot.credential_refresh_enabled) {
-		return S3CredentialRefresh::NONE;
+		return false;
 	}
 
 	auto context = current_snapshot.client_context.lock();
 	if (!context) {
-		return S3CredentialRefresh::NONE;
+		return false;
 	}
 	ClientContextFileOpener opener(context->GetContext());
 	auto refreshed_auth_params = current_snapshot.auth_params;
 	auto refreshed_http_params = current_snapshot.Params();
-	auto refresh =
-	    TryRefreshS3AuthMaterial(context, opener, current_snapshot.file, refreshed_auth_params, refreshed_http_params,
-	                             current_snapshot.credential_refresh_enabled, current_snapshot.region_redirected);
-	if (refresh == S3CredentialRefresh::NONE) {
-		auto &latest = session.Capture().snapshot->Cast<S3RequestSnapshot>();
-		return latest.credential_generation != failed_snapshot.credential_generation ? RefreshOf(latest)
-		                                                                             : S3CredentialRefresh::NONE;
+	if (!TryRefreshS3AuthMaterial(context, opener, current_snapshot.file, refreshed_auth_params, refreshed_http_params,
+	                              current_snapshot.credential_refresh_enabled, current_snapshot.region_redirected)) {
+		return session.Capture().snapshot->Cast<S3RequestSnapshot>().credential_generation !=
+		       failed_snapshot.credential_generation;
 	}
 	auto refreshed_http_material = S3RefreshableHTTPParams(refreshed_http_params);
 	for (;;) {
 		current = session.Capture();
 		auto &latest = current.snapshot->Cast<S3RequestSnapshot>();
 		if (latest.credential_generation != failed_snapshot.credential_generation) {
-			return RefreshOf(latest);
+			return true;
 		}
 
 		auto merged_auth_params = refreshed_auth_params;
@@ -823,10 +801,9 @@ S3CredentialRefresh S3RequestExecutor::TryRefreshSession(HTTPRequestSession &ses
 		auto replacement = latest.Copy(merged_http_params);
 		replacement->auth_params = merged_auth_params;
 		replacement->credential_generation = latest.credential_generation + 1;
-		replacement->credentials_reused = refresh == S3CredentialRefresh::REUSED;
 		auto publication = session.TryPublish(current.snapshot, std::move(replacement));
 		if (publication.published) {
-			return refresh;
+			return true;
 		}
 	}
 }
@@ -948,11 +925,9 @@ shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy() const {
 }
 
 shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy(const HTTPFSParams &http_params) const {
-	auto result = make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, file, client_context,
-	                                                 credential_refresh_enabled, region_redirected,
-	                                                 credential_generation, multipart_upload_policy);
-	result->credentials_reused = credentials_reused;
-	return result;
+	return make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, file, client_context,
+	                                          credential_refresh_enabled, region_redirected, credential_generation,
+	                                          multipart_upload_policy);
 }
 
 string S3RequestUtil::GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len) {

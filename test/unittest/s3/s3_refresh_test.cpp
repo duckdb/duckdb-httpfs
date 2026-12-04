@@ -540,8 +540,7 @@ CREATE OR REPLACE SECRET refresh_s3 (
 		auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*con.context);
 		auto secret = SecretManager::Get(*db.instance).GetSecretByName(transaction, "refresh_s3");
 		REQUIRE(secret);
-		REQUIRE(CreateS3SecretFunctions::TryRefreshS3Secret(*con.context, *secret) ==
-		        S3CredentialRefresh::REFRESHED);
+		REQUIRE(CreateS3SecretFunctions::TryRefreshS3Secret(*con.context, *secret));
 	}
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 	REQUIRE(S3TestHelper::RefreshCount(test_id) == 1);
@@ -860,8 +859,7 @@ TEST_CASE("HTTPFS preserves transaction-scoped S3 secrets during refresh", "[htt
 	REQUIRE(created_secret->persist_type == SecretPersistType::TRANSACTION);
 	REQUIRE(created_secret->storage_mode == SecretManager::TRANSACTION_STORAGE_NAME);
 
-	REQUIRE(CreateS3SecretFunctions::TryRefreshS3Secret(*con.context, *created_secret) ==
-	        S3CredentialRefresh::REFRESHED);
+	REQUIRE(CreateS3SecretFunctions::TryRefreshS3Secret(*con.context, *created_secret));
 	S3TestHelper::AssertSingleRefresh(test_id);
 
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*con.context);
