@@ -1,10 +1,17 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "hffs.hpp"
 #include "http/httpfs_client.hpp"
 #include "s3/mock_s3_server.hpp"
 
 #include "duckdb/common/error_data.hpp"
+
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.hpp"
+
+#include <atomic>
+#include <thread>
 
 namespace duckdb {
 
@@ -38,18 +45,103 @@ TEST_CASE("Hugging Face list results reject incomplete entries", "[httpfs][hffs]
 	vector<string> files;
 	vector<string> directories;
 
-	REQUIRE_THROWS_AS(HuggingFaceFileSystem::ParseListResult(input, files, directories), IOException);
+	REQUIRE_THROWS_WITH(HuggingFaceFileSystem::ParseListResult(input, files, directories),
+	                    Catch::Contains("Failed to parse list result"));
+}
+
+namespace {
+
+namespace httplib = duckdb_httplib_openssl;
+
+struct TestHuggingFaceFileSystem : public HuggingFaceFileSystem {
+	using HuggingFaceFileSystem::ListHFRequest;
+};
+
+class HFListServer {
+public:
+	explicit HFListServer(httplib::Server::Handler handler) {
+		server.Get("/listing", std::move(handler));
+		const auto port = server.bind_to_any_port("127.0.0.1");
+		if (port <= 0) {
+			throw IOException("Failed to bind Hugging Face listing test server");
+		}
+		endpoint = StringUtil::Format("http://127.0.0.1:%d", port);
+		server_thread = std::thread([this]() { server.listen_after_bind(); });
+		server.wait_until_ready();
+	}
+
+	~HFListServer() {
+		server.stop();
+		server_thread.join();
+	}
+
+	const string &Endpoint() const {
+		return endpoint;
+	}
+
+private:
+	httplib::Server server;
+	std::thread server_thread;
+	string endpoint;
+};
+
+class HFListHTTPUtil : public HTTPFSCurlUtil {
+public:
+	HFListHTTPUtil() : HTTPFSCurlUtil(false) {
+	}
+
+	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override {
+		response_url = response.url;
+		return HTTPFSUtil::ShouldRetry(request, response);
+	}
+
+	string response_url;
+};
+
+} // namespace
+
+TEST_CASE("Hugging Face HEAD transport failures retain their logical path without probing", "[httpfs][hffs][head]") {
+	class CountingHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override {
+			HTTPFSCurlUtil::PrepareAttempt(request, attempt, max_attempts);
+			if (request.type == RequestType::HEAD_REQUEST) {
+				head_attempts++;
+			} else if (request.type == RequestType::GET_REQUEST) {
+				get_attempts++;
+			}
+		}
+
+		idx_t head_attempts = 0;
+		idx_t get_attempts = 0;
+	};
+	CountingHTTPUtil http_util;
+	auto params = http_util.InitializeParameters(nullptr, nullptr);
+	auto &httpfs_params = params->Cast<HTTPFSParams>();
+	httpfs_params.retries = 2;
+	httpfs_params.retry_wait_ms = 0;
+	httpfs_params.timeout = 1;
+	auto session = make_shared_ptr<HTTPRequestSession>(make_shared_ptr<HTTPRequestSnapshot>(httpfs_params));
+	ParsedHFUrl url;
+	url.endpoint = "http://127.0.0.1:1";
+	url.repository = "test/repo";
+	url.path = "/file.bin";
+	const OpenFileInfo file("hf://datasets/test/repo/file.bin");
+	HuggingFaceFileSystem fs;
+	HFFileHandle handle(fs, std::move(url), file, FileFlags::FILE_FLAGS_READ, std::move(session));
+	REQUIRE_THROWS_MATCHES(
+	    handle.Initialize(file, nullptr), std::exception,
+	    ExceptionMatches(ExceptionType::IO,
+	                     Catch::Contains("error for HTTP HEAD to 'hf://datasets/test/repo/file.bin'")));
+	CHECK(http_util.head_attempts == 3);
+	CHECK(http_util.get_attempts == 0);
 }
 
 TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hffs][error]") {
-	struct TestHuggingFaceFileSystem : public HuggingFaceFileSystem {
-		using HuggingFaceFileSystem::ListHFRequest;
-	};
-
 	MockS3ServerConfig config;
 	config.failures.transient_get_failures = 1;
 	MockS3Server server(std::move(config));
-	HTTPFSUtil http_util;
+	HFListHTTPUtil http_util;
 	auto params = http_util.InitializeParameters(nullptr, nullptr);
 	auto &httpfs_params = params->Cast<HTTPFSParams>();
 	httpfs_params.retries = 0;
@@ -69,10 +161,64 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 		CHECK(error.ExtraInfo().at("status_code") == "400");
 		CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error listing"));
 	}
+	// Retry judgment must see the received response, not one reconstructed from an exception.
+	CHECK(http_util.response_url == server.HTTPPath());
 	auto observations = server.Observations();
 	REQUIRE(observations.size() == 1);
 	CHECK(MockS3HeaderValues(observations[0], "User-Agent") == vector<string> {"hf-list-test"});
 	CHECK(MockS3HeaderValues(observations[0], "X-HF-Test") == vector<string> {"present"});
+}
+
+TEST_CASE("Hugging Face list request errors preserve exception types", "[httpfs][hffs][error]") {
+	class FailingHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &, unique_ptr<HTTPClient> &) override {
+			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
+			response->request_error = InvalidInputException("listing failed").what();
+			return response;
+		}
+	};
+	FailingHTTPUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params));
+	ParsedHFUrl url;
+	url.endpoint = "http://127.0.0.1:1";
+	auto next_page_url = url.endpoint + "/listing";
+
+	REQUIRE_THROWS_MATCHES(TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url), std::exception,
+	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Equals("listing failed")));
+}
+
+TEST_CASE("Hugging Face list retries discard partial listing data and pagination", "[httpfs][hffs][retry]") {
+	const string listing = "[]";
+	std::atomic<idx_t> requests {0};
+	HFListServer server([&](const httplib::Request &, httplib::Response &response) {
+		if (++requests == 1) {
+			response.set_header("Link", "</discarded>; rel=\"next\"");
+			// Disconnect after a partial body, with the full length advertised.
+			response.set_content_provider(listing.size(), "application/json",
+			                              [](size_t, size_t, httplib::DataSink &sink) {
+				                              sink.write("[", 1);
+				                              return false;
+			                              });
+		} else {
+			response.set_content(listing, "application/json");
+		}
+	});
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 1;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params));
+	ParsedHFUrl url;
+	url.endpoint = server.Endpoint();
+	auto next_page_url = url.endpoint + "/listing";
+
+	CHECK(TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url) == listing);
+	CHECK(next_page_url.empty());
+	CHECK(requests.load() == 2);
 }
 
 } // namespace duckdb

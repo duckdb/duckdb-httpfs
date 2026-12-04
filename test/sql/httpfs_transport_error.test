@@ -1,0 +1,51 @@
+# name: test/sql/httpfs_transport_error.test
+# description: Transport-level failures report the real cause (not "HTTP 0 Unknown") and are retried
+# group: [sql]
+
+require httpfs
+
+# override the default behaviour of skipping HTTP errors and connection failures: this test is about their messages
+set ignore_error_messages
+
+statement ok
+SET http_retries=1;
+
+statement ok
+SET http_retry_wait_ms=10;
+
+statement ok
+SET enable_logging=true;
+
+statement ok
+CALL enable_logging('HTTPFSInfo');
+
+foreach client curl httplib
+
+statement ok
+SET httpfs_client_implementation='{client}';
+
+# connection refused on a closed localhost port: the message names the transport failure, not an HTTP status
+statement error
+FROM read_blob('http://127.0.0.1:1/x.parquet');
+----
+<REGEX>:.*transport failure.*onnect.*
+
+# a DNS failure names the transport failure as well
+statement error
+FROM read_blob('http://nonexistent.invalid/x.parquet');
+----
+<REGEX>:.*transport failure.*(resolve|onnect).*
+
+endloop
+
+# the error must never fall back to the meaningless "HTTP 0 Unknown"
+statement error
+FROM read_blob('http://127.0.0.1:1/x.parquet');
+----
+<!REGEX>:.*HTTP 0 Unknown.*
+
+# transport failures consumed retries: each retried attempt was logged
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%request_retry%';
+----
+true

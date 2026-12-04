@@ -28,7 +28,7 @@ SET allowed_directories = ['s3://allowed-bucket/', 'http://127.0.0.1:10/', 'hf:/
 statement error
 SELECT * FROM read_csv('s3://allowed-bucket/x.csv?s3_endpoint=127.0.0.1:11');
 ----
-<REGEX>:.*IO Error.*http://127\.0\.0\.1:11/allowed-bucket/x\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 's3://allowed-bucket/x\.csv'.*
 
 statement ok
 SET enable_external_access = false;
@@ -36,17 +36,17 @@ SET enable_external_access = false;
 statement error
 SELECT * FROM read_csv('s3://allowed-bucket/x.csv');
 ----
-<REGEX>:.*IO Error.*http://127\.0\.0\.1:9/allowed-bucket/x\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 's3://allowed-bucket/x\.csv'.*
 
 statement error
 SELECT * FROM glob('s3://allowed-bucket/*.csv');
 ----
-<REGEX>:.*IO Error.*http://127\.0\.0\.1:9/allowed-bucket/.*
+<REGEX>:.*IO Error: .* error for HTTP GET to 's3://allowed-bucket/'.*
 
 statement error
 COPY (SELECT 42 AS i) TO 's3://allowed-bucket/out.csv';
 ----
-<REGEX>:.*IO Error.*s3://allowed-bucket/out\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP PUT to 's3://allowed-bucket/out\.csv'.*
 
 statement error
 SELECT * FROM read_csv('s3://other-bucket/x.csv');
@@ -88,13 +88,13 @@ COPY (SELECT 42 AS i) TO 's3://allowed-bucket/out.csv?s3_endpoint=127.0.0.1:11';
 statement error
 SELECT * FROM read_csv('s3://allowed-bucket/x.csv?s3_endpoint=127.0.0.1:10');
 ----
-<REGEX>:.*IO Error.*http://127\.0\.0\.1:10/allowed-bucket/x\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 's3://allowed-bucket/x\.csv'.*
 
 # other URL parameters still apply
 statement error
 SELECT * FROM read_csv('s3://allowed-bucket/x.csv?s3_region=us-west-2&s3_url_style=path&s3_use_ssl=false');
 ----
-<REGEX>:.*IO Error.*http://127\.0\.0\.1:9/allowed-bucket/x\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 's3://allowed-bucket/x\.csv'.*
 
 # hf:// paths are sent to huggingface.co: the proxy is a closed local port, so the requests fail to connect
 statement ok
@@ -110,7 +110,7 @@ SET enable_curl_server_cert_verification = false;
 statement error
 SELECT * FROM read_csv('hf://datasets/allowed-user/allowed-dataset/x.csv');
 ----
-<REGEX>:.*IO Error.*https://huggingface\.co/datasets/allowed-user/allowed-dataset/resolve/main/x\.csv.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 'hf://datasets/allowed-user/allowed-dataset/x\.csv'.*
 
 statement error
 SELECT * FROM glob('hf://datasets/allowed-user/allowed-dataset/*.csv');

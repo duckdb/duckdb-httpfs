@@ -671,7 +671,7 @@ CREATE SECRET refresh_s3_endpoint_mode (
 	                                                     refreshed_endpoint, test_id));
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(*con.context);
+	ClientContextFileOpener opener(con.context->GetContext());
 	FileOpenerInfo info = {S3TestHelper::S3_PATH};
 	auto auth_params = S3AuthResolver::Resolve(opener, info);
 	REQUIRE(auth_params.GetURLParams().endpoint_mode == initial_mode);
@@ -698,9 +698,9 @@ CREATE SECRET refresh_s3_endpoint_mode (
 		if (observed_modes.size() == 1) {
 			auto result = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
 			result->body = "<Error><Code>AccessDenied</Code><Message>stale credentials</Message></Error>";
-			return result;
+			return HTTPResultBase {std::move(result)};
 		}
-		return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 	});
 	REQUIRE(result.response);
 	REQUIRE(result.response->status == HTTPStatusCode::OK_200);

@@ -15,15 +15,13 @@ namespace duckdb {
 
 namespace {
 
-class S3AmbiguousUploadException : public IOException {
-public:
-	explicit S3AmbiguousUploadException(const string &message) : IOException(message) {
-	}
-};
-
 static bool IsSuccessfulStatus(HTTPStatusCode status) {
 	auto status_code = static_cast<int>(status);
 	return status_code >= 200 && status_code < 300;
+}
+
+static ErrorData AddFailureContext(const ErrorData &error, const string &context) {
+	return ErrorData(Exception(error.ExtraInfo(), error.Type(), error.RawMessage() + "\n\n" + context));
 }
 
 } // namespace
@@ -244,6 +242,7 @@ shared_ptr<const ErrorData> S3UploadSession::AbortMultipartUpload(const string &
 		auto request_result =
 		    s3fs.get().DeleteRequest(*request_session, S3RequestOperation::ABORT_MULTIPART_UPLOAD, path, query);
 		auto &response = request_result.response;
+		HTTPFSUtil::ThrowIfRequestError(*response, RequestType::DELETE_REQUEST, request_result.context.display_url);
 		if (response->status == HTTPStatusCode::NoContent_204) {
 			return nullptr;
 		}
@@ -253,11 +252,10 @@ shared_ptr<const ErrorData> S3UploadSession::AbortMultipartUpload(const string &
 		return make_shared_ptr<const ErrorData>(contextual_error);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
-		auto message =
-		    StringUtil::Format("Failed to abort S3 multipart upload for \"%s\": the cleanup request could not "
-		                       "be completed",
-		                       GetDisplayPath());
-		return make_shared_ptr<const ErrorData>(error.Type(), std::move(message));
+		auto message = StringUtil::Format("Failed to abort S3 multipart upload for \"%s\": %s", GetDisplayPath(),
+		                                  error.RawMessage());
+		auto contextual_error = Exception(error.ExtraInfo(), error.Type(), message);
+		return make_shared_ptr<const ErrorData>(contextual_error);
 	}
 }
 
@@ -349,40 +347,38 @@ S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t da
 	return result;
 }
 
-string S3UploadSession::InitializeMultipartUpload() {
+string S3UploadSession::InitializeMultipartUpload(FailureDisposition &disposition) {
 	string result;
+	// An upload may be created even if its ID never reaches us.
+	disposition = FailureDisposition::AMBIGUOUS;
 	auto request_result = s3fs.get().PostRequest(*request_session, S3RequestOperation::CREATE_MULTIPART_UPLOAD, path,
 	                                             result, nullptr, 0, S3RequestQuery({{"uploads", ""}}));
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
-	if (response->HasRequestError()) {
-		throw S3AmbiguousUploadException(StringUtil::Format(
-		    "S3 multipart upload initialization for \"%s\" has an unknown outcome because the response was not "
-		    "received; the request was not retried and cannot be aborted without an upload ID",
-		    request_context.display_url));
-	}
+	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
 	if (!IsSuccessfulStatus(response->status)) {
+		disposition = FailureDisposition::DEFINITIVE;
 		throw GetStatusError(*response, request_context);
 	}
 
 	S3XMLResponse parsed_response;
 	if (!S3XMLResponseParser::TryParse(result, parsed_response)) {
-		throw S3AmbiguousUploadException(StringUtil::Format(
-		    "S3 multipart upload initialization for \"%s\" returned malformed XML; the request was not retried and "
-		    "cannot be aborted without an upload ID",
-		    request_context.display_url));
+		throw IOException("S3 multipart upload initialization for \"%s\" returned malformed XML.",
+		                  request_context.display_url);
 	}
 	if (parsed_response.type != S3XMLResponseType::MULTIPART_INITIALIZATION) {
-		throw S3AmbiguousUploadException(StringUtil::Format(
-		    "S3 multipart upload initialization for \"%s\" returned an unrecognized response; the request was not "
-		    "retried and cannot be aborted without an upload ID",
-		    request_context.display_url));
+		throw IOException("S3 multipart upload initialization for \"%s\" returned an unrecognized response.",
+		                  request_context.display_url);
 	}
 	return parsed_response.upload_id;
 }
 
 void S3UploadSession::PublishInitializationFailure(ErrorData error, FailureDisposition disposition)
     DUCKDB_EXCLUDES(state_lock) {
+	if (disposition == FailureDisposition::AMBIGUOUS) {
+		error = AddFailureContext(error, "The multipart upload may have been created, but cannot be aborted without an "
+		                                 "upload ID");
+	}
 	auto stored_error = make_shared_ptr<const ErrorData>(std::move(error));
 	annotated_lock_guard<annotated_mutex> guard(state_lock);
 	D_ASSERT(initialization_state == InitializationState::IN_PROGRESS);
@@ -416,13 +412,11 @@ shared_ptr<const string> S3UploadSession::EnsureMultipartUpload() {
 	D_ASSERT(initialize);
 
 	shared_ptr<const string> upload_id;
+	auto disposition = FailureDisposition::DEFINITIVE;
 	try {
-		upload_id = make_shared_ptr<const string>(InitializeMultipartUpload());
-	} catch (S3AmbiguousUploadException &ex) {
-		PublishInitializationFailure(ErrorData(ex), FailureDisposition::AMBIGUOUS);
-		throw;
+		upload_id = make_shared_ptr<const string>(InitializeMultipartUpload(disposition));
 	} catch (std::exception &ex) {
-		PublishInitializationFailure(ErrorData(ex), FailureDisposition::DEFINITIVE);
+		PublishInitializationFailure(ErrorData(ex), disposition);
 		throw;
 	}
 
@@ -459,10 +453,7 @@ void S3UploadSession::ThrowIfFailed() DUCKDB_EXCLUDES(state_lock) {
 S3RequestResult S3UploadSession::RunUploadRequest(S3RequestOperation operation, const_data_ptr_t data, idx_t size,
                                                   const S3RequestQuery &query) {
 	auto result = s3fs.get().PutRequest(*request_session, operation, path, data, size, query);
-	if (result.response->HasRequestError()) {
-		throw IOException("S3 upload request for \"%s\" could not be completed: %s", result.context.display_url,
-		                  result.response->GetRequestError());
-	}
+	HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::PUT_REQUEST, result.context.display_url);
 	return result;
 }
 
@@ -523,46 +514,42 @@ S3UploadSession::MultipartSnapshot S3UploadSession::GetMultipartSnapshot() DUCKD
 	return {multipart_upload_id, part_etags};
 }
 
-void S3UploadSession::CompleteMultipartUpload() {
+void S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
 	auto snapshot = GetMultipartSnapshot();
 	D_ASSERT(snapshot.upload_id);
 	auto completion_body = S3XMLWriter::WriteCompleteMultipartUploadRequest(snapshot.etags);
 
 	S3RequestQuery query {{"uploadId", *snapshot.upload_id}};
 	string result;
+	// Completion may succeed even if receiving or processing its response fails.
+	// Only a complete rejection permits abort.
+	disposition = FailureDisposition::AMBIGUOUS;
 	auto request_result =
 	    s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path, result,
 	                           const_data_ptr_cast(completion_body.data()), completion_body.size(), query);
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
-	if (response->HasRequestError()) {
-		throw S3AmbiguousUploadException(
-		    StringUtil::Format("S3 multipart upload completion for \"%s\" has an unknown outcome because the "
-		                       "response was not received; "
-		                       "the request was not retried or aborted",
-		                       request_context.display_url));
-	}
+	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
 	if (!IsSuccessfulStatus(response->status)) {
+		disposition = FailureDisposition::DEFINITIVE;
 		throw GetStatusError(*response, request_context);
 	}
 
 	S3XMLResponse parsed_response;
 	if (!S3XMLResponseParser::TryParse(result, parsed_response)) {
-		throw S3AmbiguousUploadException(StringUtil::Format(
-		    "S3 multipart upload completion for \"%s\" returned malformed XML; the request was not retried or aborted",
-		    request_context.display_url));
+		throw IOException("S3 multipart upload completion for \"%s\" returned malformed XML.",
+		                  request_context.display_url);
 	}
 	if (parsed_response.type == S3XMLResponseType::ERROR) {
+		disposition = FailureDisposition::DEFINITIVE;
 		throw HTTPException(
 		    *response, "S3 multipart upload completion for \"%s\" failed: %s%s%s", request_context.display_url,
 		    parsed_response.error_code.empty() ? "S3 returned an embedded error" : parsed_response.error_code,
 		    parsed_response.error_message.empty() ? "" : ": ", parsed_response.error_message);
 	}
 	if (parsed_response.type != S3XMLResponseType::MULTIPART_COMPLETION) {
-		throw S3AmbiguousUploadException(StringUtil::Format("S3 multipart upload completion for \"%s\" returned an "
-		                                                    "unrecognized response; the request was not retried or "
-		                                                    "aborted",
-		                                                    request_context.display_url));
+		throw IOException("S3 multipart upload completion for \"%s\" returned an unrecognized response.",
+		                  request_context.display_url);
 	}
 }
 
@@ -586,8 +573,6 @@ S3UploadSession::WriteClaim S3UploadSession::Write(const_data_ptr_t data, idx_t 
 			UploadPart(part);
 		}
 		return claim;
-	} catch (S3AmbiguousUploadException &ex) {
-		claim.Fail(ErrorData(ex), FailureDisposition::AMBIGUOUS);
 	} catch (std::exception &ex) {
 		claim.Fail(ErrorData(ex), FailureDisposition::DEFINITIVE);
 	}
@@ -600,6 +585,7 @@ void S3UploadSession::Finalize() {
 		return;
 	}
 
+	auto disposition = FailureDisposition::DEFINITIVE;
 	try {
 		bool multipart_upload;
 		{
@@ -623,13 +609,16 @@ void S3UploadSession::Finalize() {
 				UploadPart(final_write.parts.front());
 			}
 			ThrowIfFailed();
-			CompleteMultipartUpload();
+			CompleteMultipartUpload(disposition);
 		}
 		FinishFinalize();
-	} catch (S3AmbiguousUploadException &ex) {
-		FailOperation(ErrorData(ex), FailureDisposition::AMBIGUOUS);
 	} catch (std::exception &ex) {
-		FailOperation(ErrorData(ex), FailureDisposition::DEFINITIVE);
+		ErrorData error(ex);
+		if (disposition == FailureDisposition::AMBIGUOUS) {
+			error = AddFailureContext(error, "The multipart upload outcome is unknown. The object may have been "
+			                                 "published. No further completion or abort request will be issued");
+		}
+		FailOperation(std::move(error), disposition);
 	}
 }
 

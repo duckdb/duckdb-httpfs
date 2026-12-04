@@ -26,7 +26,7 @@ public:
 
 public:
 	//! FileSystem overrides
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
+	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener) override;
 	bool CanHandleFile(const string &fpath) override {
 		return fpath.rfind("hf://", 0) == 0;
 	}
@@ -34,18 +34,11 @@ public:
 		return "HuggingFaceFileSystem";
 	}
 
-	//! HTTP request overrides
-	unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &hf_url, HTTPHeaders header_map) override;
-	unique_ptr<HTTPResponse> GetRequest(FileHandle &handle, string hf_url, HTTPHeaders header_map,
-	                                    const HTTPReadConfig &read_config, CachedFileDownload &download) override;
-	unique_ptr<HTTPResponse> GetRangeRequest(FileHandle &handle, string hf_url, HTTPHeaders header_map,
-	                                         const HTTPReadConfig &read_config, idx_t file_offset,
-	                                         data_ptr_t buffer_out, idx_t buffer_out_len) override;
-
 	//! List response parsing
 	static void ParseListResult(const string &input, vector<string> &files, vector<string> &directories);
 
 protected:
+	HTTPRequestTarget ResolveRequestTarget(FileHandle &handle, const string &url) override;
 	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
 	                                        optional_ptr<FileOpener> opener) override;
 
@@ -63,7 +56,7 @@ class HFFileHandle : public HTTPFileHandle {
 	friend class HuggingFaceFileSystem;
 
 public:
-	HFFileHandle(FileSystem &fs, ParsedHFUrl hf_url, const OpenFileInfo &file, FileOpenFlags flags,
+	HFFileHandle(BaseFileSystem &fs, ParsedHFUrl hf_url, const OpenFileInfo &file, FileOpenFlags flags,
 	             shared_ptr<HTTPRequestSession> request_session)
 	    : HTTPFileHandle(fs, file, flags, std::move(request_session)), parsed_url(std::move(hf_url)) {
 	}

@@ -61,6 +61,10 @@ public:
 	static constexpr bool DEFAULT_ENABLE_SERVER_CERT_VERIFICATION = false;
 	static constexpr uint64_t DEFAULT_HF_MAX_PER_PAGE = 0;
 	static constexpr bool DEFAULT_FORCE_DOWNLOAD = false;
+	//! When a GET streams its content through a content handler, the body of an error response (status 400 and up) is
+	//! not streamed but buffered for the error message. It is buffered up to this size and cut there: an error body
+	//! is read for what it says, which is at its start, and the content handler's own size limit cannot see it
+	static constexpr idx_t MAX_BUFFERED_ERROR_BODY = 65536;
 	static constexpr bool AUTO_FALLBACK_TO_FULL_DOWNLOAD = true;
 
 	//! Runtime parameters owned by HTTPFS; browser clients consume only the HTTPParams base.
@@ -105,15 +109,23 @@ public:
 	void LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) override;
 	//! S3's 400 RequestTimeout is retryable; core only knows the generic statuses.
 	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override;
+	//! Log each retried attempt of a request at the HTTPFS info log level.
+	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;
 
 	static HTTPUtil &GetHTTPUtil(optional_ptr<FileOpener> opener);
 	static const char *GetRequestMethod(RequestType request_type);
+	//! Preserve serialized exceptions and report plain request errors as IO errors.
+	static void ThrowIfRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url);
 	static HTTPException GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
 	                                        const string &operation, const string &display_url,
 	                                        const string &details = "");
 
 	string GetName() const override;
+
+	optional_ptr<DatabaseInstance> TryGetDatabase() const {
+		return db;
+	}
 
 	//! The PEM bundle used to verify server certificates: the ca_cert_file setting, or else the first bundle found
 	//! at a well-known location. It is read through the database's file system, so allowed_paths applies to it.

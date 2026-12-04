@@ -64,6 +64,8 @@ struct MockS3AuthConfig {
 	string stale_authorization;
 	int stale_status = 403;
 	string stale_error_code = "AccessDenied";
+	//! Extra headers on rejected credentials, including repeated fields
+	vector<pair<string, string>> response_headers;
 	string required_region;
 	MockS3RegionRedirectForm region_redirect_form = MockS3RegionRedirectForm::HEADER;
 	MockS3RefreshTarget refresh_target = MockS3RefreshTarget::HEAD;
@@ -111,6 +113,9 @@ struct MockS3FailureConfig {
 	//! Answer this many leading ListObjectsV2 requests whose prefix starts with the given value with HTTP 503 SlowDown
 	idx_t transient_503_prefix_lists = 0;
 	string transient_503_list_prefix;
+	//! Answer this many leading ListObjectsV2 requests whose prefix starts with the given value with HTTP 500
+	idx_t internal_error_prefix_lists = 0;
+	string internal_error_list_prefix;
 	//! Answer ListObjectsV2 requests with HTTP 503 SlowDown while more than this many are in flight (0 = unlimited)
 	idx_t max_concurrent_lists = 0;
 	//! Hold each successful ListObjectsV2 response this long so that concurrent requests overlap
@@ -136,6 +141,12 @@ struct MockS3FailureConfig {
 	idx_t transient_post_failures = 0;
 	//! HTTP status used for injected multipart-init failures
 	int transient_post_status = 400;
+	//! S3 error code in the body of an injected multipart-init failure whose status is not 400; empty for no error
+	//! document
+	string transient_post_code = "TooManyRequests";
+	//! Body of an injected multipart-init failure whose status is not 400 and that has no error code, as a proxy might
+	//! send; empty for no body
+	string transient_post_body;
 	//! Leading multipart-completion response fault
 	MockS3CompletionFaultConfig completion_fault;
 	//! Whether injected 400s carry S3's retryable RequestTimeout code or a generic (non-retryable) code
@@ -154,11 +165,19 @@ struct MockS3ListConfig {
 	idx_t tree_files_per_directory = 0;
 	//! Keys (objects plus common prefixes) per generated tree page
 	idx_t tree_page_size = 1000;
+	//! Give the first object of this many leading generated tree pages that carry a continuation token a Size that is
+	//! not a number, which the client cannot convert
+	idx_t tree_unconvertible_later_pages = 0;
 };
 
 struct MockS3BulkDeleteConfig {
 	//! Reject DeleteObjects requests containing more than this many keys
 	optional_idx maximum_key_count;
+	//! Number of leading DeleteObjects requests to fail before answering normally
+	idx_t transient_failures = 0;
+	//! HTTP status and S3 error code of the injected DeleteObjects failures
+	int transient_failure_status = 503;
+	string transient_failure_code = "SlowDown";
 };
 
 struct MockS3RangeConfig {
@@ -179,6 +198,8 @@ struct MockS3RangeConfig {
 };
 
 struct MockS3FullGetConfig {
+	//! Replace these response headers on full GETs
+	vector<pair<string, string>> response_headers;
 	//! Send successful responses with chunked transfer encoding and no Content-Length
 	bool chunked = false;
 	//! Hold the response body until ReleaseFullGet is called

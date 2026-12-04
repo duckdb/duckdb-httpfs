@@ -4,7 +4,6 @@
 #include "s3/s3fs.hpp"
 
 #include "duckdb/common/algorithm.hpp"
-#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -14,6 +13,7 @@
 #include "duckdb/parallel/task_executor.hpp"
 
 #include <exception>
+#include <iterator>
 
 namespace duckdb {
 
@@ -22,7 +22,6 @@ enum class S3GlobMatchMode : uint8_t { PREFIX, COMPLETE };
 static bool Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
                   vector<string>::const_iterator pattern, vector<string>::const_iterator pattern_end,
                   S3GlobMatchMode mode) {
-
 	if (key == key_end && mode == S3GlobMatchMode::PREFIX) {
 		return true;
 	}
@@ -58,6 +57,34 @@ static bool Match(vector<string>::const_iterator key, vector<string>::const_iter
 
 enum GlobType { HIERARCHICAL, LISTING, UNKNOWN };
 
+struct S3ListRequestResult {
+	S3ListObjectsV2Result response;
+	// Successful pages do not retain the raw HTTP response.
+	optional<S3RequestResult> failure;
+
+	bool IsThrottledFailure() const {
+		if (!failure) {
+			return false;
+		}
+		const auto &http_response = *failure->response;
+		return !http_response.HasRequestError() && (http_response.status == HTTPStatusCode::TooManyRequests_429 ||
+		                                            http_response.status == HTTPStatusCode::ServiceUnavailable_503);
+	}
+
+	void ThrowIfError() const {
+		if (!failure) {
+			return;
+		}
+		auto &http_response = *failure->response;
+		HTTPFSUtil::ThrowIfRequestError(http_response, RequestType::GET_REQUEST, failure->context.display_url);
+		throw S3RequestUtil::GetRequestError(failure->context, http_response);
+	}
+};
+
+static S3ListRequestResult RequestS3List(EncryptionUtil &encryption_util, HTTPRequestSession &session,
+                                         const string &path, const string &continuation_token, S3ListMode mode,
+                                         optional_idx max_keys, optional_ptr<const string> prefix);
+
 struct S3GlobResult : public LazyMultiFileList {
 public:
 	S3GlobResult(S3FileSystem &fs_p, const string &path, optional_ptr<FileOpener> opener,
@@ -68,7 +95,7 @@ protected:
 
 private:
 	struct PrefixResult {
-		S3ListObjectsV2Result response;
+		S3ListRequestResult listing;
 		std::exception_ptr error;
 	};
 	struct Prefix {
@@ -86,19 +113,20 @@ private:
 	idx_t GetConcurrency() const;
 	void PrefetchPrefixes(idx_t limit) const;
 	void AdaptListWindow(const vector<PrefixResult> &results) const;
-	static bool IsThrottledError(const std::exception_ptr &error);
 	void ScanPrefix() const;
-	S3ListObjectsV2Result ListPrefix(const Entry &entry) const;
-	S3ListObjectsV2Result Request(const string &path, const string &continuation_token, S3ListMode mode,
-	                              optional_ptr<const string> prefix = nullptr) const;
-	void AppendPage(const S3ListObjectsV2Result &response) const;
+	S3ListRequestResult ListPrefix(const Entry &entry) const;
+	S3ListRequestResult Request(const string &path, const string &continuation_token, S3ListMode mode,
+	                            optional_ptr<const string> prefix = nullptr) const;
+	vector<Entry> ConvertPage(const S3ListObjectsV2Result &response) const;
 	void ScanTopLevel() const;
 	bool ShouldInvestigateRecursiveGlob() const;
 	void SelectGlobType(S3ListObjectsV2Result &response, string &continuation_token) const;
 	bool ContainsDenseDirectories(const vector<OpenFileInfo> &s3_keys) const;
-	void AppendMatchingFiles(vector<OpenFileInfo> &s3_keys) const;
+	void AppendMatchingFiles(idx_t count) const;
 
 private:
+	//! The client of the opener (if any): used to schedule the listing tasks and to log
+	optional_ptr<ClientContext> context;
 	S3FileSystem &fs;
 	string glob_pattern;
 	optional_ptr<FileOpener> opener;
@@ -123,7 +151,7 @@ public:
 
 	void ExecuteTask() override {
 		try {
-			result.response = glob.ListPrefix(entry);
+			result.listing = glob.ListPrefix(entry);
 		} catch (...) {
 			// Report prefetched failures when their prefix is consumed.
 			result.error = std::current_exception();
@@ -138,7 +166,8 @@ private:
 
 S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, optional_ptr<FileOpener> opener,
                            const S3AuthResolveOptions &options)
-    : LazyMultiFileList(FileOpener::TryGetClientContext(opener)), fs(fs_p), glob_pattern(glob_pattern_p),
+    : LazyMultiFileList(FileOpener::TryGetContext(opener)),
+      context(Context::TryGetClientContext(FileOpener::TryGetContext(opener))), fs(fs_p), glob_pattern(glob_pattern_p),
       opener(opener) {
 	if (!opener) {
 		throw InternalException("Cannot S3 Glob without FileOpener");
@@ -190,38 +219,41 @@ bool S3GlobResult::ExpandNextPath() const {
 		ScanPrefix();
 	}
 
-	vector<OpenFileInfo> s3_keys;
-	while (!entries.empty() && !entries.back().prefix) {
-		s3_keys.push_back(std::move(entries.back().file));
-		entries.pop_back();
+	// The files on top of the stack are taken off only once they are added, so a failure leaves them in place
+	idx_t count = 0;
+	while (count < entries.size() && !entries[entries.size() - 1 - count].prefix) {
+		count++;
 	}
+	AppendMatchingFiles(count);
+	entries.erase(entries.end() - NumericCast<int64_t>(count), entries.end());
 	if (main_continuation_token.empty() && entries.empty()) {
 		finished = true;
 	}
-	AppendMatchingFiles(s3_keys);
 	return true;
 }
 
-S3ListObjectsV2Result S3GlobResult::Request(const string &path, const string &continuation_token, S3ListMode mode,
-                                            optional_ptr<const string> prefix) const {
+S3ListRequestResult S3GlobResult::Request(const string &path, const string &continuation_token, S3ListMode mode,
+                                          optional_ptr<const string> prefix) const {
 	if (context && context->IsInterrupted()) {
 		throw InterruptException();
 	}
-	return AWSListObjectV2::Request(fs.GetEncryptionUtil(), *request_session, path, continuation_token, mode, {},
-	                                prefix);
+	return RequestS3List(fs.GetEncryptionUtil(), *request_session, path, continuation_token, mode, {}, prefix);
 }
 
-S3ListObjectsV2Result S3GlobResult::ListPrefix(const Entry &entry) const {
+S3ListRequestResult S3GlobResult::ListPrefix(const Entry &entry) const {
 	auto path = parsed_s3_url->GetPrefix() + parsed_s3_url->GetBucket() + '/';
 	return Request(path, entry.prefix->continuation_token, S3ListMode::HIERARCHICAL, &entry.file.path);
 }
 
-void S3GlobResult::AppendPage(const S3ListObjectsV2Result &response) const {
-	const auto start = entries.size();
+//! A page's files and the prefixes to descend into, in the order they are taken off the stack. It changes nothing of
+//! the listing, so a page that cannot be converted leaves the listing at that page, to be requested again.
+vector<S3GlobResult::Entry> S3GlobResult::ConvertPage(const S3ListObjectsV2Result &response) const {
 	vector<OpenFileInfo> files;
 	AWSListObjectV2::AppendFileList(response, files);
+	vector<Entry> page;
+	page.reserve(files.size() + response.common_prefixes.size());
 	for (auto &file : files) {
-		entries.push_back({std::move(file), nullptr});
+		page.push_back({std::move(file), nullptr});
 	}
 	auto pattern_splits = StringUtil::Split(parsed_s3_url->GetKey(), "/");
 	for (const auto &prefix : response.common_prefixes) {
@@ -229,12 +261,13 @@ void S3GlobResult::AppendPage(const S3ListObjectsV2Result &response) const {
 		auto key_splits = StringUtil::Split(path, "/");
 		if (Match(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end(),
 		          S3GlobMatchMode::PREFIX)) {
-			entries.push_back({OpenFileInfo(std::move(path)), make_uniq<Prefix>()});
+			page.push_back({OpenFileInfo(std::move(path)), make_uniq<Prefix>()});
 		}
 	}
 	// Merge files and prefixes by decoded key before descending into subdirectories.
-	std::sort(entries.begin() + NumericCast<int64_t>(start), entries.end(),
+	std::sort(page.begin(), page.end(),
 	          [](const Entry &left, const Entry &right) { return left.file.path > right.file.path; });
+	return page;
 }
 
 idx_t S3GlobResult::GetConcurrency() const {
@@ -243,20 +276,12 @@ idx_t S3GlobResult::GetConcurrency() const {
 	return MinValue<idx_t>(threads, max_list_concurrency);
 }
 
-bool S3GlobResult::IsThrottledError(const std::exception_ptr &error) {
-	try {
-		std::rethrow_exception(error);
-	} catch (std::exception &ex) {
-		return S3RequestUtil::IsThrottledError(ErrorData(ex));
-	} catch (...) {
-		return false;
-	}
-}
-
 void S3GlobResult::AdaptListWindow(const vector<PrefixResult> &results) const {
 	bool throttled = false;
 	for (const auto &result : results) {
-		throttled |= result.error ? IsThrottledError(result.error) : result.response.throttled_retries > 0;
+		if (!result.error) {
+			throttled |= result.listing.IsThrottledFailure() || result.listing.response.throttled_retries > 0;
+		}
 	}
 	const auto previous_window = list_window;
 	if (throttled) {
@@ -290,7 +315,9 @@ void S3GlobResult::PrefetchPrefixes(idx_t limit) const {
 	D_ASSERT(count > 0);
 	vector<PrefixResult> results(count);
 	if (count == 1) {
-		results[0].response = ListPrefix(entries[pending[0]]);
+		results[0].listing = ListPrefix(entries[pending[0]]);
+		// Serial failures do not get the extra reissue reserved for parallel requests.
+		results[0].listing.ThrowIfError();
 	} else {
 		auto client_context = context;
 		TaskExecutor executor(*client_context, TaskSchedulerType::ASYNC);
@@ -311,29 +338,42 @@ void S3GlobResult::ScanPrefix() const {
 	if (!prefix.result) {
 		PrefetchPrefixes(GetConcurrency());
 	}
-	if (prefix.result->error && !prefix.reissued && IsThrottledError(prefix.result->error)) {
+	if (!prefix.result->error && !prefix.reissued && prefix.result->listing.IsThrottledFailure()) {
 		// The request exhausted its retry budget while competing with the rest of its wave.
-		// Give it one sequential attempt with a fresh budget before failing the glob.
+		// Reissue the listing sequentially with a fresh retry budget before failing the glob.
 		prefix.reissued = true;
 		prefix.result.reset();
 		D_ASSERT(prefetched_count > 0);
 		--prefetched_count;
 		PrefetchPrefixes(1);
 	}
-	if (prefix.result->error) {
-		std::rethrow_exception(prefix.result->error);
+	// The page is converted and on the stack, above the prefix, before the prefix moves on to its next page: a page
+	// that cannot be converted is requested again.
+	const auto prefix_index = entries.size() - 1;
+	try {
+		if (prefix.result->error) {
+			std::rethrow_exception(prefix.result->error);
+		}
+		prefix.result->listing.ThrowIfError();
+		auto page = ConvertPage(prefix.result->listing.response);
+		entries.insert(entries.end(), std::make_move_iterator(page.begin()), std::make_move_iterator(page.end()));
+	} catch (...) {
+		// Forget the failure so that reading the glob again lists the prefix again.
+		prefix.result.reset();
+		D_ASSERT(prefetched_count > 0);
+		--prefetched_count;
+		throw;
 	}
-	auto entry = std::move(entries.back());
-	entries.pop_back();
 	D_ASSERT(prefetched_count > 0);
 	--prefetched_count;
-	auto response = std::move(entry.prefix->result->response);
-	if (!response.continuation_token.empty()) {
-		entry.prefix->continuation_token = std::move(response.continuation_token);
+	auto &entry = entries[prefix_index];
+	auto continuation_token = std::move(entry.prefix->result->listing.response.continuation_token);
+	if (continuation_token.empty()) {
+		entries.erase(entries.begin() + NumericCast<int64_t>(prefix_index));
+	} else {
+		entry.prefix->continuation_token = std::move(continuation_token);
 		entry.prefix->result.reset();
-		entries.push_back(std::move(entry));
 	}
-	AppendPage(response);
 }
 
 void S3GlobResult::ScanTopLevel() const {
@@ -341,13 +381,18 @@ void S3GlobResult::ScanTopLevel() const {
 		throw InternalException("Cannot perform a top-level S3 list request with pending entries");
 	}
 	const auto list_mode = glob_type == GlobType::HIERARCHICAL ? S3ListMode::HIERARCHICAL : S3ListMode::FLAT;
-	auto response = Request(shared_path, main_continuation_token, list_mode);
+	auto result = Request(shared_path, main_continuation_token, list_mode);
+	result.ThrowIfError();
+	auto &response = result.response;
 	auto continuation_token = response.continuation_token;
 	if (ShouldInvestigateRecursiveGlob() && !continuation_token.empty()) {
 		SelectGlobType(response, continuation_token);
 	}
-	main_continuation_token = continuation_token;
-	AppendPage(response);
+	// The page is converted and on the stack before the listing moves past it: a page that cannot be converted is
+	// requested again.
+	auto page = ConvertPage(response);
+	entries.insert(entries.end(), std::make_move_iterator(page.begin()), std::make_move_iterator(page.end()));
+	main_continuation_token = std::move(continuation_token);
 }
 
 bool S3GlobResult::ShouldInvestigateRecursiveGlob() const {
@@ -368,7 +413,9 @@ void S3GlobResult::SelectGlobType(S3ListObjectsV2Result &response, string &conti
 		glob_type = GlobType::LISTING;
 		return;
 	}
-	response = Request(shared_path, main_continuation_token, S3ListMode::HIERARCHICAL);
+	auto result = Request(shared_path, main_continuation_token, S3ListMode::HIERARCHICAL);
+	result.ThrowIfError();
+	response = std::move(result.response);
 	continuation_token = response.continuation_token;
 	glob_type = GlobType::HIERARCHICAL;
 }
@@ -385,9 +432,13 @@ bool S3GlobResult::ContainsDenseDirectories(const vector<OpenFileInfo> &s3_keys)
 	return !s3_keys.empty() && directories.size() * 1000 <= s3_keys.size() * GetConcurrency();
 }
 
-void S3GlobResult::AppendMatchingFiles(vector<OpenFileInfo> &s3_keys) const {
+//! Adds the files among the top `count` entries of the stack that match the glob, all at once, so that a failure adds
+//! none of them
+void S3GlobResult::AppendMatchingFiles(idx_t count) const {
 	auto pattern_splits = StringUtil::Split(parsed_s3_url->GetKey(), "/");
-	for (auto &s3_key : s3_keys) {
+	vector<OpenFileInfo> matched;
+	for (idx_t i = 0; i < count; i++) {
+		auto &s3_key = entries[entries.size() - 1 - i].file;
 		auto key_splits = StringUtil::Split(s3_key.path, "/");
 		if (Match(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end(),
 		          S3GlobMatchMode::COMPLETE)) {
@@ -395,16 +446,19 @@ void S3GlobResult::AppendMatchingFiles(vector<OpenFileInfo> &s3_keys) const {
 			if (!parsed_s3_url->GetQueryString().empty()) {
 				result_full_url += '?' + parsed_s3_url->GetQueryString();
 			}
-			s3_key.path = std::move(result_full_url);
+			OpenFileInfo file(std::move(result_full_url));
+			file.extended_info = s3_key.extended_info;
 			auto captured = request_session->Capture();
 			auto &snapshot = captured.snapshot->Cast<S3RequestSnapshot>();
 			if (snapshot.region_redirected) {
 				D_ASSERT(!snapshot.auth_params.GetCredentials().region.empty());
-				s3_key.extended_info->options["s3_region"] = snapshot.auth_params.GetCredentials().region;
+				file.extended_info->options["s3_region"] = snapshot.auth_params.GetCredentials().region;
 			}
-			expanded_files.push_back(std::move(s3_key));
+			matched.push_back(std::move(file));
 		}
 	}
+	expanded_files.insert(expanded_files.end(), std::make_move_iterator(matched.begin()),
+	                      std::make_move_iterator(matched.end()));
 }
 
 unique_ptr<MultiFileList> S3FileSystem::GlobFilesExtended(const string &path, const FileGlobInput &input,
@@ -455,21 +509,16 @@ bool S3FileSystem::ListFilesExtended(const string &directory, const std::functio
 }
 
 struct S3ListRequest {
-	static S3ListObjectsV2Result Finish(const S3RequestContext &request_context, unique_ptr<HTTPResponse> response,
-	                                    optional<S3ListObjectsV2Result> result) {
-		if (response->HasRequestError() || response->status != HTTPStatusCode::OK_200) {
-			auto display_url = request_context.display_url;
-			StringUtil::RTrim(display_url, "/");
-			if (response->HasRequestError()) {
-				throw IOException("%s error for HTTP GET to '%s'", response->GetRequestError(), display_url);
-			}
-			throw S3RequestUtil::GetRequestError(request_context, *response);
+	static S3ListRequestResult Finish(S3RequestResult request_result, optional<S3ListObjectsV2Result> result) {
+		auto &response = *request_result.response;
+		if (response.HasRequestError() || response.status != HTTPStatusCode::OK_200) {
+			return {{}, std::move(request_result)};
 		}
 		if (!result) {
-			throw IOException("Malformed S3 list response for \"%s\"", request_context.display_url);
+			throw IOException("Malformed S3 list response for \"%s\"", request_result.context.display_url);
 		}
-		result->throttled_retries = request_context.throttled_retries;
-		return std::move(*result);
+		result->throttled_retries = request_result.context.throttled_retries;
+		return {std::move(*result), {}};
 	}
 
 	static S3RequestQuery BuildQuery(const string &prefix, const string &continuation_token, S3ListMode mode,
@@ -491,9 +540,9 @@ struct S3ListRequest {
 	}
 };
 
-S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, HTTPRequestSession &session,
-                                               const string &path, const string &continuation_token, S3ListMode mode,
-                                               optional_idx max_keys, optional_ptr<const string> prefix) {
+static S3ListRequestResult RequestS3List(EncryptionUtil &encryption_util, HTTPRequestSession &session,
+                                         const string &path, const string &continuation_token, S3ListMode mode,
+                                         optional_idx max_keys, optional_ptr<const string> prefix) {
 	optional<S3ListObjectsV2Result> parsed_result;
 	auto request_result = S3RequestExecutor::RunSession(
 	    encryption_util, session,
@@ -505,8 +554,8 @@ S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, 
 	                   "", "", ""},
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    GetRequestInfo get_request(request_data.http_url, request_data.headers, params, nullptr, nullptr);
-		    return S3RequestExecutor::SendSessionRequest(session, request_data, get_request);
+		    GetRequestInfo get_request(request_data.target.http_url, request_data.headers, params, nullptr, nullptr);
+		    return HTTPResultBase {S3RequestExecutor::SendSessionRequest(session, request_data, get_request)};
 	    },
 	    [&](const S3RequestData &request_data, const string &previous_region, const string &correct_region) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
@@ -514,7 +563,7 @@ S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, 
 		        params.logger,
 		        "Ran S3 glob \"%s\" from incorrect region \"%s\" - retrying with updated region \"%s\".\n"
 		        "Consider setting the S3 region to this explicitly to avoid extra round-trips.",
-		        request_data.display_url, previous_region, correct_region);
+		        request_data.target.display_url, previous_region, correct_region);
 	    },
 	    [&](const S3RequestData &, const HTTPResponse &response) {
 		    parsed_result.reset();
@@ -528,7 +577,15 @@ S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, 
 		    parsed_result = std::move(attempt_result);
 		    return S3ReceivedResponseAction::ACCEPT;
 	    });
-	return S3ListRequest::Finish(request_result.context, std::move(request_result.response), std::move(parsed_result));
+	return S3ListRequest::Finish(std::move(request_result), std::move(parsed_result));
+}
+
+S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, HTTPRequestSession &session,
+                                               const string &path, const string &continuation_token, S3ListMode mode,
+                                               optional_idx max_keys, optional_ptr<const string> prefix) {
+	auto result = RequestS3List(encryption_util, session, path, continuation_token, mode, max_keys, prefix);
+	result.ThrowIfError();
+	return std::move(result.response);
 }
 
 void AWSListObjectV2::AppendFileList(const S3ListObjectsV2Result &response, vector<OpenFileInfo> &result) {

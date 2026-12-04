@@ -39,7 +39,7 @@ static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, v
 	// so we push back a new header_collection and store headers from the redirect there.
 	if (header.rfind("HTTP/", 0) == 0) {
 		header_collection.emplace_back();
-		header_collection.back().Insert("__RESPONSE_STATUS__", header);
+		header_collection.back().InsertIfAbsent("__RESPONSE_STATUS__", header);
 	}
 
 	idx_t colon_pos = header.find(':');
@@ -328,7 +328,8 @@ private:
 				if (result == CURLE_OK && !response_handler_called) {
 					response_handler_called = true;
 					response = client.TransformResponseCurl(result, include_body);
-					if (request.response_handler) {
+					// a response that never arrived carries a request error and is not handed to the handler
+					if (request.response_handler && !response->HasRequestError()) {
 						request.response_handler(*response);
 					}
 				}
@@ -382,8 +383,16 @@ private:
 			if (!response_started && !StartResponse()) {
 				return stopped ? 0 : size;
 			}
-			if (!stream_content || client.request_info->response_code >= 400) {
+			if (!stream_content) {
 				client.request_info->body.append(char_ptr_cast(contents), size);
+			} else if (client.request_info->response_code >= 400) {
+				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
+				// not apply to it
+				auto &body = client.request_info->body;
+				if (body.size() < HTTPFSParams::MAX_BUFFERED_ERROR_BODY) {
+					body.append(char_ptr_cast(contents),
+					            MinValue<idx_t>(size, HTTPFSParams::MAX_BUFFERED_ERROR_BODY - body.size()));
+				}
 			} else if (!request.content_handler(const_data_ptr_cast(contents), size)) {
 				stopped = true;
 				return 0;
@@ -470,7 +479,7 @@ public:
 	}
 	static void AddUserAgentIfAvailable(HTTPFSParams &http_params, HTTPHeaders &header_map) {
 		if (!http_params.user_agent.empty()) {
-			header_map.Insert("User-Agent", http_params.user_agent);
+			header_map.InsertIfAbsent("User-Agent", http_params.user_agent);
 		}
 	}
 
@@ -481,7 +490,7 @@ public:
 			state->RecordRequest(RequestType::GET_REQUEST);
 		}
 
-		auto curl_headers = TransformHeadersCurl(info.headers, info.params);
+		auto curl_headers = TransformHeadersCurl(info.headers);
 		request_info->url = info.url;
 
 		CURLcode res;
@@ -508,7 +517,7 @@ public:
 			state->RecordBytesSent(info.buffer_in_len);
 		}
 
-		auto curl_headers = TransformHeadersCurl(info.headers, info.params);
+		auto curl_headers = TransformHeadersCurl(info.headers);
 		if (!info.headers.HasHeader("Content-Type")) {
 			curl_headers.Add("Content-Type: " + info.content_type);
 		}
@@ -550,7 +559,7 @@ public:
 			state->RecordRequest(RequestType::HEAD_REQUEST);
 		}
 
-		auto curl_headers = TransformHeadersCurl(info.headers, info.params);
+		auto curl_headers = TransformHeadersCurl(info.headers);
 		request_info->url = info.url;
 		// transform parameters
 
@@ -585,7 +594,7 @@ public:
 		if (state) {
 			state->RecordRequest(RequestType::DELETE_REQUEST);
 		}
-		auto curl_headers = TransformHeadersCurl(info.headers, info.params);
+		auto curl_headers = TransformHeadersCurl(info.headers);
 		// transform parameters
 		request_info->url = info.url;
 
@@ -618,7 +627,7 @@ public:
 		if (state) {
 			state->RecordRequest(RequestType::OPTIONS_REQUEST);
 		}
-		auto curl_headers = TransformHeadersCurl(info.headers, info.params);
+		auto curl_headers = TransformHeadersCurl(info.headers);
 		request_info->url = info.url;
 
 		CURLcode res;
@@ -649,7 +658,7 @@ public:
 			state->RecordBytesSent(info.buffer_in_len);
 		}
 
-		auto curl_headers = TransformHeadersCurl(info.headers, info.params);
+		auto curl_headers = TransformHeadersCurl(info.headers);
 		if (!info.headers.HasHeader("Content-Type")) {
 			const string content_type = "Content-Type: application/octet-stream";
 			curl_headers.Add(content_type.c_str());
@@ -732,12 +741,9 @@ private:
 		}
 	}
 
-	static CURLRequestHeaders TransformHeadersCurl(const HTTPHeaders &header_map, const HTTPParams &params) {
+	static CURLRequestHeaders TransformHeadersCurl(const HTTPHeaders &header_map) {
 		CURLRequestHeaders curl_headers;
 		for (auto &entry : header_map) {
-			curl_headers.Add(entry.first, entry.second);
-		}
-		for (auto &entry : params.extra_headers) {
 			curl_headers.Add(entry.first, entry.second);
 		}
 		return curl_headers;
@@ -768,22 +774,22 @@ private:
 			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
 			return response;
 		}
+		if (request_info->response_code == 0) {
+			// curl reported success without a status line: the connection ended before a response arrived
+			response->url = request_info->url;
+			response->request_error =
+			    HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived");
+			return response;
+		}
 		if (include_body) {
 			response->body = request_info->body;
 		}
 		response->url = request_info->url;
 		response->reason = HTTPUtil::GetStatusMessage(status_code);
 		if (!request_info->header_collection.empty()) {
-			auto &response_headers = request_info->header_collection.back();
-			for (auto &header : response_headers) {
-				// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
-				if (header.first == "__RESPONSE_STATUS__") {
-					continue;
-				}
-				for (auto &value : response_headers.GetHeaderValues(header.first)) {
-					response->headers.Append(header.first, std::move(value));
-				}
-			}
+			response->headers = request_info->header_collection.back();
+			// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
+			response->headers.RemoveAll("__RESPONSE_STATUS__");
 		}
 		// ResetRequestInfo();
 		return response;

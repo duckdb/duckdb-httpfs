@@ -349,6 +349,7 @@ public:
 		remaining_delete_disconnects = config.failures.transient_delete_disconnects;
 		remaining_post_failures = config.failures.transient_post_failures;
 		remaining_completion_faults = config.failures.completion_fault.count;
+		remaining_bulk_delete_failures = config.bulk_delete.transient_failures;
 		if (config.range.behavior == MockS3RangeBehavior::SHORT_SUCCESS && config.range.behavior_requests > 0) {
 			server.set_keep_alive_max_count(1);
 		}
@@ -640,6 +641,14 @@ public:
 		Record(request, response.status);
 	}
 
+	void SendInternalError(const httplib::Request &request, httplib::Response &response) const {
+		response.status = 500;
+		response.set_content(
+		    "<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>",
+		    "application/xml");
+		Record(request, response.status);
+	}
+
 	void SendDisconnectedResponse(const httplib::Request &request, httplib::Response &response,
 	                              int status = 200) const {
 		response.status = status;
@@ -652,6 +661,9 @@ public:
 		response.set_content(StringUtil::Format("<Error><Code>%s</Code><Message>stale credentials</Message></Error>",
 		                                        config.auth.stale_error_code),
 		                     "application/xml");
+		for (const auto &header : config.auth.response_headers) {
+			response.set_header(header.first, header.second);
+		}
 		Record(request, response.status);
 	}
 
@@ -897,6 +909,15 @@ public:
 	}
 
 	void SendBulkDeleteResponse(const httplib::Request &request, httplib::Response &response) const {
+		if (remaining_bulk_delete_failures.load() > 0) {
+			remaining_bulk_delete_failures--;
+			response.status = config.bulk_delete.transient_failure_status;
+			response.set_content("<Error><Code>" + config.bulk_delete.transient_failure_code +
+			                         "</Code><Message>Injected bulk delete failure</Message></Error>",
+			                     "application/xml");
+			Record(request, response.status);
+			return;
+		}
 		auto key_count = CountDeleteKeys(request.body);
 		if (config.bulk_delete.maximum_key_count.IsValid() &&
 		    key_count > config.bulk_delete.maximum_key_count.GetIndex()) {
@@ -944,6 +965,8 @@ public:
 		}
 		const auto end = MinValue<idx_t>(offset + config.list.tree_page_size, entries.size());
 		const bool truncated = end < entries.size();
+		bool unconvertible = !continuation_token.empty() && config.list.tree_unconvertible_later_pages > 0 &&
+		                     tree_unconvertible_pages_sent.fetch_add(1) < config.list.tree_unconvertible_later_pages;
 		string body = StringUtil::Format(
 		    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 		    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
@@ -959,8 +982,10 @@ public:
 			if (entries[i].second) {
 				body += StringUtil::Format("<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", entries[i].first);
 			} else {
-				body += StringUtil::Format(
-				    "<Contents><Key>%s</Key><ETag>&quot;tree&quot;</ETag><Size>1</Size></Contents>", entries[i].first);
+				body +=
+				    StringUtil::Format("<Contents><Key>%s</Key><ETag>&quot;tree&quot;</ETag><Size>%s</Size></Contents>",
+				                       entries[i].first, unconvertible ? "not-a-size" : "1");
+				unconvertible = false;
 			}
 		}
 		body += "</ListBucketResult>";
@@ -1064,9 +1089,13 @@ public:
 				SendS3Error400(request, response, config.failures.failure_is_request_timeout);
 			} else {
 				response.status = config.failures.transient_post_status;
-				response.set_content(
-				    "<Error><Code>TooManyRequests</Code><Message>Injected initialization throttle</Message></Error>",
-				    "application/xml");
+				if (!config.failures.transient_post_code.empty()) {
+					response.set_content("<Error><Code>" + config.failures.transient_post_code +
+					                         "</Code><Message>Injected initialization failure</Message></Error>",
+					                     "application/xml");
+				} else if (!config.failures.transient_post_body.empty()) {
+					response.set_content(config.failures.transient_post_body, "text/html");
+				}
 				Record(request, response.status);
 			}
 			return;
@@ -1395,6 +1424,10 @@ public:
 			if (range.empty()) {
 				response.status = 200;
 				SetGetHeaders(response, generation);
+				for (const auto &header : config.full_get.response_headers) {
+					response.headers.erase(header.first);
+					response.set_header(header.first, header.second);
+				}
 				if (config.full_get.block_until_released) {
 					response.set_content_provider(
 					    data.size(), "application/octet-stream",
@@ -1570,6 +1603,12 @@ public:
 				SendSlowDown(request, response);
 				return;
 			}
+			if (config.failures.internal_error_prefix_lists > 0 &&
+			    StringUtil::StartsWith(GetParameter(request, "prefix"), config.failures.internal_error_list_prefix) &&
+			    internal_error_prefix_lists_sent.fetch_add(1) < config.failures.internal_error_prefix_lists) {
+				SendInternalError(request, response);
+				return;
+			}
 			if (config.failures.max_concurrent_lists > 0 && in_flight.count > config.failures.max_concurrent_lists) {
 				SendSlowDown(request, response);
 				return;
@@ -1660,8 +1699,10 @@ public:
 	//! Injected request failures
 	mutable atomic<idx_t> transient_503_lists_sent {0};
 	mutable atomic<idx_t> transient_503_prefix_lists_sent {0};
+	mutable atomic<idx_t> internal_error_prefix_lists_sent {0};
 	mutable atomic<idx_t> transient_400_lists_sent {0};
 	mutable atomic<idx_t> malformed_success_lists_sent {0};
+	mutable atomic<idx_t> tree_unconvertible_pages_sent {0};
 	mutable atomic<idx_t> remaining_put_failures {0};
 	mutable atomic<idx_t> remaining_get_failures {0};
 	mutable atomic<idx_t> remaining_range_behavior_requests {0};
@@ -1671,6 +1712,7 @@ public:
 	mutable atomic<idx_t> remaining_delete_disconnects {0};
 	mutable atomic<idx_t> remaining_post_failures {0};
 	mutable atomic<idx_t> remaining_completion_faults {0};
+	mutable atomic<idx_t> remaining_bulk_delete_failures {0};
 
 	//! Request observations
 	mutable annotated_mutex observation_lock;

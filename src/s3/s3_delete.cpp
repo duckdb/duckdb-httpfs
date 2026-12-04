@@ -93,10 +93,7 @@ void S3FileSystem::RemoveFile(const string &path, optional_ptr<FileOpener> opene
 	auto session = S3RequestExecutor::CreateSession(opener, info.file, auth_params);
 	auto request_result = DeleteRequest(*session, S3RequestOperation::DELETE_OBJECT, path, {});
 	auto &res = request_result.response;
-	if (res->HasRequestError()) {
-		throw IOException("S3 delete request for \"%s\" could not be completed: %s", request_result.context.display_url,
-		                  res->GetRequestError());
-	}
+	HTTPFSUtil::ThrowIfRequestError(*res, RequestType::DELETE_REQUEST, request_result.context.display_url);
 	if (res->status != HTTPStatusCode::OK_200 && res->status != HTTPStatusCode::NoContent_204) {
 		throw S3RequestUtil::GetRequestError(request_result.context, *res);
 	}
@@ -289,10 +286,12 @@ S3RequestResult S3FileSystem::RunS3BulkDeleteRequest(HTTPRequestSession &session
 		    }
 		    result.clear();
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunPostRequest(request_data.http_url, request_data.headers, params, result,
-		                          const_data_ptr_cast(body.data()), body.length(), [&](BaseRequest &request) {
-			                          return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                          });
+		    auto response =
+		        RunPostRequest(request_data.target, request_data.headers, params, result,
+		                       const_data_ptr_cast(body.data()), body.length(), [&](BaseRequest &request) {
+			                       return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		                       });
+		    return HTTPResultBase {std::move(response)};
 	    });
 }
 
@@ -350,10 +349,7 @@ void S3FileSystem::RemoveFiles(const vector<string> &paths, optional_ptr<FileOpe
 			auto &res = request_result.response;
 			auto &request_context = request_result.context;
 
-			if (res->HasRequestError()) {
-				throw IOException("S3 bulk delete request for \"%s\" could not be completed: %s",
-				                  request_context.display_url, res->GetRequestError());
-			}
+			HTTPFSUtil::ThrowIfRequestError(*res, RequestType::POST_REQUEST, request_context.display_url);
 			if (res->status != HTTPStatusCode::OK_200) {
 				throw S3RequestUtil::GetRequestError(request_context, *res);
 			}

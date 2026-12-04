@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
@@ -8,10 +9,15 @@
 #include "s3/s3fs.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
+
+#include <atomic>
 
 namespace duckdb {
 
@@ -50,14 +56,14 @@ TEST_CASE("HTTP retry driver owns admission and callback execution", "[httpfs][r
 		REQUIRE(inner_attempts == 3);
 	}
 	SECTION("Attempt exceptions propagate without another retry") {
-		REQUIRE_THROWS_AS(budget.Run([&]() -> HTTPRetryDecision {
+		REQUIRE_THROWS_WITH(budget.Run([&]() -> HTTPRetryDecision {
 			attempts++;
 			if (attempts == 1) {
 				return HTTPRetryDecision::Retry();
 			}
 			throw IOException("attempt failure");
 		}),
-		                  IOException);
+		                    Catch::Contains("attempt failure"));
 		REQUIRE(attempts == 2);
 		attempts = 0;
 		budget.Run([&]() {
@@ -71,17 +77,17 @@ TEST_CASE("HTTP retry driver owns admission and callback execution", "[httpfs][r
 		GetRequestInfo request("http://localhost/object", headers, params, nullptr, nullptr);
 		request.retry_budget = budget;
 		idx_t hooks = 0;
-		REQUIRE_THROWS_AS(HTTPUtil::RunRequestWithRetry(
-		                      [&]() {
-			                      attempts++;
-			                      return make_uniq<HTTPResponse>(HTTPStatusCode::InternalServerError_500);
-		                      },
-		                      request,
-		                      [&]() {
-			                      hooks++;
-			                      throw IOException("hook failure");
-		                      }),
-		                  IOException);
+		REQUIRE_THROWS_WITH(HTTPUtil::RunRequestWithRetry(
+		                        [&]() {
+			                        attempts++;
+			                        return make_uniq<HTTPResponse>(HTTPStatusCode::InternalServerError_500);
+		                        },
+		                        request,
+		                        [&]() {
+			                        hooks++;
+			                        throw IOException("hook failure");
+		                        }),
+		                    Catch::Contains("hook failure"));
 		REQUIRE(attempts == 1);
 		REQUIRE(hooks == 1);
 		attempts = 0;
@@ -93,7 +99,7 @@ TEST_CASE("HTTP retry driver owns admission and callback execution", "[httpfs][r
 	}
 #ifndef DUCKDB_CRASH_ON_ASSERT
 	SECTION("Missing callback is a contract error") {
-		REQUIRE_THROWS_AS(budget.Run({}), InternalException);
+		REQUIRE_THROWS_WITH(budget.Run({}), Catch::Contains("requires an attempt callback"));
 	}
 #endif
 }
@@ -615,18 +621,54 @@ static void RunCompletionWithoutRetriesScenario(const string &client_implementat
 	                                 0, 1);
 }
 
-static void RunMultipartInitializationThrottleScenario(const string &client_implementation) {
+static MockS3ServerConfig MultipartInitializationFailureConfig(idx_t failures, int status, const string &code,
+                                                               const string &body = string()) {
 	MockS3ServerConfig config;
 	config.object.bucket = S3TestHelper::BUCKET;
 	config.object.key = S3TestHelper::OBJECT_KEY;
 	config.auth.refresh_target = MockS3RefreshTarget::DELETE_OBJECT;
-	config.failures.transient_post_failures = 1000;
-	config.failures.transient_post_status = 429;
-	MockS3Server server(std::move(config));
+	config.failures.transient_post_failures = failures;
+	config.failures.transient_post_status = status;
+	config.failures.transient_post_code = code;
+	config.failures.transient_post_body = body;
+	return config;
+}
+
+// S3's error document says it throttled the multipart initialization, so it refused it: the initialization is sent
+// again, with core's throttled retries, and the upload completes. There was no upload id to abort.
+static void RunMultipartInitializationThrottleScenario(const string &client_implementation, int status,
+                                                       const string &code) {
+	MockS3Server server(MultipartInitializationFailureConfig(2, status, code));
 
 	DuckDB db(nullptr);
 	Connection con(db);
 	ConfigureUploadTest(db, con, server, client_implementation, 3);
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto handle = OpenWriter(con);
+	auto payload = MultipartPayload();
+	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Close();
+	handle.reset();
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(CountObservationsTarget(observations, "POST", status, "uploads") == 2);
+	REQUIRE(CountObservationsTarget(observations, "POST", 200, "uploads") == 1);
+	REQUIRE(CountObservationsTarget(observations, "POST", 200, "uploadId") == 1);
+	REQUIRE(CountObservationsTarget(observations, "DELETE", 204, "uploadId") == 0);
+	REQUIRE(server.UploadedObject() == payload);
+}
+
+// A multipart initialization that stays throttled gets the throttled budget, http_retries and the throttle extras,
+// and then fails with S3's answer.
+static void RunMultipartInitializationThrottleExhaustedScenario(const string &client_implementation) {
+	MockS3Server server(MultipartInitializationFailureConfig(1000, 503, "SlowDown"));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	// One retry keeps the throttled back-off of the seven attempts near a second
+	ConfigureUploadTest(db, con, server, client_implementation, 1);
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
@@ -639,9 +681,90 @@ static void RunMultipartInitializationThrottleScenario(const string &client_impl
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	REQUIRE(CountObservationsTarget(observations, "POST", 429, "uploads") == 1);
+	REQUIRE(CountObservationsTarget(observations, "POST", 503, "uploads") ==
+	        1 + 1 + HTTPRetryBudget::THROTTLE_EXTRA_RETRIES);
 	REQUIRE(CountObservationsTarget(observations, "POST", 200, "uploadId") == 0);
 	REQUIRE(CountObservationsTarget(observations, "DELETE", 204, "uploadId") == 0);
+}
+
+// A multipart initialization is not sent again unless S3's error document says it was throttled: a 500, a 429 or 503
+// without an S3 error document, or with another error code, does not show that the request was refused.
+static void RunMultipartInitFailureNotRetriedScenario(const string &client_implementation, int status,
+                                                      const string &code, const string &body = string()) {
+	MockS3Server server(MultipartInitializationFailureConfig(1000, status, code, body));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureUploadTest(db, con, server, client_implementation, 3);
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto handle = OpenWriter(con);
+	auto payload = MultipartPayload();
+	RequireError([&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+	handle.reset();
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(CountObservationsTarget(observations, "POST", status, "uploads") == 1);
+	REQUIRE(CountObservationsTarget(observations, "DELETE", 204, "uploadId") == 0);
+}
+
+static MockS3ServerConfig BulkDeleteFailureConfig(idx_t failures, int status, const string &code) {
+	MockS3ServerConfig config;
+	config.object.bucket = S3TestHelper::BUCKET;
+	config.object.key = S3TestHelper::OBJECT_KEY;
+	// A refresh target that bulk deletes never exercise, so credential refresh never triggers here
+	config.auth.refresh_target = MockS3RefreshTarget::PUT;
+	config.bulk_delete.transient_failures = failures;
+	config.bulk_delete.transient_failure_status = status;
+	config.bulk_delete.transient_failure_code = code;
+	return config;
+}
+
+// A bulk delete is safe to send again, and a throttled one is: throttled three times with http_retries=1, it completes
+// only with the throttle extras.
+static void RunBulkDeleteThrottleScenario(const string &client_implementation) {
+	MockS3Server server(BulkDeleteFailureConfig(3, 503, "SlowDown"));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, client_implementation, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=1");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=1");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	fs.RemoveFiles(S3TestHelper::CreateBulkDeletePaths("s3", 3));
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(CountObservationsTarget(observations, "POST", 503, "delete") == 3);
+	REQUIRE(CountObservationsTarget(observations, "POST", 200, "delete") == 1);
+}
+
+// A 500 is a server error, not throttling: a bulk delete is not sent again after it.
+static void RunBulkDeleteServerErrorNotRetriedScenario(const string &client_implementation) {
+	MockS3Server server(BulkDeleteFailureConfig(1000, 500, "InternalError"));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, client_implementation, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=3");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=1");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	RequireError([&]() { fs.RemoveFiles(S3TestHelper::CreateBulkDeletePaths("s3", 3)); });
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(CountObservationsTarget(observations, "POST", 500, "delete") == 1);
+}
+
+// A completion that stays throttled gets the throttled budget too, then is aborted.
+static void RunCompletionThrottleExhaustedScenario(const string &client_implementation) {
+	RunFailedCompletionFaultScenario(client_implementation, {1000, 503, "SlowDown", "Please reduce your request rate."},
+	                                 1, 1 + 1 + HTTPRetryBudget::THROTTLE_EXTRA_RETRIES);
 }
 
 static void RunCompletionRefreshThenRetryScenario(const string &client_implementation) {
@@ -701,8 +824,30 @@ static void RunAllTransientRetryScenarios(const string &client_implementation) {
 	SECTION("multipart initialization does not retry a received RequestTimeout") {
 		RunMultipartInitNotRetriedScenario(client_implementation);
 	}
-	SECTION("multipart initialization does not receive core throttle retries") {
-		RunMultipartInitializationThrottleScenario(client_implementation);
+	SECTION("multipart initialization retries a throttled 429 TooManyRequests and completes") {
+		RunMultipartInitializationThrottleScenario(client_implementation, 429, "TooManyRequests");
+	}
+	SECTION("multipart initialization retries a throttled 503 SlowDown and completes") {
+		RunMultipartInitializationThrottleScenario(client_implementation, 503, "SlowDown");
+	}
+	SECTION("multipart initialization that stays throttled gets the throttled retry budget") {
+		RunMultipartInitializationThrottleExhaustedScenario(client_implementation);
+	}
+	SECTION("multipart initialization does not retry a received 500") {
+		RunMultipartInitFailureNotRetriedScenario(client_implementation, 500, "InternalError");
+	}
+	SECTION("multipart initialization does not retry a 503 without an S3 error document") {
+		RunMultipartInitFailureNotRetriedScenario(client_implementation, 503, string());
+	}
+	SECTION("multipart initialization does not retry a 429 without an S3 error document") {
+		RunMultipartInitFailureNotRetriedScenario(client_implementation, 429, string());
+	}
+	SECTION("multipart initialization does not retry a 503 with an error code other than throttling") {
+		RunMultipartInitFailureNotRetriedScenario(client_implementation, 503, "InternalError");
+	}
+	SECTION("multipart initialization does not retry a proxy's 503 page") {
+		RunMultipartInitFailureNotRetriedScenario(client_implementation, 503, string(),
+		                                          "<html><body><h1>503 Service Unavailable</h1></body></html>");
 	}
 	SECTION("multipart completion retries a received RequestTimeout within the configured budget") {
 		RunMultipartCompleteRequestTimeoutRetryScenario(client_implementation);
@@ -719,8 +864,17 @@ static void RunAllTransientRetryScenarios(const string &client_implementation) {
 	SECTION("multipart completion honors http_retries=0") {
 		RunCompletionWithoutRetriesScenario(client_implementation);
 	}
+	SECTION("multipart completion that stays throttled gets the throttled retry budget") {
+		RunCompletionThrottleExhaustedScenario(client_implementation);
+	}
 	SECTION("credential refresh preserves the multipart completion retry budget") {
 		RunCompletionRefreshThenRetryScenario(client_implementation);
+	}
+	SECTION("bulk delete retries a throttled 503 SlowDown with the throttled retry budget") {
+		RunBulkDeleteThrottleScenario(client_implementation);
+	}
+	SECTION("bulk delete does not retry a received 500") {
+		RunBulkDeleteServerErrorNotRetriedScenario(client_implementation);
 	}
 	SECTION("a HEAD 400 is not retried because HEAD responses carry no error body") {
 		RunHeadNotRetriedScenario(client_implementation);
@@ -968,6 +1122,14 @@ static void RunExhaustedListRetryTest(const string &client_implementation, int s
 	REQUIRE(result);
 	REQUIRE(result->HasError());
 	REQUIRE(StringUtil::Contains(result->GetError(), to_string(status)));
+	auto &error = result->GetErrorObject();
+	const string error_code = status == 503 ? "SlowDown" : "RequestTimeout";
+	INFO(error.RawMessage());
+	CHECK(error.Type() == ExceptionType::HTTP);
+	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error listing 's3://refresh-bucket/'"));
+	CHECK(StringUtil::Contains(error.RawMessage(), error_code));
+	CHECK(error.ExtraInfo().at("status_code") == to_string(status));
+	CHECK(StringUtil::Contains(error.ExtraInfo().at("response_body"), "<Code>" + error_code + "</Code>"));
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
@@ -989,7 +1151,7 @@ static void RunThrottledListSignalTest(const string &client_implementation, idx_
 	ConfigureListRetryTest(db, con, server, client_implementation, 2);
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(*con.context);
+	ClientContextFileOpener opener(con.context->GetContext());
 	FileOpenerInfo info = {S3TestHelper::S3_PATH};
 	auto auth_params = S3AuthResolver::Resolve(opener, info);
 	auto session = S3RequestExecutor::CreateSession(opener, info.file, auth_params);
@@ -1032,6 +1194,29 @@ static void RunGeneric400ListTest(const string &client_implementation) {
 }
 
 } // namespace
+
+TEST_CASE("S3 exhausted HEAD status failures do not gain a GET fallback", "[httpfs][s3][retry][head]") {
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.auth.stale_status = 500;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	REQUIRE_THROWS_MATCHES(fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ), std::exception,
+	                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("500")));
+	con.Rollback();
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 3);
+	for (const auto &observation : observations) {
+		CHECK(observation.method == "HEAD");
+		CHECK(observation.status == 500);
+	}
+}
 
 TEST_CASE("HTTPFS retries transient S3 RequestTimeout across request types", "[httpfs][s3][upload]") {
 	SECTION("httplib") {
@@ -1360,7 +1545,8 @@ static void RunParallelGlobAdaptsToThrottlingTest(const string &client_implement
 	REQUIRE(StringUtil::Contains(shrinks[1], "from 8 to 4"));
 }
 
-static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_implementation) {
+static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_implementation,
+                                                       idx_t list_concurrency = 16) {
 	auto config = MakeTreeListConfig();
 	config.failures.transient_503_list_prefix = "tree/d05/";
 	// Two retries plus core's five extra throttle retries: eight attempts exhaust one request's budget.
@@ -1369,13 +1555,20 @@ static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_impl
 
 	DuckDB db(nullptr);
 	Connection con(db);
-	ConfigureParallelGlobTest(db, con, server, client_implementation, 1);
+	ConfigureParallelGlobTest(db, con, server, client_implementation, 1, list_concurrency);
 
 	auto result = con.Query("SELECT count(*) FROM glob('s3://refresh-bucket/tree/*/*.bin')");
 	REQUIRE(result);
 	auto observations = server.Observations();
 	INFO((result->HasError() ? result->GetError() : string()));
 	INFO(MockS3DescribeObservations(observations));
+	if (list_concurrency == 1) {
+		REQUIRE(result->HasError());
+		CHECK(StringUtil::Contains(result->GetError(), "503"));
+		CHECK(GetPrefixListObservations(observations, "tree/d05/").size() == 8);
+		CHECK(CountShrinkWarnings(con) == 0);
+		return;
+	}
 	REQUIRE_FALSE(result->HasError());
 	REQUIRE(result->Collection().GetValue(0, 0).GetValue<idx_t>() == TREE_DIRECTORIES * TREE_FILES_PER_DIRECTORY);
 
@@ -1387,6 +1580,36 @@ static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_impl
 	// The re-issued request runs alone.
 	REQUIRE(throttled_lists.back().in_flight_lists == 1);
 	REQUIRE(CountShrinkWarnings(con) >= 1);
+}
+
+static void RunParallelGlobListsFailedPrefixAgainTest(const string &client_implementation) {
+	auto config = MakeTreeListConfig();
+	config.failures.internal_error_list_prefix = "tree/d05/";
+	config.failures.internal_error_prefix_lists = 1;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureParallelGlobTest(db, con, server, client_implementation, 1);
+	// a 500 must not be retried by the client
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=0");
+
+	con.BeginTransaction();
+	auto files = FileSystem::GetFileSystem(*con.context).GlobFileList("s3://refresh-bucket/tree/*/*.bin");
+	REQUIRE_THROWS_WITH(files->GetAllFiles(), Catch::Matchers::Contains("500"));
+	// the same glob read again requests the prefix again
+	REQUIRE(files->GetAllFiles().size() == TREE_DIRECTORIES * TREE_FILES_PER_DIRECTORY);
+	con.Rollback();
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	auto failed_lists = GetPrefixListObservations(observations, "tree/d05/");
+	REQUIRE(failed_lists.size() == 2);
+	REQUIRE(failed_lists.front().status == 500);
+	REQUIRE(failed_lists.back().status == 200);
+	// only the failed prefix is listed again
+	REQUIRE(CountListObservations(observations, 500) == 1);
+	REQUIRE(CountListObservations(observations, 200) == 2 + TREE_DIRECTORIES);
 }
 
 static void RunParallelGlobExhaustedThrottlingTest(const string &client_implementation) {
@@ -1475,6 +1698,103 @@ TEST_CASE("S3 parallel glob re-issues a throttled prefix listing before failing"
 			RunParallelGlobReissuesThrottledPrefixTest(client);
 		}
 	}
+	SECTION("curl serial listings do not reissue") {
+		RunParallelGlobReissuesThrottledPrefixTest("curl", 1);
+	}
+}
+
+TEST_CASE("S3 parallel glob does not reissue thrown throttling errors", "[httpfs][s3][retry]") {
+	class ThrowingListHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit ThrowingListHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (StringUtil::Contains(request.url, "d05") && prefix_attempts.fetch_add(1) == 0) {
+				HTTPResponse response(HTTPStatusCode::ServiceUnavailable_503);
+				throw HTTPException(response, "injected listing failure");
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		std::atomic<idx_t> prefix_attempts {0};
+	};
+
+	MockS3Server server(MakeTreeListConfig());
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureParallelGlobTest(db, con, server, "curl", 1);
+	auto provider = make_shared_ptr<ThrowingListHTTPUtil>(*db.instance);
+	db.instance->config.SetHTTPUtil(provider);
+
+	con.BeginTransaction();
+	auto files = FileSystem::GetFileSystem(*con.context).GlobFileList("s3://refresh-bucket/tree/*/*.bin");
+	REQUIRE_THROWS_WITH(files->GetAllFiles(), Catch::Contains("injected listing failure"));
+	CHECK(provider->prefix_attempts.load() == 1);
+	CHECK(GetPrefixListObservations(server.Observations(), "tree/d05/").empty());
+
+	// A later expansion can retry the failed prefix.
+	REQUIRE(files->GetAllFiles().size() == TREE_DIRECTORIES * TREE_FILES_PER_DIRECTORY);
+	CHECK(provider->prefix_attempts.load() == 2);
+	con.Rollback();
+	CHECK(CountShrinkWarnings(con) == 0);
+}
+
+TEST_CASE("S3 parallel glob preserves serialized request errors without reissuing", "[httpfs][s3][retry]") {
+	class FailingListHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailingListHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (StringUtil::Contains(request.url, "d05")) {
+				// Inject a final outcome, bypassing core's transport retries.
+				prefix_attempts++;
+				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
+				response->request_error = request_error;
+				return response;
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		string request_error;
+		std::atomic<idx_t> prefix_attempts {0};
+	};
+
+	const auto type = ExceptionType::HTTP;
+	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, type,
+	                         "injected listing failure");
+	const ErrorData expected(original);
+	MockS3Server server(MakeTreeListConfig());
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureParallelGlobTest(db, con, server, "curl", 1);
+	auto provider = make_shared_ptr<FailingListHTTPUtil>(*db.instance);
+	provider->request_error = original.what();
+	db.instance->config.SetHTTPUtil(provider);
+
+	con.BeginTransaction();
+	auto files = FileSystem::GetFileSystem(*con.context).GlobFileList("s3://refresh-bucket/tree/*/*.bin");
+	auto list = [&]() {
+		try {
+			files->GetAllFiles();
+		} catch (const std::exception &ex) {
+			CHECK(ErrorData(ex).ExtraInfo() == expected.ExtraInfo());
+			throw;
+		}
+	};
+	REQUIRE_THROWS_MATCHES(list(), std::exception, ExceptionMatches(type, Catch::Equals("injected listing failure")));
+	CHECK(provider->prefix_attempts.load() == 1);
+	con.Rollback();
+	CHECK(CountShrinkWarnings(con) == 0);
+}
+
+TEST_CASE("S3 parallel glob lists a failed prefix again when it is read again", "[httpfs][s3][retry]") {
+	for (const auto &client : {"httplib", "curl"}) {
+		DYNAMIC_SECTION(client) {
+			RunParallelGlobListsFailedPrefixAgainTest(client);
+		}
+	}
 }
 
 TEST_CASE("S3 parallel glob fails in bounded time when listing stays throttled", "[httpfs][s3][retry]") {
@@ -1482,6 +1802,90 @@ TEST_CASE("S3 parallel glob fails in bounded time when listing stays throttled",
 		DYNAMIC_SECTION(client) {
 			RunParallelGlobExhaustedThrottlingTest(client);
 		}
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// A listing page that cannot be converted
+//===--------------------------------------------------------------------===//
+
+//! The files of one file list, expanded a second time after its first expansion failed on a page that cannot be
+//! converted, as a caller does that catches the error and reads the list again
+static vector<string> ExpandAgainAfterUnconvertiblePage(Connection &con, const string &glob) {
+	S3TestHelper::RequireQueryOk(con, "BEGIN");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto list = fs.GlobFileList(glob, FileGlobOptions::ALLOW_EMPTY);
+	REQUIRE_THROWS_WITH(list->GetAllFiles(), Catch::Contains("Malformed S3 list response"));
+	vector<string> paths;
+	for (auto &file : list->GetAllFiles()) {
+		paths.push_back(file.path);
+	}
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+	return paths;
+}
+
+//! Every file of the generated tree, in listing order
+static vector<string> TreeFiles(idx_t directories, idx_t files_per_directory) {
+	vector<string> paths;
+	for (idx_t directory = 0; directory < directories; directory++) {
+		for (idx_t file = 0; file < files_per_directory; file++) {
+			paths.push_back(StringUtil::Format("s3://refresh-bucket/tree/d%02llu/f%03llu.bin",
+			                                   static_cast<unsigned long long>(directory),
+			                                   static_cast<unsigned long long>(file)));
+		}
+	}
+	return paths;
+}
+
+static idx_t CountListRequestsWithToken(MockS3Server &server, const string &continuation_token) {
+	idx_t count = 0;
+	for (auto &observation : GetListObservations(server.Observations())) {
+		if (observation.target.find("continuation-token=" + continuation_token) != string::npos) {
+			count++;
+		}
+	}
+	return count;
+}
+
+static MockS3ServerConfig MakeUnconvertibleTreeConfig(idx_t directories, idx_t files_per_directory, idx_t page_size) {
+	MockS3ServerConfig config;
+	config.list.tree_prefix = "tree/";
+	config.list.tree_directories = directories;
+	config.list.tree_files_per_directory = files_per_directory;
+	config.list.tree_page_size = page_size;
+	config.list.tree_unconvertible_later_pages = 1;
+	return config;
+}
+
+TEST_CASE("S3 glob requests a listing page that it failed to convert again", "[httpfs][s3][retry]") {
+	SECTION("a page of a flat listing before its last: not skipped") {
+		MockS3Server server(MakeUnconvertibleTreeConfig(1, 10, 4));
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigureListRetryTest(db, con, server, "httplib", 0);
+		// a first page of one directory, listed flat
+		S3TestHelper::RequireQueryOk(con, "SET async_threads=4");
+		REQUIRE(ExpandAgainAfterUnconvertiblePage(con, "s3://refresh-bucket/tree/**") == TreeFiles(1, 10));
+		REQUIRE(CountListRequestsWithToken(server, "offset-4") == 2);
+	}
+	SECTION("the last page of a flat listing: the listing does not start over") {
+		MockS3Server server(MakeUnconvertibleTreeConfig(1, 6, 4));
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigureListRetryTest(db, con, server, "httplib", 0);
+		S3TestHelper::RequireQueryOk(con, "SET async_threads=4");
+		REQUIRE(ExpandAgainAfterUnconvertiblePage(con, "s3://refresh-bucket/tree/**") == TreeFiles(1, 6));
+		REQUIRE(CountListRequestsWithToken(server, "offset-4") == 2);
+	}
+	SECTION("a page of a directory listed as a prefix of its own: not skipped") {
+		// the first page's 1,000 keys are all in one directory, so each directory is listed as a prefix of its own
+		MockS3Server server(MakeUnconvertibleTreeConfig(2, 1500, 1000));
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigureListRetryTest(db, con, server, "httplib", 0);
+		REQUIRE(ExpandAgainAfterUnconvertiblePage(con, "s3://refresh-bucket/tree/**") == TreeFiles(2, 1500));
+		// d00/'s second page twice, d01/'s once
+		REQUIRE(CountListRequestsWithToken(server, "offset-1000") == 3);
 	}
 }
 

@@ -1,11 +1,14 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
+#include "http/httpfs_client.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/config.hpp"
 
 #include <atomic>
 #include <thread>
@@ -124,6 +127,7 @@ struct S3UploadLifecycleTest {
 		auto first_error = RequireError([&]() { handle->Sync(); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, "InternalError"));
+		REQUIRE_FALSE(StringUtil::Contains(first_error, "outcome is unknown"));
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -162,6 +166,10 @@ struct S3UploadLifecycleTest {
 		REQUIRE(abort_error == first_error);
 		handle->AbortWrite();
 		REQUIRE(StringUtil::Contains(first_error, error_fragment));
+		REQUIRE(StringUtil::Contains(first_error, "outcome is unknown"));
+		REQUIRE(first_error.find("outcome is unknown") == first_error.rfind("outcome is unknown"));
+		REQUIRE(StringUtil::Contains(first_error, "object may have been published"));
+		REQUIRE(StringUtil::Contains(first_error, "No further completion or abort request will be issued"));
 		REQUIRE_FALSE(StringUtil::Contains(first_error, upload_id));
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
@@ -203,6 +211,9 @@ struct S3UploadLifecycleTest {
 		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, error_fragment));
+		REQUIRE(StringUtil::Contains(first_error, "upload may have been created"));
+		REQUIRE(StringUtil::Contains(first_error, "cannot be aborted without an upload ID"));
+		REQUIRE(first_error.find("cannot be aborted") == first_error.rfind("cannot be aborted"));
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -564,6 +575,7 @@ struct S3UploadLifecycleTest {
 		REQUIRE_FALSE(first_error.empty());
 		REQUIRE(first_error == second_error);
 		REQUIRE(StringUtil::Contains(first_error, "S3 writes must be sequential"));
+		REQUIRE_FALSE(StringUtil::Contains(first_error, "cannot be aborted without an upload ID"));
 		RequireStableError(*handle, first_error);
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
@@ -637,11 +649,11 @@ struct S3UploadLifecycleTest {
 		}
 		SECTION("completion transport loss is ambiguous") {
 			RunAmbiguousCompletion(client_implementation, MockS3MultipartCompletionBehavior::COMMIT_THEN_DISCONNECT,
-			                       "unknown outcome");
+			                       "transport failure");
 		}
 		SECTION("a retryable completion response followed by transport loss is ambiguous") {
 			RunAmbiguousCompletion(client_implementation, MockS3MultipartCompletionBehavior::COMMIT_THEN_DISCONNECT,
-			                       "unknown outcome", true);
+			                       "transport failure", true);
 		}
 		SECTION("empty completion success is ambiguous") {
 			RunAmbiguousCompletion(client_implementation, MockS3MultipartCompletionBehavior::EMPTY_SUCCESS,
@@ -658,7 +670,7 @@ struct S3UploadLifecycleTest {
 		SECTION("initialization transport loss is ambiguous") {
 			RunAmbiguousInitialization(client_implementation,
 			                           MockS3MultipartInitializationBehavior::CREATE_THEN_DISCONNECT,
-			                           "unknown outcome");
+			                           "transport failure");
 		}
 		SECTION("malformed initialization success is ambiguous") {
 			RunAmbiguousInitialization(client_implementation, MockS3MultipartInitializationBehavior::MALFORMED_SUCCESS,
@@ -688,6 +700,225 @@ struct S3UploadLifecycleTest {
 };
 
 } // namespace
+
+TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3][upload][errors]") {
+	class FailedPartHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailedPartHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (request.type == RequestType::PUT_REQUEST && StringUtil::Contains(request.url, "partNumber=")) {
+				// Inject a final failed outcome with a status the caller would otherwise accept.
+				attempts++;
+				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+				response->request_error = request_error;
+				return response;
+			}
+			if (request.type == RequestType::DELETE_REQUEST) {
+				abort_attempts++;
+				if (fail_abort) {
+					throw IOException("abort processing failed");
+				}
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		string request_error;
+		bool fail_abort = false;
+		idx_t attempts = 0;
+		idx_t abort_attempts = 0;
+	};
+
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.upload.initial_published_object = "existing object";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3UploadLifecycleTest::Configure(db, con, server, "curl");
+	auto provider = make_shared_ptr<FailedPartHTTPUtil>(*db.instance);
+	const unordered_map<string, string> extra_info = {{"detail", "upload-part callback"}};
+	provider->request_error = Exception(extra_info, ExceptionType::INVALID_INPUT, "part processing failed").what();
+	SECTION("cleanup succeeds") {
+	}
+	SECTION("an escaping cleanup error remains secondary") {
+		provider->fail_abort = true;
+	}
+	db.instance->config.SetHTTPUtil(provider);
+
+	con.BeginTransaction();
+	auto handle = S3UploadLifecycleTest::OpenWriter(con);
+	auto payload = S3UploadLifecycleTest::MultipartPayload();
+	string first_error;
+	auto write = [&]() {
+		try {
+			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		} catch (const std::exception &ex) {
+			first_error = ex.what();
+			CHECK(ErrorData(ex).ExtraInfo() == extra_info);
+			throw;
+		}
+	};
+	REQUIRE_THROWS_MATCHES(write(), std::exception,
+	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::StartsWith("part processing failed")));
+	const auto message = ErrorData(first_error).RawMessage();
+	if (provider->fail_abort) {
+		CHECK(StringUtil::Contains(message, "Additionally, Failed to abort S3 multipart upload"));
+		CHECK(StringUtil::Contains(message, "abort processing failed"));
+	} else {
+		CHECK(message == "part processing failed");
+	}
+	S3UploadLifecycleTest::RequireStableError(*handle, first_error);
+	handle.reset();
+	CHECK(provider->attempts == 1);
+	CHECK(provider->abort_attempts == 1);
+	con.Rollback();
+	CHECK(server.UploadedObject() == "existing object");
+	const auto observations = server.Observations();
+	CHECK(S3UploadLifecycleTest::Count(observations, "DELETE", "uploadId") == (provider->fail_abort ? 0 : 1));
+	CHECK(S3UploadLifecycleTest::Count(observations, "POST", "uploadId") == 0);
+}
+
+TEST_CASE("S3 multipart processing errors preserve their cause without aborting", "[httpfs][s3][upload][errors]") {
+	class FailedMultipartHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailedMultipartHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			auto response = HTTPFSCurlUtil::SendRequest(request, client);
+			if (request.type == RequestType::POST_REQUEST &&
+			    StringUtil::Contains(request.url, initialization ? "uploads" : "uploadId=")) {
+				// Fail only after the server has received and completed the request.
+				attempts++;
+				auto error = Exception(extra_info, ExceptionType::INVALID_INPUT, "multipart processing failed");
+				if (!serialized_error) {
+					throw error;
+				}
+				response->request_error = error.what();
+			}
+			return response;
+		}
+
+		const unordered_map<string, string> extra_info = {{"detail", "multipart callback"}};
+		bool initialization = false;
+		bool serialized_error = false;
+		idx_t attempts = 0;
+	};
+
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.upload.initial_published_object = "existing object";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3UploadLifecycleTest::Configure(db, con, server, "curl", 3);
+	auto provider = make_shared_ptr<FailedMultipartHTTPUtil>(*db.instance);
+	SECTION("escaping completion processing exception") {
+	}
+	SECTION("serialized completion processing exception") {
+		provider->serialized_error = true;
+	}
+	SECTION("serialized initialization processing exception") {
+		provider->initialization = true;
+		provider->serialized_error = true;
+	}
+	db.instance->config.SetHTTPUtil(provider);
+	con.BeginTransaction();
+	auto handle = S3UploadLifecycleTest::OpenWriter(con);
+	auto payload = S3UploadLifecycleTest::MultipartPayload();
+	ErrorData error;
+	auto first_error = S3UploadLifecycleTest::RequireError(
+	    [&]() {
+		    handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		    handle->Sync();
+	    },
+	    error);
+	CHECK(error.Type() == ExceptionType::INVALID_INPUT);
+	CHECK(error.ExtraInfo() == provider->extra_info);
+	CHECK(StringUtil::StartsWith(error.RawMessage(), "multipart processing failed"));
+	const auto context = provider->initialization ? "cannot be aborted without an upload ID"
+	                                              : "No further completion or abort request will be issued";
+	CHECK(StringUtil::Contains(error.RawMessage(), context));
+	CHECK(error.RawMessage().find(context) == error.RawMessage().rfind(context));
+	CHECK(StringUtil::Contains(error.RawMessage(), provider->initialization ? "upload may have been created"
+	                                                                        : "object may have been published"));
+	S3UploadLifecycleTest::RequireStableError(*handle, first_error);
+	CHECK(S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }) == first_error);
+	handle->AbortWrite();
+	handle.reset();
+	con.Rollback();
+	CHECK(provider->attempts == 1);
+	CHECK(server.UploadedObject() == (provider->initialization ? "existing object" : payload));
+	const auto observations = server.Observations();
+	if (provider->initialization) {
+		CHECK(S3UploadLifecycleTest::Count(observations, "POST", "uploads") == 1);
+		CHECK(S3UploadLifecycleTest::Count(observations, "PUT") == 0);
+		CHECK(S3UploadLifecycleTest::Count(observations, "POST", "uploadId") == 0);
+	} else {
+		S3TestHelper::RequireCompletionIdentity(observations, 1);
+	}
+	CHECK(S3UploadLifecycleTest::Count(observations, "DELETE") == 0);
+}
+
+TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][upload]") {
+	class FailedAbortHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailedAbortHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (request.type == RequestType::DELETE_REQUEST) {
+				abort_attempts++;
+				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::NoContent_204);
+				response->request_error = request_error;
+				return response;
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		string request_error = "incomplete abort response";
+		idx_t abort_attempts = 0;
+	};
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.upload.initial_published_object = "existing object";
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3UploadLifecycleTest::Configure(db, con, server, "curl");
+	auto provider = make_shared_ptr<FailedAbortHTTPUtil>(*db.instance);
+	auto expected_type = ExceptionType::IO;
+	unordered_map<string, string> expected_extra_info;
+	SECTION("plain request errors retain their cause") {
+	}
+	SECTION("serialized request errors retain their type and metadata") {
+		expected_type = ExceptionType::INVALID_INPUT;
+		expected_extra_info = {{"detail", "abort callback"}};
+		provider->request_error = Exception(expected_extra_info, expected_type, "incomplete abort response").what();
+	}
+	db.instance->config.SetHTTPUtil(provider);
+	con.BeginTransaction();
+	auto handle = S3UploadLifecycleTest::OpenWriter(con);
+	auto payload = S3UploadLifecycleTest::MultipartPayload();
+	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	ErrorData error;
+	S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }, error);
+	CHECK(error.Type() == expected_type);
+	CHECK(error.ExtraInfo() == expected_extra_info);
+	CHECK(StringUtil::Contains(error.RawMessage(), "Failed to abort S3 multipart upload"));
+	CHECK(StringUtil::Contains(error.RawMessage(), S3TestHelper::S3_PATH));
+	CHECK(StringUtil::Contains(error.RawMessage(), "incomplete abort response"));
+	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "exception_type"));
+	handle->AbortWrite();
+	CHECK(provider->abort_attempts == 1);
+	CHECK(StringUtil::Contains(S3UploadLifecycleTest::RequireError([&]() { handle->Close(); }),
+	                           "Cannot finalize an aborted S3 upload"));
+	handle.reset();
+	con.Rollback();
+	CHECK(server.UploadedObject() == "existing object");
+}
 
 TEST_CASE("S3 upload lifecycle safety", "[httpfs][s3][upload]") {
 	SECTION("curl") {

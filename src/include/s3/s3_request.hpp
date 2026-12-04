@@ -13,7 +13,9 @@
 namespace duckdb {
 
 class ClientContext;
+class DatabaseInstance;
 class HTTPRetryBudget;
+class HTTPRetryDecision;
 class S3FileHandle;
 
 struct S3RefreshableHTTPParams {
@@ -50,12 +52,23 @@ enum class S3RequestOperation : uint8_t {
 	ABORT_MULTIPART_UPLOAD
 };
 enum class S3ReceivedResponseAction : uint8_t { ACCEPT, RETRY_FRESH_CONNECTION };
+//! Which responses show that S3 throttled a request, which is then sent again with core's throttled retries
+enum class S3ThrottleRetry : uint8_t {
+	//! HTTP 429 or 503, or a SlowDown or TooManyRequests error document: for an operation that is safe to send again
+	BY_STATUS,
+	//! Only a SlowDown or TooManyRequests error document, S3's own answer that it throttled the request and so refused
+	//! it: for an operation that is otherwise not sent again (CreateMultipartUpload). A bare 503, another error code or
+	//! a body that is not an S3 error document does not show that the request was refused, so it is not sent again.
+	BY_ERROR_CODE
+};
 
 struct S3RequestOperationInfo {
 	RequestType request_type;
 	S3RequestTarget target;
 	const char *description;
 	bool retry_timeout;
+	//! Which throttled responses the operation is sent again after, with core's throttled retries
+	S3ThrottleRetry retry_throttled;
 	bool retry_received_response;
 	bool uses_kms_headers;
 	bool uses_sse_customer_headers;
@@ -119,8 +132,7 @@ struct S3RequestContext {
 	}
 };
 
-struct S3RequestResult {
-	unique_ptr<HTTPResponse> response;
+struct S3RequestResult : public HTTPResultBase {
 	S3RequestContext context;
 };
 
@@ -151,8 +163,7 @@ public:
 	S3AuthParams auth_params;
 	unique_ptr<HTTPParams> http_params;
 	CapturedHTTPRequestSnapshot captured;
-	string http_url;
-	string display_url;
+	HTTPRequestTarget target;
 	HTTPHeaders headers;
 
 private:
@@ -167,12 +178,11 @@ struct S3RequestUtil {
 	                                 const S3AuthParams &auth_params, string date_now = "", string datetime_now = "",
 	                                 string payload_hash = "", string content_type = "", string content_md5 = "",
 	                                 const HTTPConfiguredHeaders &configured_headers = {},
-	                                 const HTTPReadCondition &read_condition = {});
+	                                 const HTTPReadCondition &read_condition = {},
+	                                 optional_ptr<DatabaseInstance> database = nullptr);
 	static string GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len);
 	static bool IsRequestTimeout(const HTTPResponse &response);
 	static bool IsRetryableReceivedResponse(const HTTPResponse &response);
-	//! Whether a raised request error carries a throttling status, matching core's throttled retry admission.
-	static bool IsThrottledError(const ErrorData &error);
 
 	static string ParseError(const string &error);
 	static HTTPException GetError(const S3AuthParams &s3_auth_params, const HTTPResponse &response,
@@ -183,7 +193,7 @@ struct S3RequestUtil {
 
 struct S3RequestExecutor {
 	//! Callbacks run synchronously and must not retain request data.
-	using RequestCallback = std::function<unique_ptr<HTTPResponse>(S3RequestData &)>;
+	using RequestCallback = std::function<HTTPResultBase(S3RequestData &)>;
 	using RegionRedirectCallback = std::function<void(const S3RequestData &, const string &, const string &)>;
 	using ReceivedResponseCallback =
 	    std::function<S3ReceivedResponseAction(const S3RequestData &, const HTTPResponse &)>;
@@ -211,6 +221,9 @@ private:
 	using RefreshCallback = std::function<S3CredentialRefresh(const S3RequestData &)>;
 	using SetRegionCallback = std::function<void(const S3RequestData &, const string &)>;
 
+	static HTTPRetryDecision ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+	                                         const FreshConnectionCallback &fresh_connection,
+	                                         const ReceivedResponseCallback &response_callback);
 	static S3RequestResult Run(EncryptionUtil &encryption_util, HTTPRequestSession &session, const S3RequestSpec &spec,
 	                           const RequestCallback &request, const RefreshCallback &refresh_auth_params,
 	                           const SetRegionCallback &set_region, const FreshConnectionCallback &fresh_connection,
