@@ -234,11 +234,11 @@ const array<const char *, 4> &S3SecretConfig::SecretTypes() {
 	return SECRET_TYPES;
 }
 
-const array<const char *, 14> &S3SecretConfig::CredentialMaterialKeys() {
-	static constexpr array<const char *, 14> CREDENTIAL_MATERIAL_KEYS = {
+const array<const char *, 15> &S3SecretConfig::CredentialMaterialKeys() {
+	static constexpr array<const char *, 15> CREDENTIAL_MATERIAL_KEYS = {
 	    "key_id",     "secret",   "session_token",          "region",         "endpoint",     "kms_key_id",
 	    "url_style",  "use_ssl",  "url_compatibility_mode", "requester_pays", "bearer_token", "user_project",
-	    "account_id", "sse_c_key"};
+	    "account_id", "sse_c_key", "acl"};
 	return CREDENTIAL_MATERIAL_KEYS;
 }
 

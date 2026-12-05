@@ -1978,30 +1978,31 @@ TEST_CASE("S3 request operations define transport and retry policy", "[httpfs][s
 		bool retry_received_response;
 		bool uses_kms_headers;
 		bool uses_sse_customer_headers;
+		bool uses_acl_header;
 	};
 	// Every operation is sent again when S3 throttles it. CreateMultipartUpload, which is otherwise never sent
 	// again, only when S3's error document says SlowDown or TooManyRequests
 	const array<ExpectedOperationInfo, 10> expected {{
 	    {S3RequestOperation::HEAD_OBJECT, RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, true,
-	     S3ThrottleRetry::BY_STATUS, false, false, true},
+	     S3ThrottleRetry::BY_STATUS, false, false, true, false},
 	    {S3RequestOperation::GET_OBJECT, RequestType::GET_REQUEST, S3RequestTarget::OBJECT, true,
-	     S3ThrottleRetry::BY_STATUS, false, false, true},
+	     S3ThrottleRetry::BY_STATUS, false, false, true, false},
 	    {S3RequestOperation::PUT_OBJECT, RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, true,
-	     S3ThrottleRetry::BY_STATUS, false, true, true},
+	     S3ThrottleRetry::BY_STATUS, false, true, true, true},
 	    {S3RequestOperation::DELETE_OBJECT, RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, true,
-	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	     S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	    {S3RequestOperation::LIST_OBJECTS, RequestType::GET_REQUEST, S3RequestTarget::BUCKET, true,
-	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	     S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	    {S3RequestOperation::DELETE_OBJECTS, RequestType::POST_REQUEST, S3RequestTarget::BUCKET, false,
-	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	     S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	    {S3RequestOperation::CREATE_MULTIPART_UPLOAD, RequestType::POST_REQUEST, S3RequestTarget::OBJECT, false,
-	     S3ThrottleRetry::BY_ERROR_CODE, false, true, true},
+	     S3ThrottleRetry::BY_ERROR_CODE, false, true, true, true},
 	    {S3RequestOperation::UPLOAD_PART, RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, true,
-	     S3ThrottleRetry::BY_STATUS, false, false, true},
+	     S3ThrottleRetry::BY_STATUS, false, false, true, false},
 	    {S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, RequestType::POST_REQUEST, S3RequestTarget::OBJECT, false,
-	     S3ThrottleRetry::BY_STATUS, true, false, true},
+	     S3ThrottleRetry::BY_STATUS, true, false, true, false},
 	    {S3RequestOperation::ABORT_MULTIPART_UPLOAD, RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, true,
-	     S3ThrottleRetry::BY_STATUS, false, false, false},
+	     S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	}};
 
 	for (const auto &entry : expected) {
@@ -2013,6 +2014,7 @@ TEST_CASE("S3 request operations define transport and retry policy", "[httpfs][s
 		REQUIRE(info.retry_received_response == entry.retry_received_response);
 		REQUIRE(info.uses_kms_headers == entry.uses_kms_headers);
 		REQUIRE(info.uses_sse_customer_headers == entry.uses_sse_customer_headers);
+		REQUIRE(info.uses_acl_header == entry.uses_acl_header);
 	}
 }
 
@@ -2127,6 +2129,7 @@ TEST_CASE("S3 configured headers are validated before request authentication", "
 		    {"X-AMZ-CONTENT-SHA256", "x-amz-content-sha256"},
 		    {"X-AMZ-SECURITY-TOKEN", "x-amz-security-token"},
 		    {"X-AMZ-REQUEST-PAYER", "x-amz-request-payer"},
+		    {"X-AMZ-ACL", "x-amz-acl"},
 		    {"X-AMZ-SERVER-SIDE-ENCRYPTION", "x-amz-server-side-encryption"},
 		    {"X-AMZ-SERVER-SIDE-ENCRYPTION-AWS-KMS-KEY-ID", "x-amz-server-side-encryption-aws-kms-key-id"},
 		};
@@ -2654,6 +2657,40 @@ TEST_CASE("S3 request signing includes optional headers", "[httpfs][s3][signing]
 		                                 S3RequestQuery(), auth_params, "20260730", "20260730T120000Z");
 		REQUIRE(create_headers.GetHeaderValue("x-amz-server-side-encryption") == "aws:kms");
 		REQUIRE(create_headers.GetHeaderValue("x-amz-server-side-encryption-aws-kms-key-id") == "kms-key");
+	}
+}
+
+TEST_CASE("S3 ACL header is limited to operations that create the object", "[httpfs][s3][signing]") {
+	::AESStateSSLFactory encryption_util;
+	auto config = TestAuthConfig();
+	config.credentials.region = "eu-west-1";
+	config.credentials.access_key_id = "key";
+	config.credentials.secret_access_key = "secret";
+	config.request_options.acl = "bucket-owner-full-control";
+	auto auth_params = ResolveTestAuth(std::move(config));
+	auto parsed_url = ParseTestS3Url("s3://bucket/key", "bucket.example.com", "path");
+
+	const array<S3RequestOperation, 2> operations_with_acl {S3RequestOperation::PUT_OBJECT,
+	                                                        S3RequestOperation::CREATE_MULTIPART_UPLOAD};
+	for (const auto operation : operations_with_acl) {
+		auto headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(),
+		                                            auth_params, "20260730", "20260730T120000Z");
+		REQUIRE(headers.GetHeaderValue("x-amz-acl") == "bucket-owner-full-control");
+		REQUIRE(StringUtil::Contains(headers.GetHeaderValue("Authorization"), ";x-amz-acl;"));
+	}
+
+	const array<S3RequestOperation, 8> operations_without_acl {S3RequestOperation::HEAD_OBJECT,
+	                                                           S3RequestOperation::GET_OBJECT,
+	                                                           S3RequestOperation::DELETE_OBJECT,
+	                                                           S3RequestOperation::LIST_OBJECTS,
+	                                                           S3RequestOperation::DELETE_OBJECTS,
+	                                                           S3RequestOperation::UPLOAD_PART,
+	                                                           S3RequestOperation::COMPLETE_MULTIPART_UPLOAD,
+	                                                           S3RequestOperation::ABORT_MULTIPART_UPLOAD};
+	for (const auto operation : operations_without_acl) {
+		auto headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(),
+		                                            auth_params, "20260730", "20260730T120000Z");
+		REQUIRE_FALSE(headers.HasHeader("x-amz-acl"));
 	}
 }
 

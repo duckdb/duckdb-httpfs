@@ -71,6 +71,8 @@ struct S3RequestOperationInfo {
 	bool retry_received_response;
 	bool uses_kms_headers;
 	bool uses_sse_customer_headers;
+	//! S3 accepts x-amz-acl only on the requests that create the object
+	bool uses_acl_header;
 };
 
 struct S3RequestQuery {
