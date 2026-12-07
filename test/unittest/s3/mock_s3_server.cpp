@@ -343,6 +343,7 @@ public:
 		remaining_put_failures = config.failures.transient_put_failures;
 		remaining_get_failures = config.failures.transient_get_failures;
 		remaining_range_behavior_requests = config.range.behavior_requests;
+		remaining_range_failures = config.range.failures_after_behavior;
 		remaining_head_failures = config.failures.transient_head_failures;
 		remaining_head_not_found = config.failures.head_not_found_requests;
 		remaining_delete_failures = config.failures.transient_delete_failures;
@@ -1470,10 +1471,16 @@ public:
 				Record(request, response.status);
 				return;
 			}
-			if (config.range.behavior == MockS3RangeBehavior::IGNORE_RANGE) {
+			if (config.range.behavior == MockS3RangeBehavior::IGNORE_RANGE &&
+			    (config.range.behavior_requests == 0 || ConsumeBehavior(remaining_range_behavior_requests))) {
 				response.status = 200;
 				SetGetHeaders(response, generation);
 				response.set_content(data, "application/octet-stream");
+				Record(request, response.status);
+				return;
+			}
+			if (ConsumeBehavior(remaining_range_failures)) {
+				response.status = config.range.failure_status;
 				Record(request, response.status);
 				return;
 			}
@@ -1706,6 +1713,7 @@ public:
 	mutable atomic<idx_t> remaining_put_failures {0};
 	mutable atomic<idx_t> remaining_get_failures {0};
 	mutable atomic<idx_t> remaining_range_behavior_requests {0};
+	mutable atomic<idx_t> remaining_range_failures {0};
 	mutable atomic<idx_t> remaining_head_failures {0};
 	mutable atomic<idx_t> remaining_head_not_found {0};
 	mutable atomic<idx_t> remaining_delete_failures {0};

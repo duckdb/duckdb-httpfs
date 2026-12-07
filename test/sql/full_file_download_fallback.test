@@ -14,6 +14,13 @@ require-env PYTHON_HTTP_SERVER_DIR
 statement ok
 CALL enable_logging('HTTP');
 
+# The server never honours Range: the range probe is retried http_retries times before falling back
+statement ok
+SET http_retries=3;
+
+statement ok
+SET http_retry_wait_ms=1;
+
 statement ok
 call dbgen(sf=1);
 
@@ -63,13 +70,13 @@ pragma tpch(6);
 ----
 123141078.22829981
 
-# Concurrent readers share one range-capability probe for the path.
+# Concurrent readers share one range-capability probe for the path, including its retries.
 query I
 SELECT count(*) - (SELECT count FROM range_requests_before)
 FROM duckdb_logs_parsed('HTTP')
 WHERE request.type='GET' AND request.headers['Range'] IS NOT NULL;
 ----
-1
+4
 
 # every logged request must carry a User-Agent that identifies duckdb
 query I
