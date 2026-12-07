@@ -3,6 +3,7 @@
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/time.hpp"
+#include "duckdb/main/http/http_retry_budget.hpp"
 
 namespace duckdb {
 
@@ -107,20 +108,21 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 struct HTTPRangeRequestContext {
 public:
 	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string display_url_p, string range_expression_p,
-	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
+	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, bool auto_fallback_p,
+	                        RangeRequestState::Guard range_request_p,
 	                        std::function<void(const HTTPResponse &)> validate_response_p)
 	    : handle(handle_p), display_url(std::move(display_url_p)), range_expression(std::move(range_expression_p)),
-	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), range_request(std::move(range_request_p)),
-	      validate_response(std::move(validate_response_p)) {
+	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), auto_fallback(auto_fallback_p),
+	      range_request(std::move(range_request_p)), validate_response(std::move(validate_response_p)) {
 	}
 
 public:
 	HTTPResponseAction HandleResponse(const HTTPResponse &response) {
+		out_offset = 0;
 		if (static_cast<int>(response.status) >= 300) {
 			return HTTPResponseAction::BUFFER_BOUNDED;
 		}
 
-		out_offset = 0;
 		validate_response(response);
 		if (!ValidateContentLength(response)) {
 			return HTTPResponseAction::STOP;
@@ -132,27 +134,55 @@ public:
 	}
 
 	HTTPResponseAction HandleContent(const_data_ptr_t data, idx_t data_length) {
-		if (!buffer_out) {
+		if (!buffer_out && !auto_fallback) {
+			// Do not stop: without a fallback that is an error, but a file of unknown size is still downloaded
 			return HTTPResponseAction::CONTINUE;
 		}
-		if (out_offset > buffer_out_len || data_length > buffer_out_len - out_offset) {
-			throw HTTPException("Server sent back more data than expected, `SET force_download=true` might "
-			                    "help in this case");
+		// The first size probe has no buffer, so it can read on to find out whether the full download is small
+		const bool read_on = !buffer_out && range_mismatches == 0;
+		const idx_t max_length = read_on ? buffer_out_len + RANGE_RETRY_THRESHOLD : buffer_out_len;
+		if (out_offset > max_length || data_length > max_length - out_offset) {
+			// There was no Content-Length to tell the size, so assume that a full download is large
+			extra_bytes = RANGE_RETRY_THRESHOLD;
+			RecordRangeMismatch();
+			return HTTPResponseAction::STOP;
 		}
-		memcpy(buffer_out + out_offset, data, data_length);
+		if (buffer_out) {
+			memcpy(buffer_out + out_offset, data, data_length);
+		}
 		out_offset += data_length;
 		return HTTPResponseAction::CONTINUE;
+	}
+
+	void BeginAttempt() {
+		range_mismatch = false;
+	}
+
+	//! Retry a response that does not match the requested range, unless the full download is small
+	HTTPRetryDecision GetRetryDecision(const unique_ptr<HTTPResponse> &response) const {
+		// Repeating a 206 of another length gives the same response
+		if (!range_mismatch || (response && response->status == HTTPStatusCode::PartialContent_206)) {
+			return HTTPRetryDecision::Finish();
+		}
+		if (auto_fallback && extra_bytes < RANGE_RETRY_THRESHOLD) {
+			return HTTPRetryDecision::Finish();
+		}
+		// Without a sign that the server supports ranges, one retry is enough
+		const bool should_retry = range_mismatches == 1 || range_request.Support() == RangeRequestSupport::SUPPORTED;
+		return should_retry ? HTTPRetryDecision::Retry() : HTTPRetryDecision::Finish();
 	}
 
 	HTTPResultBase Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
 		HTTPResultBase result {std::move(response_p)};
 		auto &response = result.response;
-		if (response && response->HasRequestError()) {
+		// If the retry fails, a full download can still succeed
+		const bool read_failed = !IsSuccessfulResponse(response) || out_offset != buffer_out_len;
+		if (range_mismatch || (range_mismatches > 0 && read_failed && auto_fallback)) {
+			range_request.MarkNotSupported();
+			result.range_not_supported = true;
 			return result;
 		}
-		if (range_request_not_supported) {
-			D_ASSERT(response);
-			result.range_not_supported = true;
+		if (response && response->HasRequestError()) {
 			return result;
 		}
 		ValidateReadLength(response);
@@ -164,6 +194,11 @@ public:
 	}
 
 private:
+	void RecordRangeMismatch() {
+		range_mismatch = true;
+		range_mismatches++;
+	}
+
 	bool ValidateContentLength(const HTTPResponse &response) {
 		if (!response.HasHeader("Content-Length")) {
 			return true;
@@ -173,8 +208,8 @@ private:
 			if (content_length == buffer_out_len) {
 				return true;
 			}
-			range_request_not_supported = true;
-			range_request.MarkNotSupported();
+			extra_bytes = content_length > buffer_out_len ? content_length - buffer_out_len : 0;
+			RecordRangeMismatch();
 			return false;
 		} catch (const std::exception &) {
 			// A malformed Content-Length cannot be used to validate range support.
@@ -212,17 +247,27 @@ private:
 	const string range_expression;
 	data_ptr_t buffer_out;
 	const idx_t buffer_out_len;
+	//! Whether a full download is allowed when the server does not support ranges
+	const bool auto_fallback;
 	RangeRequestState::Guard range_request;
 	std::function<void(const HTTPResponse &)> validate_response;
 	idx_t out_offset = 0;
-	bool range_request_not_supported = false;
+	//! Minimum number of extra bytes in a full download to retry the range request first (rough estimate)
+	static constexpr idx_t RANGE_RETRY_THRESHOLD = 16ULL * 1024 * 1024;
+
+	//! Whether the last response did not match the requested range, e.g. a 200 with the full body
+	bool range_mismatch = false;
+	idx_t range_mismatches = 0;
+	//! Bytes a full download fetches on top of the requested range
+	idx_t extra_bytes = 0;
 };
 
 HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
                                                   const HTTPHeaders &header_map, HTTPFSParams &http_params,
                                                   const HTTPReadConfig &read_config, idx_t file_offset,
                                                   data_ptr_t buffer_out, idx_t buffer_out_len,
-                                                  const HTTPSendCallback &send_request) {
+                                                  const HTTPSendCallback &send_request,
+                                                  optional_ptr<HTTPRetryBudget> retry_budget) {
 	auto range_expr = "bytes=" + to_string(file_offset) + "-" + to_string(file_offset + buffer_out_len - 1);
 	auto request_headers = header_map;
 	request_headers.Set("Range", range_expr);
@@ -238,7 +283,8 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 
 	const auto request_time = Timestamp::GetCurrentTimestamp();
 	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, buffer_out, buffer_out_len,
-	                                std::move(range_request), [&](const HTTPResponse &response) {
+	                                read_config.auto_fallback_to_full_download, std::move(range_request),
+	                                [&](const HTTPResponse &response) {
 		                                ValidateResponseVersion(hfh, target, read_config, response);
 		                                hfh.ApplyCachePolicy(response, request_time, Timestamp::GetCurrentTimestamp());
 	                                });
@@ -248,7 +294,20 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	    [&](const_data_ptr_t data, idx_t data_length) { return context.HandleContent(data, data_length); });
 
 	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-	return context.Finalize(send_request(get_request), get_request);
+
+	// Some CDNs ignore a range now and then, e.g. the first one after a HEAD
+	HTTPRetryBudget local_retry_budget(http_params);
+	if (!retry_budget) {
+		retry_budget = local_retry_budget;
+	}
+	get_request.retry_budget = retry_budget;
+	unique_ptr<HTTPResponse> response;
+	retry_budget->Run([&]() {
+		context.BeginAttempt();
+		response = send_request(get_request);
+		return context.GetRetryDecision(response);
+	});
+	return context.Finalize(std::move(response), get_request);
 }
 
 HTTPRequestTarget HTTPFileSystem::ResolveRequestTarget(FileHandle &, const string &url) {

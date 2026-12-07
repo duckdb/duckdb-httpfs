@@ -40,7 +40,7 @@ struct HTTPRequestTarget {
 struct HTTPResultBase {
 	//! Null when a previous probe already ruled out range requests.
 	unique_ptr<HTTPResponse> response;
-	//! Range validation failed without a request error, or a previous probe already ruled out ranges.
+	//! The response did not match the range or its retry failed, or a previous probe already ruled out ranges.
 	bool range_not_supported = false;
 };
 
@@ -260,7 +260,8 @@ protected:
 	HTTPResultBase RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                  const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
-	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request);
+	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request,
+	                                  optional_ptr<HTTPRetryBudget> retry_budget = nullptr);
 
 	//! Read consistency validation and stale metadata invalidation
 	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,

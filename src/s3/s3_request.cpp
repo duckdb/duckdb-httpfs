@@ -1063,10 +1063,13 @@ HTTPRequestResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_ur
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		return RunGetRangeRequest(s3_handle, request_data.target, request_data.headers, params, read_config,
-		                          file_offset, buffer_out, buffer_out_len, [&](BaseRequest &request) {
-			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		                          });
+		return RunGetRangeRequest(
+		    s3_handle, request_data.target, request_data.headers, params, read_config, file_offset, buffer_out,
+		    buffer_out_len,
+		    [&](BaseRequest &request) {
+			    return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		    },
+		    request_data.retry_budget);
 	});
 	return ToHTTPRequestResult(std::move(result));
 }

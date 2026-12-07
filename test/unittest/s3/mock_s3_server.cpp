@@ -111,7 +111,8 @@ static void SetChunkedResponse(httplib::Response &response, const string &data,
 			                                      sink.done_with_trailer(trailers);
 			                                      return true;
 		                                      }
-		                                      const auto length = MinValue<size_t>(7, data.size() - offset);
+		                                      const auto chunk_size = MaxValue<size_t>(7, data.size() / 64);
+		                                      const auto length = MinValue<size_t>(chunk_size, data.size() - offset);
 		                                      if (!sink.write(data.data() + offset, length)) {
 			                                      return false;
 		                                      }
@@ -171,7 +172,11 @@ static bool ParseRange(const string &range, idx_t object_size, idx_t &start, idx
 	} catch (...) {
 		return false;
 	}
-	return start <= end && end < object_size;
+	if (start > end || start >= object_size) {
+		return false;
+	}
+	end = MinValue<idx_t>(end, object_size - 1);
+	return true;
 }
 
 static bool ConsumeBehavior(atomic<idx_t> &remaining) {
@@ -1509,10 +1514,23 @@ public:
 				Record(request, response.status);
 				return;
 			}
-			if (config.range.behavior == MockS3RangeBehavior::IGNORE_RANGE) {
+			const auto script_index = range_script_index++;
+			const bool scripted = script_index < config.range.script.size();
+			const int scripted_status = scripted ? config.range.script[script_index] : 206;
+			if (scripted_status == 200 || scripted_status == -200 ||
+			    (!scripted && config.range.behavior == MockS3RangeBehavior::IGNORE_RANGE)) {
 				response.status = 200;
 				SetGetHeaders(response, generation);
-				response.set_content(data, "application/octet-stream");
+				if (scripted_status == -200 || (!scripted && config.full_get.chunked)) {
+					SetChunkedResponse(response, data, {}, false);
+				} else {
+					response.set_content(data, "application/octet-stream");
+				}
+				Record(request, response.status);
+				return;
+			}
+			if (scripted_status != 0 && scripted_status != 206) {
+				response.status = scripted_status;
 				Record(request, response.status);
 				return;
 			}
@@ -1593,8 +1611,8 @@ public:
 				Record(request, response.status);
 				return;
 			}
-			if (config.range.behavior == MockS3RangeBehavior::TRUNCATE_TRANSFER &&
-			    ConsumeBehavior(remaining_range_behavior_requests)) {
+			if (scripted_status == 0 || (config.range.behavior == MockS3RangeBehavior::TRUNCATE_TRANSFER &&
+			                             ConsumeBehavior(remaining_range_behavior_requests))) {
 				response.set_content_provider(data.size(), "application/octet-stream",
 				                              [this, &data](size_t offset, size_t length, httplib::DataSink &sink) {
 					                              auto omitted_bytes =
@@ -1755,6 +1773,7 @@ public:
 	mutable atomic<idx_t> remaining_put_failures {0};
 	mutable atomic<idx_t> remaining_get_failures {0};
 	mutable atomic<idx_t> remaining_range_behavior_requests {0};
+	atomic<idx_t> range_script_index {0};
 	mutable atomic<idx_t> remaining_head_failures {0};
 	mutable atomic<idx_t> remaining_head_not_found {0};
 	mutable atomic<idx_t> remaining_delete_failures {0};

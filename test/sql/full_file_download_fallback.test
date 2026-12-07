@@ -63,13 +63,13 @@ pragma tpch(6);
 ----
 123141078.22829981
 
-# Concurrent readers share one range-capability probe for the path.
+# Concurrent readers share one range-capability probe for the path, including its single retry.
 query I
 SELECT count(*) - (SELECT count FROM range_requests_before)
 FROM duckdb_logs_parsed('HTTP')
 WHERE request.type='GET' AND request.headers['Range'] IS NOT NULL;
 ----
-1
+2
 
 # every logged request must carry a User-Agent that identifies duckdb
 query I

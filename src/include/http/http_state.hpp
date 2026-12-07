@@ -28,11 +28,10 @@ public:
 	class Guard {
 	public:
 		explicit Guard(RangeRequestState &state_p, bool enabled_p)
-		    : state(state_p), support(RangeRequestSupport::SUPPORTED), enabled(enabled_p), owns_probe(false) {
+		    : state(state_p), support(state_p.support.load()), enabled(enabled_p), owns_probe(false) {
 			if (!enabled) {
 				return;
 			}
-			support = state.support.load();
 			if (support == RangeRequestSupport::UNKNOWN) {
 				annotated_unique_lock<annotated_mutex> lock(state.state_mutex);
 				while (state.probing && state.support.load() == RangeRequestSupport::UNKNOWN) {
@@ -61,10 +60,11 @@ public:
 
 	public:
 		RangeRequestSupport Support() const {
-			return support;
+			// Another request for this file can have found out since this one started
+			return state.support.load();
 		}
 		void MarkSupported() {
-			if (enabled && support == RangeRequestSupport::UNKNOWN) {
+			if (support == RangeRequestSupport::UNKNOWN) {
 				state.ResolveProbe(RangeRequestSupport::SUPPORTED);
 				support = RangeRequestSupport::SUPPORTED;
 				owns_probe = false;
