@@ -171,10 +171,13 @@ CURLcode CURLSocketFilter::Perform() {
 	connect_errno = 0;
 	connect_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(connect_timeout_ms);
 	auto result = curl_easy_perform(curl);
-	// a connection curl reused is not checked, so a request may have been sent on it before the skipped one
+	// a connection curl reused is not checked, so a request may have been sent on it before the skipped one, in
+	// which case it must not be sent again
+	long request_size = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
 	curl_off_t uploaded = 0;
+	curl_easy_getinfo(curl, CURLINFO_REQUEST_SIZE, &request_size);
 	curl_easy_getinfo(curl, CURLINFO_SIZE_UPLOAD_T, &uploaded);
-	if (result != CURLE_OK && skipped > 0 && timed_out == 0 && !kept && uploaded == 0) {
+	if (result != CURLE_OK && skipped > 0 && timed_out == 0 && !kept && request_size == 0 && uploaded == 0) {
 		// Every address was skipped before anything was sent. A small segment size is better than no connection, so
 		// go on with the first address that connects.
 		kept = true;
