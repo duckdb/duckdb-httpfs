@@ -121,6 +121,7 @@ private:
 		FileOpener::TryGetCurrentSetting(opener, "unsafe_disable_etag_checks", result->unsafe_disable_etag_checks,
 		                                 info);
 		FileOpener::TryGetCurrentSetting(opener, "s3_version_id_pinning", result->s3_version_id_pinning, info);
+		FileOpener::TryGetCurrentSetting(opener, "http_min_tcp_mss", result->min_tcp_mss, info);
 		auto context = FileOpener::TryGetContext(opener);
 		Value external_cache_enabled;
 		if (context && context->IsClient() &&
