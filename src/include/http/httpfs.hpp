@@ -66,6 +66,7 @@ public:
 };
 
 class HTTPFileSystem;
+class HTTPRetryBudget;
 class S3FileSystem;
 
 class HTTPFileHandle : public FileHandle {
@@ -258,7 +259,8 @@ protected:
 	HTTPResultBase RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
 	                                  const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
-	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request);
+	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request,
+	                                  optional_ptr<HTTPRetryBudget> retry_budget = nullptr);
 
 	//! Read consistency validation and stale metadata invalidation
 	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,

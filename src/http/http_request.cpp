@@ -4,6 +4,8 @@
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/time.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/main/http/http_retry_budget.hpp"
 
 namespace duckdb {
 
@@ -111,10 +113,10 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 struct HTTPRangeRequestContext {
 public:
 	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string display_url_p, string range_expression_p,
-	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
+	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, RangeRequestState::Guard &range_request_p,
 	                        std::function<void(const HTTPResponse &)> validate_response_p)
 	    : handle(handle_p), display_url(std::move(display_url_p)), range_expression(std::move(range_expression_p)),
-	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), range_request(std::move(range_request_p)),
+	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), range_request(range_request_p),
 	      validate_response(std::move(validate_response_p)) {
 	}
 
@@ -148,15 +150,28 @@ public:
 		return true;
 	}
 
+	//! The same request is sent again: forget what the previous response said about the range
+	void BeginAttempt() {
+		attempt_range_ignored = false;
+	}
+	//! Whether the server answered this attempt's range with a different length, e.g. 200 and the full body
+	bool AttemptRangeIgnored() const {
+		return attempt_range_ignored;
+	}
+	idx_t ReceivedContentLength() const {
+		return received_content_length;
+	}
+
 	HTTPResultBase Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
 		HTTPResultBase result {std::move(response_p)};
 		auto &response = result.response;
-		if (response && response->HasRequestError()) {
+		// An earlier attempt had the range ignored: unless the last one succeeded, fall back
+		if (attempt_range_ignored || (any_attempt_range_ignored && !IsSuccessfulResponse(response))) {
+			range_request.MarkNotSupported();
+			result.range_not_supported = true;
 			return result;
 		}
-		if (range_request_not_supported) {
-			D_ASSERT(response);
-			result.range_not_supported = true;
+		if (response && response->HasRequestError()) {
 			return result;
 		}
 		ValidateReadLength(response);
@@ -177,8 +192,9 @@ private:
 			if (content_length == buffer_out_len) {
 				return true;
 			}
-			range_request_not_supported = true;
-			range_request.MarkNotSupported();
+			attempt_range_ignored = true;
+			any_attempt_range_ignored = true;
+			received_content_length = content_length;
 			return false;
 		} catch (const std::exception &) {
 			// A malformed Content-Length cannot be used to validate range support.
@@ -216,17 +232,21 @@ private:
 	const string range_expression;
 	data_ptr_t buffer_out;
 	const idx_t buffer_out_len;
-	RangeRequestState::Guard range_request;
+	RangeRequestState::Guard &range_request;
 	std::function<void(const HTTPResponse &)> validate_response;
 	idx_t out_offset = 0;
-	bool range_request_not_supported = false;
+	bool attempt_range_ignored = false;
+	//! Whether any attempt of this read had the range ignored
+	bool any_attempt_range_ignored = false;
+	idx_t received_content_length = 0;
 };
 
 HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
                                                   const HTTPHeaders &header_map, HTTPFSParams &http_params,
                                                   const HTTPReadConfig &read_config, idx_t file_offset,
                                                   data_ptr_t buffer_out, idx_t buffer_out_len,
-                                                  const HTTPSendCallback &send_request) {
+                                                  const HTTPSendCallback &send_request,
+                                                  optional_ptr<HTTPRetryBudget> retry_budget) {
 	auto range_expr = "bytes=" + to_string(file_offset) + "-" + to_string(file_offset + buffer_out_len - 1);
 	auto request_headers = header_map;
 	request_headers.Set("Range", range_expr);
@@ -240,9 +260,14 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 		return result;
 	}
 
-	const auto request_time = Timestamp::GetCurrentTimestamp();
-	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, buffer_out, buffer_out_len,
-	                                std::move(range_request), [&](const HTTPResponse &response) {
+	// Some servers (e.g. CDNs) ignore Range intermittently: retry before treating the file as not supporting it
+	HTTPRetryBudget local_retry_budget(http_params);
+	if (!retry_budget) {
+		retry_budget = local_retry_budget;
+	}
+	auto request_time = Timestamp::GetCurrentTimestamp();
+	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, buffer_out, buffer_out_len, range_request,
+	                                [&](const HTTPResponse &response) {
 		                                ValidateResponseVersion(hfh, target, read_config, response);
 		                                hfh.ApplyCachePolicy(response, request_time, Timestamp::GetCurrentTimestamp());
 	                                });
@@ -250,9 +275,25 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	    target.http_url, request_headers, http_params,
 	    [&](const HTTPResponse &response) { return context.HandleResponse(response); },
 	    [&](const_data_ptr_t data, idx_t data_length) { return context.HandleContent(data, data_length); });
-
 	get_request.try_request = true;
-	return context.Finalize(send_request(get_request), get_request);
+	get_request.retry_budget = retry_budget;
+	unique_ptr<HTTPResponse> response;
+	retry_budget->Run([&]() {
+		request_time = Timestamp::GetCurrentTimestamp();
+		context.BeginAttempt();
+		response = send_request(get_request);
+		if (!context.AttemptRangeIgnored()) {
+			return HTTPRetryDecision::Finish();
+		}
+		if (hfh.logger) {
+			DUCKDB_LOG_DEBUG(hfh.logger,
+			                 "HTTP range request %s for file '%s' returned %llu bytes instead of %llu (HTTP %d)",
+			                 range_expr, target.display_url, static_cast<uint64_t>(context.ReceivedContentLength()),
+			                 static_cast<uint64_t>(buffer_out_len), static_cast<int>(response->status));
+		}
+		return HTTPRetryDecision::Retry();
+	});
+	return context.Finalize(std::move(response), get_request);
 }
 
 HTTPRequestTarget HTTPFileSystem::ResolveRequestTarget(FileHandle &, const string &url) {
