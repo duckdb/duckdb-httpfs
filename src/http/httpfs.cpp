@@ -1,4 +1,5 @@
 #include "http/httpfs.hpp"
+#include "http/http_request_metrics.hpp"
 #include "s3/s3_provider.hpp"
 #include "s3/s3_request.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -44,6 +45,8 @@ HTTPUtil &HTTPFSUtil::GetHTTPUtil(optional_ptr<FileOpener> opener) {
 }
 
 void HTTPFSUtil::LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) {
+	// every attempt of every request ends here, whether or not the request is logged
+	HTTPRequestMetrics::RecordAttempt(request, response);
 	if (!request.params.logger || !request.params.logger->ShouldLog(HTTPLogType::NAME, HTTPLogType::LEVEL)) {
 		return;
 	}
@@ -64,6 +67,9 @@ bool HTTPFSUtil::ShouldRetry(const BaseRequest &request, const HTTPResponse &res
 
 void HTTPFSUtil::PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) {
 	HTTPUtil::PrepareAttempt(request, attempt, max_attempts);
+	if (attempt > 1) {
+		HTTPRequestMetrics::RecordRetry(request);
+	}
 	if (attempt <= 1 || !request.params.logger ||
 	    !request.params.logger->ShouldLog(HTTPFSInfoLogType::NAME, HTTPFSInfoLogType::LEVEL)) {
 		return;

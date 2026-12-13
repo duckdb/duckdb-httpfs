@@ -30,6 +30,24 @@ The resulting binary, that will also statically link and load the `httfps`, it's
 FROM read_blob('https://duckdb.org/');
 ```
 
+## Query profile metrics
+With profiling enabled, the extension adds these metrics to the profile of a query.
+
+| Metric | Counts |
+|---|---|
+| `httpfs.get_size.<bucket>` | GET requests by the bytes they received. The buckets are `0_le_4kib`, `1_le_16kib`, `2_le_64kib`, `3_le_256kib`, `4_le_1mib`, `5_le_4mib`, `6_le_16mib`, `7_le_64mib` and `8_gt_64mib`. |
+| `httpfs.get_time.<bucket>` | GET requests by the time they took. The buckets are `0_le_1ms`, `1_le_4ms`, `2_le_16ms`, `3_le_64ms`, `4_le_256ms`, `5_le_1s`, `6_le_4s` and `7_gt_4s`. |
+| `httpfs.retries` | Requests of any method that are sent again after an earlier attempt, also after an S3 region redirect or refreshed credentials. |
+
+Ranged reads, full downloads and the pages of an S3 listing are GET requests. A GET is counted when it completes with the status 200 or 206, once for each attempt. The time is that of the attempt, so it leaves out the wait between retries and includes reading the body.
+
+These cases are not counted.
+- HEAD, PUT, POST and DELETE requests, except in `httpfs.retries`.
+- A GET whose body is not read to the end because the extension stops it, as for a server that ignores the `Range` header. This is only seen when the response has a `Content-Length`.
+- Requests that are made outside a client context.
+
+A bucket without requests is missing from the profile. A file handle counts for the connection that opened it. A query that fails before it is planned writes no metrics. The bucket names start with a digit, so a JSON path quotes them, for example `$.httpfs.get_size."0_le_4kib"`. In a bucket name, `le` stands for "up to" and `gt` stands for "more than".
+
 ## Testing
 Some tests querying remote resources can be run already without further setup:
 ```
