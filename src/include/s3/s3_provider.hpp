@@ -10,6 +10,7 @@
 namespace duckdb {
 
 class CreateSecretFunction;
+class DatabaseInstance;
 struct DBConfig;
 class KeyValueSecret;
 class NormalizedS3Endpoint;
@@ -28,6 +29,10 @@ enum class S3CompatibilityProfile : uint8_t { S3, GCS, R2 };
 enum class S3UrlSchemeOrigin : uint8_t { BUILTIN, ALIAS };
 
 enum class S3AuthType : uint8_t { ANONYMOUS, SIGV4, BEARER };
+
+//! A secret's signing policy (the SIGN option): 'auto' signs when credentials resolve, 'never' keeps the whole
+//! scope anonymous, 'always' requires credentials and extends signing to plain http(s) urls inside the scope
+enum class S3SignPolicy : uint8_t { AUTO, NEVER, ALWAYS };
 
 enum class S3URLStyle : uint8_t { VIRTUAL_HOSTED, PATH };
 
@@ -54,6 +59,9 @@ struct S3ProviderMatch {
 };
 
 struct S3UrlScheme {
+	//! Whether the url is a plain http:// or https:// url. Such a url is an S3 url only when a secret with
+	//! SIGN 'always' covers it (S3SecretConfig::SignsHttpUrls); the request is then signed like any S3 request
+	static bool IsHttpUrl(const string &url);
 	static optional<S3ProviderMatch> TryMatch(const string &url);
 	static optional<S3ProviderMatch> TryMatch(const string &url, const vector<string> &scheme_alias_prefixes);
 	static S3ProviderMatch Match(const string &url);
@@ -71,8 +79,16 @@ struct S3SecretConfig {
 	static constexpr const char *GCS_SECRET_TYPE = "gcs";
 	static constexpr const char *AWS_SECRET_TYPE = "aws";
 
+	//! The secret's signing policy: SIGN 'auto' (default) | 'never' | 'always'. Only 'always' extends the secret to
+	//! plain http(s) urls inside its scope: a scope alone never attaches credentials to a host
+	static constexpr const char *SIGN = "sign";
+
 	static const array<const char *, 4> &SecretTypes();
 	static const array<const char *, 14> &CredentialMaterialKeys();
+	//! Parse a SIGN option value; throws naming the three accepted values
+	static S3SignPolicy ParseSignPolicy(const string &value);
+	//! Whether an S3-type secret with SIGN 'always' covers this http(s) url
+	static bool SignsHttpUrls(DatabaseInstance &db, const string &url);
 
 	static vector<string> DefaultSecretScope(const string &secret_type);
 	static void SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function);
