@@ -1,0 +1,28 @@
+name: Mirror
+
+# Ask fleet-mirror (tnoff/github-workflows) to push this repo to its GitLab copy
+# now, instead of at the next hourly sweep. Runs on pushes to main AND on tag
+# pushes, because a release tag is created after the merge that triggered the
+# branch run and would otherwise wait for the sweep. The sweep still runs and
+# still backstops this (new repos, dropped dispatches).
+#
+# The GitLab token lives on github-workflows only, so this job holds nothing but
+# the tnoff-ci App credentials the repo already has. It never fails a merge:
+# fail_on_error defaults to false.
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Mirror to GitLab
+    uses: tnoff/github-workflows/.github/workflows/mirror-dispatch.yml@e2026c6be1c7efd24bcfdc8fb83dcd0e5fa090a3  # mirror-dispatch-v1.0.0
+    secrets:
+      app_client_id: ${{ secrets.CI_APP_CLIENT_ID }}
+      app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}

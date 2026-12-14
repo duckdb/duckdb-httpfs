@@ -1,0 +1,71 @@
+name: Upstream watch
+
+# Two questions, asked weekly. Either answer failing the job pages Discord through notify-failure.yml,
+# which is how a scheduled check reaches a human.
+#
+#   1. Has duckdb/duckdb-httpfs's release branch moved past .fork-base? Then there are upstream
+#      commits to take (FORK.md, "Rebasing onto upstream"). The summary lists them and the files both
+#      sides changed, which is where conflicts will be.
+#   2. Is DuckDB's latest release newer than .duckdb-version? The extension loads only into the exact
+#      release it was built for, so a new DuckDB release means a rebuild (a patch release) or a new
+#      base branch (a new minor release).
+
+on:
+  schedule:
+    - cron: '23 6 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: Check upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: duckdb/duckdb-httpfs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare with upstream
+        run: |
+          set -euo pipefail
+          base=$(tr -d '[:space:]' < .fork-base)
+          ours=$(tr -d '[:space:]' < .duckdb-version)
+          branch=$(tr -d '[:space:]' < .fork-branch)
+          latest=$(gh api repos/duckdb/duckdb/releases/latest --jq .tag_name)
+          behind=$(gh api "repos/${UPSTREAM}/compare/${base}...${branch}" --jq .ahead_by)
+          {
+            echo "### Upstream watch"
+            echo "- fork based on \`${UPSTREAM}\` \`${branch}\` at \`${base:0:9}\`"
+            echo "- extension built for DuckDB \`${ours}\`; latest DuckDB release \`${latest}\`"
+            echo "- upstream \`${branch}\` is ${behind} commit(s) ahead of the base"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          fail=0
+          if [ "${behind}" -gt 0 ]; then
+            {
+              echo
+              echo "#### Upstream commits not taken"
+              gh api "repos/${UPSTREAM}/compare/${base}...${branch}" \
+                --jq '.commits[] | "- `\(.sha[0:7])` \(.commit.message | split("\n")[0])"' | head -40
+              echo
+              echo "#### Files changed on both sides (expect conflicts here)"
+              upstream_files=$(gh api --paginate "repos/${UPSTREAM}/compare/${base}...${branch}?per_page=100" --jq '.files[].filename' | sort -u)
+              our_files=$(gh api --paginate "repos/${UPSTREAM}/compare/${base}...${GITHUB_REPOSITORY_OWNER}:main?per_page=100" --jq '.files[].filename' | sort -u)
+              overlap=$(comm -12 <(printf '%s\n' "${upstream_files}") <(printf '%s\n' "${our_files}") || true)
+              if [ -n "${overlap}" ]; then printf '%s\n' "${overlap}" | head -40 | sed 's/^/- `/; s/$/`/'; else echo "- none"; fi
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::${UPSTREAM} ${branch} is ${behind} commit(s) ahead of .fork-base. See FORK.md ('Rebasing onto upstream')."
+            fail=1
+          fi
+          if [ "${latest}" != "${ours}" ]; then
+            echo "- **DuckDB ${latest} is out; this extension is built for ${ours}**" >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::DuckDB ${latest} is released but the extension is built for ${ours}. See FORK.md ('A new DuckDB release')."
+            fail=1
+          fi
+          exit "${fail}"

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """End-to-end tests of the oci:// filesystem against fake_oci_server.py (which verifies every signature).
 
-    python3 test/oci/run_oci_tests.py [path/to/duckdb]       (default: build/release/duckdb)
+    python3 test/oci/run_oci_tests.py [path/to/duckdb]                    the CLI built with httpfs (default: build/release/duckdb)
+    python3 test/oci/run_oci_tests.py --extension path/to/httpfs.duckdb_extension
+                                                                          the loadable extension, in the pip `duckdb`
+                                                                          it was built for (what the release ships)
 
-Needs the `cryptography` package, for the fake server and to generate a throwaway key. Exits non-zero on a failure.
+Needs the `cryptography` package, for the fake server and to generate a throwaway key; `--extension` also needs
+`duckdb` at the release the extension was built for. Exits non-zero on a failure.
 """
 import contextlib
 import gzip
@@ -27,7 +31,25 @@ def write_key(path, key):
                                        serialization.NoEncryption()))
 
 
-def build_fixtures(root, duckdb):
+class Engine:
+    """How a statement list is run: the CLI, or the pip duckdb with the extension loaded"""
+
+    def __init__(self, cli=None, extension=None):
+        self.cli, self.extension = cli, extension
+
+    def command(self, statements):
+        if self.extension:
+            return [sys.executable, str(HERE / 'run_sql.py'), self.extension, *statements]
+        command = [self.cli, '-csv', '-noheader']
+        for statement in statements:
+            command += ['-c', statement]
+        return command
+
+    def run(self, statements, env, cwd):
+        return subprocess.run(self.command(statements), capture_output=True, text=True, env=env, cwd=cwd)
+
+
+def build_fixtures(root, engine):
     bucket = root / 'bkt'
     (bucket / 'data').mkdir(parents=True)
     (bucket / 'data' / 'people.csv').write_text('id,name\n1,ada\n2,grace\n3,edsger\n', encoding='utf-8')
@@ -40,8 +62,11 @@ def build_fixtures(root, duckdb):
         with gzip.open(directory / f'logs_{value}.json.gz', 'wt', encoding='utf-8') as out:
             out.write(f'{{"v": {value}}}\n')
     # Big enough that DuckDB reads it with ranged requests, not one download
-    subprocess.run([duckdb, '-c', "COPY (SELECT range AS i, repeat('x', 40) AS s FROM range(300000)) TO '"
-                    f"{bucket / 'data' / 'numbers.parquet'}' (FORMAT parquet, ROW_GROUP_SIZE 20000)"], check=True)
+    copy = ("COPY (SELECT range AS i, repeat('x', 40) AS s FROM range(300000)) TO '"
+            f"{bucket / 'data' / 'numbers.parquet'}' (FORMAT parquet, ROW_GROUP_SIZE 20000)")
+    result = engine.run([copy], dict(os.environ), root)
+    if result.returncode != 0:
+        sys.exit(f'could not write the parquet fixture: {result.stderr}')
 
 
 class Case:
@@ -50,7 +75,11 @@ class Case:
 
 
 def main():
-    duckdb = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'build' / 'release' / 'duckdb')
+    args = sys.argv[1:]
+    if args[:1] == ['--extension']:
+        engine = Engine(extension=os.path.abspath(args[1]))
+    else:
+        engine = Engine(cli=os.path.abspath(args[0] if args else ROOT / 'build' / 'release' / 'duckdb'))
     failures = []
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
         tmp = pathlib.Path(tmp)
@@ -60,7 +89,7 @@ def main():
         (tmp / 'key.pub.pem').write_bytes(key.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         (tmp / 'token').write_text(TOKEN + '\n', encoding='utf-8')
-        build_fixtures(tmp / 'objects', duckdb)
+        build_fixtures(tmp / 'objects', engine)
 
         log = tmp / 'requests.log'
         server = subprocess.Popen(
@@ -131,12 +160,9 @@ region=us-test-1
                  expect_error='no profile [NOPE]'),
         ]
         for case in cases:
-            command = [duckdb, '-csv', '-noheader']
-            for statement in case.statements:
-                command += ['-c', statement]
             env = dict(os.environ)
             env.update(case.env or {})
-            result = subprocess.run(command, capture_output=True, text=True, env=env, cwd=tmp)
+            result = engine.run(case.statements, env, tmp)
             output = result.stdout.strip().splitlines()
             problem = None
             if case.expect_error:

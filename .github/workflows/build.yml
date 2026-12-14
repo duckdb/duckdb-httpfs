@@ -1,0 +1,85 @@
+name: Build
+
+# Reusable: builds the oci:// extension for each target in `targets` and tests the loadable
+# .duckdb_extension in the pip `duckdb` it was built for, which is how users load it. Called by ci.yml (one
+# target, on pull requests) and release.yml (both). The build is the one this fork's FORK.md documents, run
+# here exactly as it is run locally: upstream's vcpkg + Makefile, with OVERRIDE_GIT_DESCRIBE set so the
+# extension is stamped with the release it was built for (a shallow checkout would stamp it a dev build,
+# which a released DuckDB refuses to load).
+#
+# Upstream's own pipeline (duckdb/extension-ci-tools build.yml) is not used: it builds every platform in
+# DuckDB's container images and is referenced at @main, and this fork ships two Linux builds from pinned actions.
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: 'JSON array of {"arch": "linux_amd64", "runner": "ubuntu-24.04"}'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # A cold build is about an hour on a 4-core runner; ccache and vcpkg's binary cache make later ones short.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache zip unzip curl pkg-config perl
+
+      - name: Restore compiler and vcpkg caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.ccache
+            ~/.cache/vcpkg/archives
+          key: build-${{ matrix.arch }}-${{ hashFiles('.duckdb-version', 'vcpkg.json') }}-${{ github.run_id }}
+          restore-keys: |
+            build-${{ matrix.arch }}-${{ hashFiles('.duckdb-version', 'vcpkg.json') }}-
+            build-${{ matrix.arch }}-
+
+      - name: Build
+        env:
+          GEN: ninja
+        run: |
+          make setup-vcpkg
+          OVERRIDE_GIT_DESCRIBE="$(cat .duckdb-version)" \
+            VCPKG_TOOLCHAIN_PATH="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            make release
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+
+      # The pip duckdb at exactly the release the extension was built for, loading the .duckdb_extension.
+      - name: Test the loadable extension
+        run: |
+          python3 -m pip install "duckdb==$(cut -c2- .duckdb-version)" cryptography
+          python3 test/oci/run_oci_tests.py --extension build/release/extension/httpfs/httpfs.duckdb_extension
+
+      - name: Stage the artifact
+        run: |
+          mkdir dist
+          cp build/release/extension/httpfs/httpfs.duckdb_extension \
+            "dist/httpfs-$(cat .duckdb-version)-${{ matrix.arch }}.duckdb_extension"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: extension-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 14

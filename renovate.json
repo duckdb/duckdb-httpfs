@@ -1,0 +1,9 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Only the workflow pins. The C++ and the vcpkg/DuckDB submodules are deliberately NOT managed: this fork is upstream's v2.0 release branch plus the oci:// filesystem, and bumping them here would turn it into something upstream never released (their changes arrive with the rebase that upstream-watch asks for). github-actions covers the SHA-pinned third-party actions in our workflows; custom.regex is the fleet preset's tracker for the tnoff/github-workflows reusable-workflow pins. Nothing automerges: the release workflow builds what ships.",
+  "extends": [
+    "github>tnoff/github-workflows//renovate/default-github",
+    "github>tnoff/github-workflows//renovate/no-automerge"
+  ],
+  "enabledManagers": ["github-actions", "custom.regex"]
+}

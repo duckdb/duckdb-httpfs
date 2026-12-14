@@ -1,0 +1,39 @@
+# Backstage catalog descriptor. Discovered automatically -- the portal's GitHub
+# provider reads catalog-info.yaml from the default branch of every repo the
+# tnoff-backstage App can see. github.com/project-slug is derived by the portal
+# from the location this file was fetched from.
+#
+# No techdocs-ref: there is no mkdocs.yml here, OCI.md and FORK.md are the documentation (as for
+# terraform-provider-github), so the fork needs no TechDocs publish identity in tnoff/terraform.
+#
+# Fork-only file: upstream (duckdb/duckdb-httpfs) has no such file, so adding it cannot
+# conflict when upstream is rebased onto.
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: duckdb-httpfs
+  description: >-
+    Fork of DuckDB's httpfs extension that adds an oci:// filesystem for Oracle Object Storage's
+    native API, signed with the operator's own ~/.oci/config profile (API key or session token), so
+    no S3 customer secret key is needed. Built for one exact DuckDB release (see .duckdb-version)
+    and published as unsigned loadable extensions for linux_amd64 and linux_arm64 on this repo's
+    releases. Used by docker-apps' scripts/archive_query.py to query the telemetry archive.
+  tags:
+    - duckdb
+    - cpp
+    - oci
+    - fork
+  links:
+    - url: https://github.com/duckdb/duckdb-httpfs
+      title: Upstream extension
+    - url: https://github.com/tnoff/docker-apps/issues/2050
+      title: Why it exists (the telemetry archive)
+spec:
+  type: library
+  owner: group:default/admin
+  lifecycle: production
+  dependsOn:
+    # ci.yml (trufflehog, check-workflow-contracts), scheduled.yml (renovate, branch-cleanup),
+    # mirror.yml (mirror-dispatch) and notify-failure.yml (discord-notify) call tnoff/github-workflows
+    # reusable workflows at a pinned SHA.
+    - component:default/github-workflows

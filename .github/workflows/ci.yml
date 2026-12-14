@@ -1,0 +1,55 @@
+name: CI
+
+# Pull-request checks for the fork. `CI result` is the one required status check (see tnoff/terraform
+# infra/repos.tf). Smaller than upstream's CI on purpose: upstream's pipeline builds every platform
+# for DuckDB's distribution and its integration tests need MinIO; the extension here is tested by
+# test/oci/ against a fake OCI server that verifies request signatures. See FORK.md.
+
+on:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # One target, linux_amd64: the arm64 build is made on release, where the time is spent once.
+  build:
+    name: Build and test
+    uses: ./.github/workflows/build.yml
+    with:
+      targets: '[{"arch": "linux_amd64", "runner": "ubuntu-24.04"}]'
+
+  contracts:
+    name: Workflow contracts
+    uses: tnoff/github-workflows/.github/workflows/check-workflow-contracts.yml@adea087c43d56fd13d5b1abf2d5f2ba3e695784d  # check-workflow-contracts-v1.0.0
+
+  secrets:
+    name: Scan for secrets
+    uses: tnoff/github-workflows/.github/workflows/trufflehog.yml@b56606873ed2a7885779f3106a6beaeda4a30e28  # trufflehog-v1.0.3
+
+  # The stable name for the ruleset to require; see the playball and terraform-provider-github forks.
+  result:
+    name: CI result
+    if: always()
+    needs: [build, contracts, secrets]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Summarise
+        run: |
+          echo "build:     ${{ needs.build.result }}"
+          echo "contracts: ${{ needs.contracts.result }}"
+          echo "secrets:   ${{ needs.secrets.result }}"
+      - name: Fail if any job failed
+        if: >-
+          needs.build.result == 'failure' || needs.build.result == 'cancelled' ||
+          needs.contracts.result == 'failure' || needs.contracts.result == 'cancelled' ||
+          needs.secrets.result == 'failure' || needs.secrets.result == 'cancelled'
+        run: |
+          echo "::error::One or more CI jobs did not pass."
+          exit 1

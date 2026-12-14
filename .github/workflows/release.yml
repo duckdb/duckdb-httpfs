@@ -1,0 +1,80 @@
+name: Release
+
+# A pushed tag `v<DuckDB release>+oci.<n>` (for example v2.0.1+oci.1) builds the extension for linux_amd64 and
+# linux_arm64 and publishes both to a GitHub release with a SHA256SUMS file and a build-provenance attestation.
+# The tag must carry the DuckDB release in .duckdb-version: the extension only loads into exactly that release.
+#
+# workflow_dispatch builds and tests both targets and uploads them as workflow artifacts without publishing, so the
+# pipeline can be exercised without cutting a tag.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches the DuckDB release
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(tr -d '[:space:]' < .duckdb-version)
+          if ! [[ "${TAG}" =~ ^${version//./\\.}\+oci\.[0-9]+$ ]]; then
+            echo "::error::Tag '${TAG}' must be '${version}+oci.<n>' to match .duckdb-version (${version})"
+            exit 1
+          fi
+
+  build:
+    name: Build
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      targets: '[{"arch": "linux_amd64", "runner": "ubuntu-24.04"}, {"arch": "linux_arm64", "runner": "ubuntu-24.04-arm"}]'
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: extension-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum ./*.duckdb_extension | sed 's|\./||' > SHA256SUMS && cat SHA256SUMS
+
+      - name: Attest artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-checksums: ./dist/SHA256SUMS
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --notes \
+            "httpfs with the \`oci://\` filesystem, built for DuckDB ${TAG%%+*}. Unsigned: load it with \`allow_unsigned_extensions\`. Verify with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`. See OCI.md and FORK.md."

@@ -1,0 +1,32 @@
+name: Scheduled
+
+# Weekly Renovate run and stale-branch cleanup. Fork-only file: upstream has no scheduled workflow of this name.
+#
+# The cron is this repo's slot from infra/repos.tf in tnoff/terraform
+# (md5("duckdb-httpfs") -> minute/hour/day-of-week), so the fleet does not stampede.
+
+on:
+  schedule:
+    - cron: '39 15 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  renovate:
+    name: Renovate
+    uses: tnoff/github-workflows/.github/workflows/renovate.yml@7e08d473b47ec1055b5cbfd39d841acd8112ec1c  # renovate-v1.1.11
+    secrets:
+      app_client_id: ${{ secrets.CI_APP_CLIENT_ID }}
+      app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+
+  branch-cleanup:
+    name: Branch cleanup
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: tnoff/github-workflows/.github/workflows/branch-cleanup.yml@adea087c43d56fd13d5b1abf2d5f2ba3e695784d  # branch-cleanup-v1.0.0
+    with:
+      age_days: 30
+      dry_run: true
