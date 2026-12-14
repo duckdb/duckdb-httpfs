@@ -6,6 +6,7 @@ endif()
 add_library(httpfs_library OBJECT ${HTTPFS_SOURCES})
 add_subdirectory(http)
 add_subdirectory(s3)
+add_subdirectory(oci)
 
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:httpfs_library>

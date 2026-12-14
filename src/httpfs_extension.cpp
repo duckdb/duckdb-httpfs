@@ -6,6 +6,8 @@
 #include "s3/s3_settings.hpp"
 #include "s3/s3fs.hpp"
 #include "hffs.hpp"
+#include "oci/ocifs.hpp"
+#include "oci/oci_secret.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #ifdef OVERRIDE_ENCRYPTION_UTILS
 #include "crypto.hpp"
@@ -20,6 +22,7 @@ struct HTTPFSExtensionLoader {
 		auto &fs = instance.GetFileSystem();
 		fs.RegisterSubSystem(make_uniq<HTTPFileSystem>());
 		fs.RegisterSubSystem(make_uniq<HuggingFaceFileSystem>());
+		fs.RegisterSubSystem(make_uniq<OCIFileSystem>());
 		fs.RegisterSubSystem(make_uniq<S3FileSystem>(BufferManager::GetBufferManager(instance)));
 	}
 
@@ -34,6 +37,7 @@ struct HTTPFSExtensionLoader {
 	static void RegisterSecrets(ExtensionLoader &loader) {
 		CreateS3SecretFunctions::Register(loader);
 		CreateBearerTokenFunctions::Register(loader);
+		CreateOCISecretFunctions::Register(loader);
 	}
 
 	static void ConfigureEncryption(DBConfig &config) {
