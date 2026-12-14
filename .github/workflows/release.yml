@@ -78,3 +78,97 @@ jobs:
         run: |
           gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --notes \
             "httpfs with the \`oci://\` filesystem, built for DuckDB ${TAG%%+*}. Each asset is gzipped: unpack it to a file named exactly \`httpfs.duckdb_extension\` (DuckDB takes the entry point from the file name), then load it with \`allow_unsigned_extensions\`. Verify with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`. See FORK.md."
+
+  # Copies the same files into the public duckdb_extensions bucket, laid out as a DuckDB custom extension repository
+  # (<duckdb version>/<platform>/httpfs.duckdb_extension.gz), so users can INSTALL from it with no GitHub in the
+  # path. After the GitHub release, so a bucket problem never blocks the release. It runs in the `release`
+  # environment: the environment's OIDC `sub` is what the OCI trust rule (tnoff/terraform
+  # oci/extension-publishers.tf) maps to a service user that may create and overwrite objects in that one bucket and
+  # delete nothing. The token exchange is the one of tnoff/github-workflows techdocs-publish-oidc.yml.
+  publish-bucket:
+    name: Publish to the extension bucket
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OCI_NAMESPACE: tnoff
+      OCI_REGION: us-sanjose-1
+      BUCKET: duckdb_extensions
+      OCI_CLI_VERSION: 3.95.1
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: extension-*
+          merge-multiple: true
+          path: dist
+
+      - name: Exchange the GitHub OIDC token for an OCI session token
+        env:
+          DOMAIN_URL: ${{ vars.OIDC_EXCHANGE_DOMAIN_URL }}
+          CLIENT_ID: ${{ vars.OIDC_EXCHANGE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.OIDC_EXCHANGE_CLIENT_SECRET }}
+          TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+        run: |
+          set -euo pipefail
+          jwt=$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r .value)
+          echo "::add-mask::${jwt}"
+
+          install -d -m 700 "${HOME}/.oci"
+          key="${HOME}/.oci/oidc_key.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${key}" 2>/dev/null
+          chmod 600 "${key}"
+          # The exchange wants the public key as the base64 of the DER on one line (the PEM is rejected).
+          der_b64=$(openssl rsa -in "${key}" -pubout -outform DER 2>/dev/null | base64 -w0)
+          fingerprint=$(openssl rsa -in "${key}" -pubout -outform DER 2>/dev/null \
+            | openssl md5 -c | sed 's/^.*= //')
+
+          body=$(mktemp)
+          code=$(curl -sS -o "${body}" -w '%{http_code}' \
+            -X POST "${DOMAIN_URL}/oauth2/v1/token" \
+            -u "${CLIENT_ID}:${CLIENT_SECRET}" \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode 'requested_token_type=urn:oci:token-type:oci-upst' \
+            --data-urlencode 'subject_token_type=jwt' \
+            --data-urlencode "subject_token=${jwt}" \
+            --data-urlencode "public_key=${der_b64}")
+          if [ "${code}" != "200" ]; then
+            # An error body carries no secrets (a 200 body is the token and is never printed).
+            echo "::error::OCI token exchange failed: HTTP ${code}"
+            cat "${body}"; echo
+            exit 1
+          fi
+          token=$(jq -r .token "${body}")
+          rm -f "${body}"
+          echo "::add-mask::${token}"
+          printf '%s' "${token}" > "${HOME}/.oci/oidc_token"
+          chmod 600 "${HOME}/.oci/oidc_token"
+          {
+            echo "[oidc]"
+            echo "tenancy=${TENANCY_OCID}"
+            echo "region=us-ashburn-1"
+            echo "fingerprint=${fingerprint}"
+            echo "key_file=${key}"
+            echo "security_token_file=${HOME}/.oci/oidc_token"
+          } > "${HOME}/.oci/config"
+          chmod 600 "${HOME}/.oci/config"
+
+      - name: Upload
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet "oci-cli==${OCI_CLI_VERSION}"
+          duckdb_version="${TAG%%+*}"
+          for file in dist/httpfs-"${duckdb_version}"-*.duckdb_extension.gz; do
+            platform="${file##*"${duckdb_version}"-}"
+            platform="${platform%.duckdb_extension.gz}"
+            object="${duckdb_version}/${platform}/httpfs.duckdb_extension.gz"
+            echo "${file} -> ${object}"
+            oci --auth security_token --profile oidc os object put \
+              --namespace-name "${OCI_NAMESPACE}" --bucket-name "${BUCKET}" --region "${OCI_REGION}" \
+              --name "${object}" --file "${file}" --content-type application/gzip --force
+          done

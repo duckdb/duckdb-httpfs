@@ -48,7 +48,7 @@ registration in `httpfs_extension.cpp`, so merging upstream stays cheap.
 
 ## Building the extension
 
-Or skip the build: each release has the extension for linux_amd64 and linux_arm64 as a gzip (FORK.md, "Using a release"; unpack it to a file named `httpfs.duckdb_extension`).
+Or skip the build: `SET custom_extension_repository` to the public bucket and `FORCE INSTALL httpfs` (FORK.md, "Installing from the bucket"), or take it from a release: each release has the extension for linux_amd64 and linux_arm64 as a gzip (FORK.md, "Using a release"; unpack it to a file named `httpfs.duckdb_extension`).
 
 The extension is built against one DuckDB release and refuses to load into any other, so build the one you run
 (`main` is upstream's `v2.0-cyanoptera` release branch plus this filesystem, DuckDB 2.0.1; see FORK.md). You need cmake, ninja, a C++ compiler,

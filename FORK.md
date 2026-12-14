@@ -31,7 +31,8 @@ querying the telemetry archive (tnoff/docker-apps#2050) with `scripts/archive_qu
   ccache and vcpkg's binary cache make later ones much shorter.
 - **Release** (`release.yml`): pushing a tag `v<DuckDB release>+oci.<n>` builds linux_amd64 and linux_arm64 and publishes
   them to a GitHub release with `SHA256SUMS` and a build-provenance attestation. The tag is checked against
-  `.duckdb-version`. A manual run builds and tests both targets and uploads them as workflow artifacts without publishing.
+  `.duckdb-version`. It then copies the same files into the public `duckdb_extensions` bucket (below). A manual run
+  builds and tests both targets and uploads them as workflow artifacts without publishing.
 - **Upstream watch** (`upstream-watch.yml`, weekly): fails, and so pings Discord through `notify-failure.yml`, if
   upstream's release branch has commits past `.fork-base`, or if DuckDB's latest release is newer than `.duckdb-version`.
   The summary lists the upstream commits and the files both sides changed, which is where conflicts will be.
@@ -49,6 +50,23 @@ checked on the downloaded `.gz`:
 gh attestation verify httpfs-v2.0.1-linux_amd64.duckdb_extension.gz --repo tnoff/duckdb-httpfs
 sha256sum -c SHA256SUMS --ignore-missing
 ```
+
+## Installing from the bucket (no GitHub)
+
+The release job also publishes to a public Oracle bucket laid out as a DuckDB custom extension repository
+(`<DuckDB release>/<platform>/httpfs.duckdb_extension.gz`), which DuckDB downloads, unpacks and names correctly itself:
+
+```python
+import duckdb
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("SET custom_extension_repository = 'https://objectstorage.us-sanjose-1.oraclecloud.com/n/tnoff/b/duckdb_extensions/o'")
+con.execute("FORCE INSTALL httpfs")   # FORCE: replaces the stock httpfs; installs into ~/.duckdb/extensions/<release>/<platform>/
+con.execute("LOAD httpfs")
+```
+
+The bucket is defined in tnoff/terraform (`duckdb_extensions` in `oci/oci.tf`, the writer in
+`oci/extension-publishers.tf`). Only this repo's `release` environment can write to it, with create and overwrite and no
+delete. The files carry no checksum or attestation of their own: verify against the GitHub release when it matters.
 
 ## Using a release
 
