@@ -46,6 +46,32 @@ The code is in `src/oci/` (`oci_auth.cpp` signing and profiles, `ocifs.cpp` the 
 the secret). It follows `hffs.cpp` (the `hf://` filesystem), and stays out of the existing files except for
 registration in `httpfs_extension.cpp`, so merging upstream stays cheap.
 
+## Building the extension
+
+The extension is built against one DuckDB release and refuses to load into any other, so build the one you run
+(branch `oci-v2.0` is on upstream's `v2.0-cyanoptera` line, DuckDB 2.0.1). You need cmake, ninja, a C++ compiler,
+and curl/zip/unzip/tar/perl/pkg-config for vcpkg (which builds OpenSSL and curl).
+
+```bash
+git clone --recurse-submodules --branch oci-v2.0 https://github.com/tnoff/duckdb-httpfs && cd duckdb-httpfs
+git -C duckdb fetch --depth 1 origin tag v2.0.1          # so the build knows its release
+make setup-vcpkg
+OVERRIDE_GIT_DESCRIBE=v2.0.1 VCPKG_TOOLCHAIN_PATH=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake GEN=ninja make release
+# -> build/release/extension/httpfs/httpfs.duckdb_extension  (and build/release/duckdb, with it built in)
+```
+
+`OVERRIDE_GIT_DESCRIBE` must be exactly the release tag. Without it a shallow checkout stamps the build as a
+dev version and a released DuckDB refuses it ("built specifically for DuckDB version ..."); with the full
+`git describe` string (`v2.0.1-0-g8d78114e90`) it refuses it for the same reason. The first build takes
+about half an hour on 12 cores, later ones a few minutes.
+
+Load it in Python, where an unsigned extension has to be allowed:
+
+```python
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD '/path/to/httpfs.duckdb_extension'")
+```
+
 ## Tests
 
 ```
