@@ -42,20 +42,32 @@ querying the telemetry archive (tnoff/docker-apps#2050) with `scripts/archive_qu
 
 ## Verifying a release
 
-The extensions are unsigned (DuckDB signs only its own), so load them with `allow_unsigned_extensions`. Provenance:
+The extensions are unsigned (DuckDB signs only its own), so load them with `allow_unsigned_extensions`. Provenance,
+checked on the downloaded `.gz`:
 
 ```bash
-gh attestation verify httpfs-v2.0.1-linux_amd64.duckdb_extension --repo tnoff/duckdb-httpfs
+gh attestation verify httpfs-v2.0.1-linux_amd64.duckdb_extension.gz --repo tnoff/duckdb-httpfs
+sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ## Using a release
 
-```python
-con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-con.execute("LOAD '/path/to/httpfs-v2.0.1-linux_amd64.duckdb_extension'")
+Each asset is a gzip, `httpfs-<DuckDB release>-<platform>.duckdb_extension.gz`. **Unpack it to a file named exactly
+`httpfs.duckdb_extension`**: DuckDB takes a loadable extension's entry point from the file name (everything before the
+first dot), so keeping the release-and-platform name makes the load fail with "did not contain the expected entrypoint
+function 'httpfs-v2_duckdb_cpp_init'".
+
+```bash
+mkdir -p ~/.cache/duckdb-httpfs/v2.0.1
+gunzip -c httpfs-v2.0.1-linux_amd64.duckdb_extension.gz > ~/.cache/duckdb-httpfs/v2.0.1/httpfs.duckdb_extension
+pip install duckdb==2.0.1          # the release in the file name; a different DuckDB refuses the extension
 ```
 
-with `pip install duckdb==2.0.1`, the release in the file name. A different DuckDB refuses it.
+```python
+import os
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD '" + os.path.expanduser("~/.cache/duckdb-httpfs/v2.0.1/httpfs.duckdb_extension") + "'")
+```
 
 ## Rebasing onto upstream
 

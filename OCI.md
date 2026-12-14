@@ -48,12 +48,14 @@ registration in `httpfs_extension.cpp`, so merging upstream stays cheap.
 
 ## Building the extension
 
+Or skip the build: each release has the extension for linux_amd64 and linux_arm64 as a gzip (FORK.md, "Using a release"; unpack it to a file named `httpfs.duckdb_extension`).
+
 The extension is built against one DuckDB release and refuses to load into any other, so build the one you run
-(branch `oci-v2.0` is on upstream's `v2.0-cyanoptera` line, DuckDB 2.0.1). You need cmake, ninja, a C++ compiler,
+(`main` is upstream's `v2.0-cyanoptera` release branch plus this filesystem, DuckDB 2.0.1; see FORK.md). You need cmake, ninja, a C++ compiler,
 and curl/zip/unzip/tar/perl/pkg-config for vcpkg (which builds OpenSSL and curl).
 
 ```bash
-git clone --recurse-submodules --branch oci-v2.0 https://github.com/tnoff/duckdb-httpfs && cd duckdb-httpfs
+git clone --recurse-submodules https://github.com/tnoff/duckdb-httpfs && cd duckdb-httpfs
 git -C duckdb fetch --depth 1 origin tag v2.0.1          # so the build knows its release
 make setup-vcpkg
 OVERRIDE_GIT_DESCRIBE=v2.0.1 VCPKG_TOOLCHAIN_PATH=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake GEN=ninja make release

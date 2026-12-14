@@ -66,17 +66,24 @@ jobs:
         with:
           python-version: '3.13'
 
-      # The pip duckdb at exactly the release the extension was built for, loading the .duckdb_extension.
-      - name: Test the loadable extension
-        run: |
-          python3 -m pip install "duckdb==$(cut -c2- .duckdb-version)" cryptography
-          python3 test/oci/run_oci_tests.py --extension build/release/extension/httpfs/httpfs.duckdb_extension
-
+      # What ships is the gzip, named for its release and platform, as DuckDB's own distribution does. DuckDB
+      # takes a loadable extension's entry point from its FILE NAME (everything before the first dot), so a
+      # file called httpfs-v2.0.1-linux_amd64.duckdb_extension cannot be loaded: it must be unpacked to a file
+      # named httpfs.duckdb_extension.
       - name: Stage the artifact
         run: |
           mkdir dist
-          cp build/release/extension/httpfs/httpfs.duckdb_extension \
-            "dist/httpfs-$(cat .duckdb-version)-${{ matrix.arch }}.duckdb_extension"
+          gzip -9 -c build/release/extension/httpfs/httpfs.duckdb_extension \
+            > "dist/httpfs-$(cat .duckdb-version)-${{ matrix.arch }}.duckdb_extension.gz"
+
+      # Test the shipped bytes the way a user gets them: unpacked from the .gz, in the pip duckdb at exactly the
+      # release the extension was built for. Testing build/release/... instead would miss a bad name or a bad gzip.
+      - name: Test the staged artifact
+        run: |
+          python3 -m pip install "duckdb==$(cut -c2- .duckdb-version)" cryptography
+          mkdir unpacked
+          gunzip -c dist/*.duckdb_extension.gz > unpacked/httpfs.duckdb_extension
+          python3 test/oci/run_oci_tests.py --extension unpacked/httpfs.duckdb_extension
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
