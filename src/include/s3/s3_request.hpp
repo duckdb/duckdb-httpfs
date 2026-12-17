@@ -14,6 +14,7 @@ namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 class HTTPRetryBudget;
+class HTTPRetryDecision;
 class S3FileHandle;
 
 struct S3RefreshableHTTPParams {
@@ -128,8 +129,7 @@ struct S3RequestContext {
 	}
 };
 
-struct S3RequestResult {
-	unique_ptr<HTTPResponse> response;
+struct S3RequestResult : public HTTPResultBase {
 	S3RequestContext context;
 };
 
@@ -160,13 +160,13 @@ public:
 	S3AuthParams auth_params;
 	unique_ptr<HTTPParams> http_params;
 	CapturedHTTPRequestSnapshot captured;
-	string http_url;
-	string display_url;
+	HTTPRequestTarget target;
 	HTTPHeaders headers;
 
 private:
 	//! Borrowed from the executor for this operation, including all reconstructed requests.
 	HTTPRetryBudget &retry_budget;
+	optional_ptr<ClientContext> interrupt_context;
 };
 
 struct S3RequestUtil {
@@ -181,8 +181,6 @@ struct S3RequestUtil {
 	static string GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len);
 	static bool IsRequestTimeout(const HTTPResponse &response);
 	static bool IsRetryableReceivedResponse(const HTTPResponse &response);
-	//! Whether a raised request error carries a throttling status, matching core's throttled retry admission.
-	static bool IsThrottledError(const ErrorData &error);
 
 	static string ParseError(const string &error);
 	static HTTPException GetError(const S3AuthParams &s3_auth_params, const HTTPResponse &response,
@@ -193,7 +191,7 @@ struct S3RequestUtil {
 
 struct S3RequestExecutor {
 	//! Callbacks run synchronously and must not retain request data.
-	using RequestCallback = std::function<unique_ptr<HTTPResponse>(S3RequestData &)>;
+	using RequestCallback = std::function<HTTPResultBase(S3RequestData &)>;
 	using RegionRedirectCallback = std::function<void(const S3RequestData &, const string &, const string &)>;
 	using ReceivedResponseCallback =
 	    std::function<S3ReceivedResponseAction(const S3RequestData &, const HTTPResponse &)>;
@@ -221,6 +219,9 @@ private:
 	using RefreshCallback = std::function<bool(const S3RequestData &)>;
 	using SetRegionCallback = std::function<void(const S3RequestData &, const string &)>;
 
+	static HTTPRetryDecision ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+	                                         const FreshConnectionCallback &fresh_connection,
+	                                         const ReceivedResponseCallback &response_callback);
 	static S3RequestResult Run(EncryptionUtil &encryption_util, HTTPRequestSession &session, const S3RequestSpec &spec,
 	                           const RequestCallback &request, const RefreshCallback &refresh_auth_params,
 	                           const SetRegionCallback &set_region, const FreshConnectionCallback &fresh_connection,

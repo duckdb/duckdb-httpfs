@@ -416,11 +416,11 @@ TEST_CASE("S3 URL policy preserves the configured HTTP redirect setting", "[http
 				REQUIRE_FALSE(StringUtil::Contains(error.RawMessage(), MIGRATION_HINT));
 				REQUIRE(error.ExtraInfo().at("status_code") == "307");
 				REQUIRE(error.ExtraInfo().at("response_body") == redirect.body);
-				S3RequestContext context {request.operation, request.captured, request.display_url};
+				S3RequestContext context {request.operation, request.captured, request.target.display_url};
 				auto context_error = ErrorData(S3RequestUtil::GetRequestError(context, redirect));
 				REQUIRE(context_error.RawMessage() == error.RawMessage());
 				called = true;
-				return make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+				return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::OK_200)};
 			});
 			REQUIRE(called);
 			REQUIRE(snapshot->Params().follow_location == follow_location);

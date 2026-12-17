@@ -943,14 +943,14 @@ TEST_CASE("Named S3 files retain metadata through credential refresh and region 
 					    headers.InsertIfAbsent("Range", "bytes=0-1023");
 					    headers.InsertIfAbsent("If-Match", etag);
 					    GetRequestInfo request(
-					        request_data.http_url, headers, *request_data.http_params,
+					        request_data.target.http_url, headers, *request_data.http_params,
 					        [](const HTTPResponse &) { return true; },
 					        [&](const_data_ptr_t data, idx_t size) {
 						        buffer.append(const_char_ptr_cast(data), size);
 						        return true;
 					        });
 					    request.try_request = true;
-					    return S3RequestExecutor::SendSessionRequest(*session, request_data, request);
+					    return HTTPResultBase {S3RequestExecutor::SendSessionRequest(*session, request_data, request)};
 				    });
 				REQUIRE(result.response->status == HTTPStatusCode::PartialContent_206);
 				REQUIRE(buffer == bytes.substr(0, 1024));

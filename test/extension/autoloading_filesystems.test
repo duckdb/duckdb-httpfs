@@ -44,4 +44,4 @@ SET s3_endpoint='false_endpoint';
 statement error
 SELECT * FROM 's3://some-bucket/a-file.csv'
 ----
-Could not establish connection error for HTTP HEAD to 'https://some-bucket.false_endpoint/a-file.csv'
+<REGEX>:.*transport failure.*(Could not establish connection|resolve host).*HTTP HEAD to 'https://some-bucket.false_endpoint/a-file.csv'.*

@@ -556,8 +556,8 @@ TEST_CASE("HTTP HEAD removes Range but preserves other repeated headers", "[http
 	headers.Append("range", "bytes=2-3");
 	headers.Append("X-Repeated", "first");
 	headers.Append("x-repeated", "second");
-	auto response = handle->file_system.Cast<HTTPFileSystem>().HeadRequest(*handle, url, std::move(headers));
-	REQUIRE(response->Success());
+	auto result = handle->file_system.Cast<HTTPFileSystem>().HeadRequest(*handle, url, std::move(headers));
+	REQUIRE(result.response->Success());
 	auto observations = server.Observations();
 	REQUIRE_FALSE(observations.empty());
 	REQUIRE(observations.back().method == "HEAD");

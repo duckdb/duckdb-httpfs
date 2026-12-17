@@ -1,0 +1,40 @@
+# name: test/sql/httpfs/head_transport_error.test
+# description: Exhausted S3 HEAD transport failures retain their path without triggering a GET
+# group: [httpfs]
+
+require httpfs
+
+set ignore_error_messages
+
+statement ok
+SET httpfs_client_implementation='curl';
+
+statement ok
+SET http_retries=2;
+
+statement ok
+SET http_retry_wait_ms=0;
+
+statement ok
+SET http_timeout=1;
+
+statement ok
+CREATE SECRET transport_error (TYPE S3, KEY_ID 'test-key', SECRET 'test-secret', REGION 'us-east-1', ENDPOINT '127.0.0.1:1', URL_STYLE 'path', USE_SSL false);
+
+statement ok
+SET s3_enable_deprecated_url_parameters=true;
+
+statement ok
+CALL enable_logging('HTTP');
+
+statement error
+SELECT * FROM read_blob('s3://transport-errors/head.bin?s3_secret_access_key=private-parameter');
+----
+<REGEX>:.*IO Error: transport failure: .* error for HTTP HEAD to 's3://transport-errors/head.bin'.*
+
+query TI
+SELECT request.type, count(*) FROM duckdb_logs_parsed('HTTP')
+WHERE request.url LIKE 'http://127.0.0.1:1/transport-errors/head.bin%'
+GROUP BY request.type;
+----
+HEAD	3

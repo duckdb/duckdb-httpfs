@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
@@ -8,11 +9,15 @@
 #include "s3/s3fs.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
+
+#include <atomic>
 
 namespace duckdb {
 
@@ -1117,6 +1122,14 @@ static void RunExhaustedListRetryTest(const string &client_implementation, int s
 	REQUIRE(result);
 	REQUIRE(result->HasError());
 	REQUIRE(StringUtil::Contains(result->GetError(), to_string(status)));
+	auto &error = result->GetErrorObject();
+	const string error_code = status == 503 ? "SlowDown" : "RequestTimeout";
+	INFO(error.RawMessage());
+	CHECK(error.Type() == ExceptionType::HTTP);
+	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error listing 's3://refresh-bucket/'"));
+	CHECK(StringUtil::Contains(error.RawMessage(), error_code));
+	CHECK(error.ExtraInfo().at("status_code") == to_string(status));
+	CHECK(StringUtil::Contains(error.ExtraInfo().at("response_body"), "<Code>" + error_code + "</Code>"));
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
@@ -1181,6 +1194,29 @@ static void RunGeneric400ListTest(const string &client_implementation) {
 }
 
 } // namespace
+
+TEST_CASE("S3 exhausted HEAD status failures do not gain a GET fallback", "[httpfs][s3][retry][head]") {
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::HEAD;
+	config.auth.stale_status = 500;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, "curl", false, false);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	REQUIRE_THROWS_MATCHES(fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ), std::exception,
+	                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("500")));
+	con.Rollback();
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 3);
+	for (const auto &observation : observations) {
+		CHECK(observation.method == "HEAD");
+		CHECK(observation.status == 500);
+	}
+}
 
 TEST_CASE("HTTPFS retries transient S3 RequestTimeout across request types", "[httpfs][s3][upload]") {
 	SECTION("httplib") {
@@ -1509,7 +1545,8 @@ static void RunParallelGlobAdaptsToThrottlingTest(const string &client_implement
 	REQUIRE(StringUtil::Contains(shrinks[1], "from 8 to 4"));
 }
 
-static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_implementation) {
+static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_implementation,
+                                                       idx_t list_concurrency = 16) {
 	auto config = MakeTreeListConfig();
 	config.failures.transient_503_list_prefix = "tree/d05/";
 	// Two retries plus core's five extra throttle retries: eight attempts exhaust one request's budget.
@@ -1518,13 +1555,20 @@ static void RunParallelGlobReissuesThrottledPrefixTest(const string &client_impl
 
 	DuckDB db(nullptr);
 	Connection con(db);
-	ConfigureParallelGlobTest(db, con, server, client_implementation, 1);
+	ConfigureParallelGlobTest(db, con, server, client_implementation, 1, list_concurrency);
 
 	auto result = con.Query("SELECT count(*) FROM glob('s3://refresh-bucket/tree/*/*.bin')");
 	REQUIRE(result);
 	auto observations = server.Observations();
 	INFO((result->HasError() ? result->GetError() : string()));
 	INFO(MockS3DescribeObservations(observations));
+	if (list_concurrency == 1) {
+		REQUIRE(result->HasError());
+		CHECK(StringUtil::Contains(result->GetError(), "503"));
+		CHECK(GetPrefixListObservations(observations, "tree/d05/").size() == 8);
+		CHECK(CountShrinkWarnings(con) == 0);
+		return;
+	}
 	REQUIRE_FALSE(result->HasError());
 	REQUIRE(result->Collection().GetValue(0, 0).GetValue<idx_t>() == TREE_DIRECTORIES * TREE_FILES_PER_DIRECTORY);
 
@@ -1654,6 +1698,95 @@ TEST_CASE("S3 parallel glob re-issues a throttled prefix listing before failing"
 			RunParallelGlobReissuesThrottledPrefixTest(client);
 		}
 	}
+	SECTION("curl serial listings do not reissue") {
+		RunParallelGlobReissuesThrottledPrefixTest("curl", 1);
+	}
+}
+
+TEST_CASE("S3 parallel glob does not reissue thrown throttling errors", "[httpfs][s3][retry]") {
+	class ThrowingListHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit ThrowingListHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (StringUtil::Contains(request.url, "d05") && prefix_attempts.fetch_add(1) == 0) {
+				HTTPResponse response(HTTPStatusCode::ServiceUnavailable_503);
+				throw HTTPException(response, "injected listing failure");
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		std::atomic<idx_t> prefix_attempts {0};
+	};
+
+	MockS3Server server(MakeTreeListConfig());
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureParallelGlobTest(db, con, server, "curl", 1);
+	auto provider = make_shared_ptr<ThrowingListHTTPUtil>(*db.instance);
+	db.instance->config.SetHTTPUtil(provider);
+
+	con.BeginTransaction();
+	auto files = FileSystem::GetFileSystem(*con.context).GlobFileList("s3://refresh-bucket/tree/*/*.bin");
+	REQUIRE_THROWS_WITH(files->GetAllFiles(), Catch::Contains("injected listing failure"));
+	CHECK(provider->prefix_attempts.load() == 1);
+	CHECK(GetPrefixListObservations(server.Observations(), "tree/d05/").empty());
+
+	// A later expansion can retry the failed prefix.
+	REQUIRE(files->GetAllFiles().size() == TREE_DIRECTORIES * TREE_FILES_PER_DIRECTORY);
+	CHECK(provider->prefix_attempts.load() == 2);
+	con.Rollback();
+	CHECK(CountShrinkWarnings(con) == 0);
+}
+
+TEST_CASE("S3 parallel glob preserves serialized request errors without reissuing", "[httpfs][s3][retry]") {
+	class FailingListHTTPUtil : public HTTPFSCurlUtil {
+	public:
+		explicit FailingListHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
+		}
+
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+			if (StringUtil::Contains(request.url, "d05")) {
+				// Inject a final outcome, bypassing core's transport retries.
+				prefix_attempts++;
+				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
+				response->request_error = request_error;
+				return response;
+			}
+			return HTTPFSCurlUtil::SendRequest(request, client);
+		}
+
+		string request_error;
+		std::atomic<idx_t> prefix_attempts {0};
+	};
+
+	const auto type = ExceptionType::HTTP;
+	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, type,
+	                         "injected listing failure");
+	const ErrorData expected(original);
+	MockS3Server server(MakeTreeListConfig());
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureParallelGlobTest(db, con, server, "curl", 1);
+	auto provider = make_shared_ptr<FailingListHTTPUtil>(*db.instance);
+	provider->request_error = original.what();
+	db.instance->config.SetHTTPUtil(provider);
+
+	con.BeginTransaction();
+	auto files = FileSystem::GetFileSystem(*con.context).GlobFileList("s3://refresh-bucket/tree/*/*.bin");
+	auto list = [&]() {
+		try {
+			files->GetAllFiles();
+		} catch (const std::exception &ex) {
+			CHECK(ErrorData(ex).ExtraInfo() == expected.ExtraInfo());
+			throw;
+		}
+	};
+	REQUIRE_THROWS_MATCHES(list(), std::exception, ExceptionMatches(type, Catch::Equals("injected listing failure")));
+	CHECK(provider->prefix_attempts.load() == 1);
+	con.Rollback();
+	CHECK(CountShrinkWarnings(con) == 0);
 }
 
 TEST_CASE("S3 parallel glob lists a failed prefix again when it is read again", "[httpfs][s3][retry]") {

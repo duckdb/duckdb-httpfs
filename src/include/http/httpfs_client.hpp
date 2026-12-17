@@ -109,10 +109,14 @@ public:
 	void LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) override;
 	//! S3's 400 RequestTimeout is retryable; core only knows the generic statuses.
 	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override;
+	//! Log each retried attempt of a request at the HTTPFS info log level.
+	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;
 
 	static HTTPUtil &GetHTTPUtil(optional_ptr<FileOpener> opener);
 	static const char *GetRequestMethod(RequestType request_type);
+	//! Preserve serialized exceptions and report plain request errors as IO errors.
+	static void ThrowIfRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url);
 	static HTTPException GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
 	                                        const string &operation, const string &display_url,
 	                                        const string &details = "");

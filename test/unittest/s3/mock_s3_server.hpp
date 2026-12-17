@@ -64,6 +64,8 @@ struct MockS3AuthConfig {
 	string stale_authorization;
 	int stale_status = 403;
 	string stale_error_code = "AccessDenied";
+	//! Extra headers on rejected credentials, including repeated fields
+	vector<pair<string, string>> response_headers;
 	string required_region;
 	MockS3RegionRedirectForm region_redirect_form = MockS3RegionRedirectForm::HEADER;
 	MockS3RefreshTarget refresh_target = MockS3RefreshTarget::HEAD;
@@ -196,6 +198,8 @@ struct MockS3RangeConfig {
 };
 
 struct MockS3FullGetConfig {
+	//! Replace these response headers on full GETs
+	vector<pair<string, string>> response_headers;
 	//! Send successful responses with chunked transfer encoding and no Content-Length
 	bool chunked = false;
 	//! Hold the response body until ReleaseFullGet is called
