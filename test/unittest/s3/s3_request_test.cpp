@@ -2141,6 +2141,39 @@ TEST_CASE("S3 configured headers are validated before request authentication", "
 	}
 }
 
+TEST_CASE("S3 coordinator observes cancellation on a throttling document but still permits abort",
+          "[httpfs][s3][cancellation]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPFSUtil http;
+	HTTPFSParams params(http);
+	params.retries = 1;
+	auto config = TestAuthConfig();
+	config.credentials.region = "us-east-1";
+	auto snapshot = make_shared_ptr<S3RequestSnapshot>(params, ResolveTestAuth(config), OpenFileInfo("s3://bucket/key"),
+	                                                   con.context, false);
+	HTTPRequestSession session(snapshot);
+	::AESStateSSLFactory encryption_util;
+	S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, {}, "", "", ""};
+	idx_t attempts = 0;
+	auto request = [&](S3RequestData &) {
+		attempts++;
+		con.Interrupt();
+		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+		response->body = "<Error><Code>SlowDown</Code></Error>";
+		return HTTPResultBase {std::move(response)};
+	};
+	REQUIRE_THROWS_MATCHES(S3RequestExecutor::RunSession(encryption_util, session, spec, request), std::exception,
+	                       ExceptionMatches(ExceptionType::INTERRUPT, Catch::Matchers::Contains("")));
+	CHECK(attempts == 1);
+
+	spec.operation = S3RequestOperation::ABORT_MULTIPART_UPLOAD;
+	auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, [](S3RequestData &) {
+		return HTTPResultBase {make_uniq<HTTPResponse>(HTTPStatusCode::NoContent_204)};
+	});
+	CHECK(result.response->Success());
+}
+
 TEST_CASE("S3 rejects configured header conflicts before request dispatch", "[httpfs][s3][headers][request-session]") {
 	HTTPFSUtil http_util;
 	HTTPFSParams http_params(http_util);

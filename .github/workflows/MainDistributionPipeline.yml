@@ -33,6 +33,7 @@ jobs:
     needs:
       - prepare
     with:
+      duckdb_repository: jdctinuiti/duckdb
       groups: |
         main:
           config: extension_config.cmake

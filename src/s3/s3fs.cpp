@@ -252,7 +252,7 @@ void S3FileHandle::Initialize(const OpenFileInfo &file, optional_ptr<FileOpener>
 		auto captured = request_session->Capture();
 		auto &snapshot = captured.snapshot->Cast<S3RequestSnapshot>();
 		weak_ptr<ClientContext> weak_context;
-		if (context && refresh_enabled) {
+		if (context) {
 			weak_context = context->shared_from_this();
 		}
 		auto replacement = snapshot.Copy();
