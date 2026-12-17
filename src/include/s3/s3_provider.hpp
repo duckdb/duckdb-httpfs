@@ -59,8 +59,9 @@ struct S3ProviderMatch {
 };
 
 struct S3UrlScheme {
-	//! Whether the url is a plain http:// or https:// url. Such a url is an S3 url only when a secret with
-	//! SIGN 'always' covers it (S3SecretConfig::SignsHttpUrls); the request is then signed like any S3 request
+	//! Whether the url is a plain http:// or https:// url. Such a url is an S3 url only when the secret the auth
+	//! reader's precedence selects for it says SIGN 'always' (S3SecretConfig::SignsHttpUrls); the request is then
+	//! routed to the provider of the selected secret's type and signed like any S3 request
 	static bool IsHttpUrl(const string &url);
 	static optional<S3ProviderMatch> TryMatch(const string &url);
 	static optional<S3ProviderMatch> TryMatch(const string &url, const vector<string> &scheme_alias_prefixes);
@@ -87,7 +88,7 @@ struct S3SecretConfig {
 	static const array<const char *, 14> &CredentialMaterialKeys();
 	//! Parse a SIGN option value; throws naming the three accepted values
 	static S3SignPolicy ParseSignPolicy(const string &value);
-	//! Whether an S3-type secret with SIGN 'always' covers this http(s) url
+	//! Whether the secret the auth reader's precedence selects for this http(s) url says SIGN 'always'
 	static bool SignsHttpUrls(DatabaseInstance &db, const string &url);
 
 	static vector<string> DefaultSecretScope(const string &secret_type);

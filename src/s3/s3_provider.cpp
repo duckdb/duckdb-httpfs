@@ -1,5 +1,3 @@
-#include "duckdb/catalog/catalog_transaction.hpp"
-#include "duckdb/main/secret/secret_manager.hpp"
 #include "s3/s3_provider.hpp"
 
 #include "s3/s3_auth.hpp"
@@ -333,24 +331,12 @@ bool S3SecretConfig::SignsHttpUrls(DatabaseInstance &db, const string &url) {
 	if (!S3UrlScheme::IsHttpUrl(url)) {
 		return false;
 	}
-	auto &secret_manager = SecretManager::Get(db);
-	auto transaction = CatalogTransaction::GetSystemTransaction(db);
-	for (auto secret_type : SecretTypes()) {
-		auto match = secret_manager.LookupSecret(transaction, url, secret_type);
-		if (!match.HasMatch()) {
-			continue;
-		}
-		auto &secret = match.GetSecret();
-		if (secret.GetType() != secret_type) {
-			continue;
-		}
-		Value sign;
-		if (dynamic_cast<const KeyValueSecret &>(secret).TryGetValue(SIGN, sign) && !sign.IsNull() &&
-		    StringUtil::CIEquals(sign.ToString(), "always")) {
-			return true;
-		}
-	}
-	return false;
+	// the same lookup the auth reader makes: the first secret type with any match for the url owns it, so the
+	// policy is read from the secret the auth path will select, never from a lower-precedence type
+	auto types = SecretTypes();
+	S3NamedSecretReader reader(db, types.data(), types.size(), url);
+	string sign;
+	return reader.TryGetSecretKey(SIGN, sign) && StringUtil::CIEquals(sign, "always");
 }
 
 void S3SecretConfig::SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function) {
