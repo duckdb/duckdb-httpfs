@@ -80,6 +80,12 @@ public:
 public:
 	//! Two-phase construction allows subclasses to customize setup
 	virtual void Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener);
+	enum class ExclusiveCreateCheck : uint8_t { MISSING, EXISTS };
+	//! Opening with FILE_FLAGS_EXCLUSIVE_CREATE: instead of Initialize, whether the file exists now (throws if that
+	//! cannot be checked)
+	virtual ExclusiveCreateCheck InitializeExclusiveCreate(const OpenFileInfo &file, optional_ptr<FileOpener> opener);
+	//! The path as error messages show it (without credentials in the URL)
+	virtual string GetDisplayPath() const;
 	const HTTPReadConfig &GetReadConfig() const;
 	const HTTPObjectVersion &GetObjectVersion() const;
 
@@ -201,6 +207,8 @@ public:
 	virtual HTTPException GetHTTPError(const HTTPRequestResult &result, RequestType request_type);
 	//! Report a response the caller has already rejected.
 	[[noreturn]] void ThrowRequestError(const HTTPRequestResult &result, RequestType request_type);
+	//! The error when the HEAD of an exclusive create answers neither 200 nor 404
+	virtual HTTPException GetExclusiveCreateCheckError(const HTTPRequestResult &result);
 
 	//! HTTP request overrides
 	virtual HTTPRequestResult HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);

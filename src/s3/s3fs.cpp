@@ -36,7 +36,11 @@ S3FileHandle::S3FileHandle(BaseFileSystem &fs, const OpenFileInfo &file, FileOpe
     : HTTPFileHandle(fs, file, flags, std::move(request_session_p),
                      file.extended_info ? auth_params_p.GetProvider().ReadObjectVersion(*file.extended_info)
                                         : HTTPObjectVersion()),
-      requested_version(S3Url::Parse(file.path, auth_params_p).GetObjectVersion()) {
+      requested_version(S3Url::Parse(file.path, auth_params_p).GetObjectVersion()),
+      // On GCS an exclusive create is checked at open only and published without a condition (see
+      // InitializeExclusiveCreate)
+      unconditional_exclusive_create(flags.OpenForWriting() && flags.ExclusiveCreate() &&
+                                     !auth_params_p.GetProvider().SupportsConditionalCreate()) {
 	if (flags.OpenForWriting() && requested_version.IsSet()) {
 		throw NotImplementedException("%s is only supported for reading",
 		                              S3Provider::GetVersionParameterName(requested_version.GetType()));
@@ -59,7 +63,8 @@ S3FileHandle::S3FileHandle(BaseFileSystem &fs, const OpenFileInfo &file, FileOpe
 		}
 	}
 	if (flags.OpenForWriting()) {
-		upload_session = make_uniq<S3UploadSession>(fs.Cast<S3FileSystem>(), request_session, file.path, upload_config);
+		upload_session = make_uniq<S3UploadSession>(fs.Cast<S3FileSystem>(), request_session, file.path, upload_config,
+		                                            flags.ExclusiveCreate() && !unconditional_exclusive_create);
 	}
 }
 
@@ -93,6 +98,31 @@ HTTPObjectVersion S3FileHandle::ReadObjectVersion(const HTTPHeaders &headers) co
 		return {};
 	}
 	return version;
+}
+
+string S3FileHandle::GetDisplayPath() const {
+	auto captured = request_session->Capture();
+	return S3Url::GetDisplayUrl(path, captured.snapshot->Cast<S3RequestSnapshot>().auth_params);
+}
+
+HTTPException S3FileSystem::GetExclusiveCreateCheckError(const HTTPRequestResult &result) {
+	auto &response = *result.response;
+	if (response.status != HTTPStatusCode::Forbidden_403) {
+		return HTTPFileSystem::GetExclusiveCreateCheckError(result);
+	}
+	// A 403 does not tell whether the file exists: AWS answers it for a missing key when the credentials may not list
+	// the bucket, and for any key when they may not read it
+	auto &provider = result.captured.snapshot->Cast<S3RequestSnapshot>().auth_params.GetProvider();
+	string permissions;
+	if (!provider.SupportsConditionalCreate()) {
+		permissions = ": on GCS, storage.objects.get";
+	} else if (provider.GetCompatibilityProfile() == S3CompatibilityProfile::S3) {
+		permissions = ": on AWS S3, s3:GetObject, and s3:ListBucket for a missing key to answer 404";
+	}
+	return HTTPException(response,
+	                     "Unable to open URL \"%s\" for exclusive create: checking whether it exists answered HTTP "
+	                     "403. An exclusive create needs read access to the file%s",
+	                     result.display_url, permissions);
 }
 
 string S3FileSystem::GetVersionTag(FileHandle &handle) {
@@ -245,7 +275,7 @@ HTTPMetadataCacheEntry S3FileHandle::GetCacheEntry() const {
 	return result;
 }
 
-void S3FileHandle::Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener) {
+void S3FileHandle::PrepareRequestSession(optional_ptr<FileOpener> opener) {
 	auto context = Context::TryGetClientContext(FileOpener::TryGetContext(opener));
 	auto refresh_enabled = S3RequestExecutor::CredentialRefreshEnabled(opener);
 	{
@@ -260,7 +290,27 @@ void S3FileHandle::Initialize(const OpenFileInfo &file, optional_ptr<FileOpener>
 		replacement->credential_refresh_enabled = refresh_enabled;
 		request_session->TryPublish(captured.snapshot, std::move(replacement));
 	}
+}
+
+void S3FileHandle::Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener) {
+	PrepareRequestSession(opener);
 	HTTPFileHandle::Initialize(file, opener);
+}
+
+// On S3 and R2 this check is the early answer: the publish is conditional too (If-None-Match), so a writer that
+// creates the object after the check makes this one fail at Close. On GCS it is the only check.
+HTTPFileHandle::ExclusiveCreateCheck S3FileHandle::InitializeExclusiveCreate(const OpenFileInfo &file,
+                                                                             optional_ptr<FileOpener> opener) {
+	PrepareRequestSession(opener);
+	auto result = HTTPFileHandle::InitializeExclusiveCreate(file, opener);
+	if (result == ExclusiveCreateCheck::MISSING && unconditional_exclusive_create && logger) {
+		DUCKDB_LOG_WARNING(logger,
+		                   "Exclusive create of \"%s\" on GCS: the file did not exist when opened, but it will be "
+		                   "written without a condition, so an object that another writer creates in the meantime is "
+		                   "overwritten",
+		                   GetDisplayPath());
+	}
+	return result;
 }
 
 bool S3FileSystem::CanHandleFile(const string &fpath) {
