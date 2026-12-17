@@ -153,6 +153,20 @@ S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const s
 		config.sign = S3SecretConfig::ParseSignPolicy(sign_value);
 		config.sign_secret_name = secret_reader.GetSecretName();
 	}
+	if (S3UrlScheme::IsHttpUrl(file_path)) {
+		// the router claims an http(s) url when its best path match says SIGN 'always'; the reader here can select
+		// a different secret (one the file names), whose policy must agree before the url is signed
+		if (config.sign != S3SignPolicy::ALWAYS) {
+			throw InvalidInputException("'%s' was routed to S3 by a secret with SIGN 'always', but the secret "
+			                            "selected for it ('%s') sets SIGN '%s'",
+			                            file_path, secret_reader.GetSecretName(),
+			                            sign_value.empty() ? "auto" : sign_value);
+		}
+		// the provider comes from the selected secret's type; the url keeps its scheme for transport
+		auto scheme = StringUtil::Lower(file_path.substr(0, file_path.find("://") + 3));
+		config.route = {S3SecretConfig::ProviderTypeOf(secret_reader.GetSecretType()), std::move(scheme),
+		                S3UrlSchemeOrigin::HTTP};
+	}
 	secret_reader.TryGetSecretKeyOrSetting("region", "s3_region", credentials.region);
 	if (config.sign != S3SignPolicy::NEVER) {
 		// under SIGN 'never' the scope is anonymous: no credential is looked up, neither in the secret nor in the

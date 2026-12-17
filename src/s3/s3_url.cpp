@@ -50,6 +50,11 @@ unordered_map<string, string> S3Url::ParseQueryParameters(const string &url_quer
 }
 
 string S3Url::GetCopySourcePath(string source, const S3AuthParams &params) {
+	auto &route = params.GetProvider().GetRoute();
+	if (route.origin == S3UrlSchemeOrigin::HTTP) {
+		// the route's prefix is only a scheme here, so prepending it cannot rebuild the source as an openable url
+		throw PermissionException("Cannot check S3 copy source for a plain http(s) url a secret signs");
+	}
 	StringUtil::Trim(source);
 	if (source.find('#') != string::npos) {
 		throw PermissionException("Cannot check S3 copy source, '#' in an object key must be URL-encoded");

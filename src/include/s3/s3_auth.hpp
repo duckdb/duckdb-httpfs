@@ -125,6 +125,10 @@ public:
 	string GetSecretName() const {
 		return secret ? secret->GetName().GetIdentifierName() : string();
 	}
+
+	string GetSecretType() const {
+		return secret ? secret->GetType().GetIdentifierName() : string();
+	}
 };
 
 class S3KeyValueReader {
@@ -154,6 +158,11 @@ public:
 	//! The name of the secret the path matched; empty when no secret matched
 	string GetSecretName() const {
 		return reader.GetSecretName();
+	}
+
+	//! The type of the secret the path matched; empty when no secret matched
+	string GetSecretType() const {
+		return reader.GetSecretType();
 	}
 
 	template <class TYPE>

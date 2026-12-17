@@ -26,7 +26,9 @@ enum class S3ProviderType : uint8_t { S3, GCS, R2 };
 
 enum class S3CompatibilityProfile : uint8_t { S3, GCS, R2 };
 
-enum class S3UrlSchemeOrigin : uint8_t { BUILTIN, ALIAS };
+//! Where a url's route came from: a built-in scheme, an s3_url_scheme_aliases entry, or a plain http(s) url a
+//! secret with SIGN 'always' claims (the url keeps its scheme; the provider comes from the secret's type)
+enum class S3UrlSchemeOrigin : uint8_t { BUILTIN, ALIAS, HTTP };
 
 enum class S3AuthType : uint8_t { ANONYMOUS, SIGV4, BEARER };
 
@@ -90,6 +92,8 @@ struct S3SecretConfig {
 	static S3SignPolicy ParseSignPolicy(const string &value);
 	//! Whether the secret the auth reader's precedence selects for this http(s) url says SIGN 'always'
 	static bool SignsHttpUrls(DatabaseInstance &db, const string &url);
+	//! The provider a secret type authenticates for: s3 and aws sign as S3, r2 as R2, gcs as GCS
+	static S3ProviderType ProviderTypeOf(const string &secret_type);
 
 	static vector<string> DefaultSecretScope(const string &secret_type);
 	static void SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function);

@@ -339,6 +339,16 @@ bool S3SecretConfig::SignsHttpUrls(DatabaseInstance &db, const string &url) {
 	return reader.TryGetSecretKey(SIGN, sign) && StringUtil::CIEquals(sign, "always");
 }
 
+S3ProviderType S3SecretConfig::ProviderTypeOf(const string &secret_type) {
+	if (StringUtil::CIEquals(secret_type, R2_SECRET_TYPE)) {
+		return S3ProviderType::R2;
+	}
+	if (StringUtil::CIEquals(secret_type, GCS_SECRET_TYPE)) {
+		return S3ProviderType::GCS;
+	}
+	return S3ProviderType::S3;
+}
+
 void S3SecretConfig::SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function) {
 	if (secret_type != AWS_SECRET_TYPE) {
 		function.named_parameters[SIGN] = LogicalType::VARCHAR;
