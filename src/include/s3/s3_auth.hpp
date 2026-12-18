@@ -89,6 +89,10 @@ struct S3AuthConfig {
 
 	//! Authentication
 	S3AuthCredentials credentials;
+	//! The matched secret's signing policy; 'never' keeps the scope anonymous, 'always' requires credentials
+	S3SignPolicy sign = S3SignPolicy::AUTO;
+	//! The name of the secret the policy came from, for error messages
+	string sign_secret_name;
 
 	//! Endpoint and URL behavior
 	string endpoint;
@@ -109,6 +113,22 @@ struct S3AuthConfig {
 
 	//! Request headers
 	S3AuthRequestOptions request_options;
+};
+
+//! Exposes the name of the secret the core reader matched, for error messages
+class S3NamedSecretReader : public KeyValueSecretReader {
+public:
+	using KeyValueSecretReader::KeyValueSecretReader;
+	explicit S3NamedSecretReader(const KeyValueSecretReader &reader) : KeyValueSecretReader(reader) {
+	}
+
+	string GetSecretName() const {
+		return secret ? secret->GetName().GetIdentifierName() : string();
+	}
+
+	string GetSecretType() const {
+		return secret ? secret->GetType().GetIdentifierName() : string();
+	}
 };
 
 class S3KeyValueReader {
@@ -135,6 +155,16 @@ public:
 		return reader.TryGetSecretKey(secret_key, value_out);
 	}
 
+	//! The name of the secret the path matched; empty when no secret matched
+	string GetSecretName() const {
+		return reader.GetSecretName();
+	}
+
+	//! The type of the secret the path matched; empty when no secret matched
+	string GetSecretType() const {
+		return reader.GetSecretType();
+	}
+
 	template <class TYPE>
 	SettingLookupResult TryGetSecretKeysOrSetting(const Identifier &secret_key, const Identifier &legacy_secret_key,
 	                                              const Identifier &setting_name, TYPE &result) {
@@ -155,7 +185,7 @@ public:
 
 private:
 	bool use_env_variables_for_secret_settings;
-	KeyValueSecretReader reader;
+	S3NamedSecretReader reader;
 };
 
 class S3AuthParams {
@@ -175,6 +205,9 @@ public:
 	const S3AuthRefreshIdentity &GetRefreshIdentity() const {
 		return refresh_identity;
 	}
+	S3SignPolicy GetSignPolicy() const {
+		return sign_policy;
+	}
 	S3AuthParams WithRegion(string region) const;
 	bool operator==(const S3AuthParams &other) const;
 
@@ -187,6 +220,7 @@ private:
 	S3AuthURLParams url;
 	S3AuthRequestOptions request_options;
 	S3AuthRefreshIdentity refresh_identity;
+	S3SignPolicy sign_policy = S3SignPolicy::AUTO;
 };
 
 struct S3AuthResolveOptions {
