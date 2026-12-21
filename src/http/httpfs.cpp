@@ -126,7 +126,7 @@ private:
 		auto signing_types = S3SecretConfig::HttpSigningSecretTypes();
 		try {
 			S3NamedSecretReader probe(*opener, info, signing_types.data(), signing_types.size());
-			if (probe.GetSecretType().empty()) {
+			if (probe.GetSecretType().empty() || !probe.HasHostedHttpScopeFor(info->file.path)) {
 				return;
 			}
 		} catch (InvalidConfigurationException &) {

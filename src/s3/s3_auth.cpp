@@ -103,6 +103,19 @@ void S3AuthResolveOptions::ApplyTo(S3AuthConfig &config) const {
 	}
 }
 
+bool S3NamedSecretReader::HasHostedHttpScopeFor(const string &url) const {
+	if (!secret) {
+		return false;
+	}
+	for (const auto &entry : secret->GetScope()) {
+		if (StringUtil::CIStartsWith(url, entry) && S3UrlScheme::IsHttpUrl(entry) &&
+		    !S3UrlScheme::HttpUrlHost(entry).empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 S3AuthParams S3AuthResolver::Resolve(optional_ptr<FileOpener> opener, FileOpenerInfo &info) {
 	// Capture the database policy before looking up per-path configuration.
 	return Resolve(opener, info, S3AuthResolveOptions::ForOperation(opener));

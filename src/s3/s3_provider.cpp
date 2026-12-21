@@ -262,6 +262,15 @@ bool S3UrlScheme::IsHttpUrl(const string &url) {
 	return StringUtil::CIStartsWith(url, "http://") || StringUtil::CIStartsWith(url, "https://");
 }
 
+string S3UrlScheme::HttpUrlHost(const string &url) {
+	if (!IsHttpUrl(url)) {
+		return string();
+	}
+	auto host_start = url.find("://") + 3;
+	auto host_end = url.find_first_of("/?#", host_start);
+	return url.substr(host_start, host_end == string::npos ? string::npos : host_end - host_start);
+}
+
 optional<S3ProviderMatch> S3UrlScheme::TryMatch(const string &url) {
 	auto lower_url = StringUtil::Lower(url);
 	for (const auto &provider_match : ProviderMatches()) {
@@ -326,6 +335,25 @@ vector<string> S3SecretConfig::DefaultSecretScope(const string &secret_type) {
 		return {""};
 	}
 	throw InternalException("Unknown secret type found in httpfs extension: '%s'", secret_type);
+}
+
+void S3SecretConfig::ValidateScope(const string &secret_type, const vector<string> &scope) {
+	bool signing_type = false;
+	for (const auto type : HttpSigningSecretTypes()) {
+		signing_type |= StringUtil::CIEquals(secret_type, type);
+	}
+	if (!signing_type) {
+		return;
+	}
+	for (const auto &entry : scope) {
+		if (S3UrlScheme::IsHttpUrl(entry) && S3UrlScheme::HttpUrlHost(entry).empty()) {
+			throw InvalidInputException(
+			    "Invalid SCOPE '%s' for a secret of type %s: an http(s) scope must name a host, as in "
+			    "'https://my-bucket.s3.eu-central-1.amazonaws.com' or 'https://my-host.com/my-prefix'. A scope "
+			    "without one would sign every http(s) url with this secret's credentials",
+			    entry, secret_type);
+		}
+	}
 }
 
 void S3SecretConfig::SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function) {

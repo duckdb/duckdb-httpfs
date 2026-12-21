@@ -125,6 +125,10 @@ public:
 	string GetSecretType() const {
 		return secret ? secret->GetType().GetIdentifierName() : string();
 	}
+	//! Whether the matched secret covers the url through an http(s) scope entry that names a host. A hostless entry
+	//! ("https://") is refused at CREATE SECRET by this extension; a secret another provider or an older build
+	//! created with one must not opt every http(s) url into signing either
+	bool HasHostedHttpScopeFor(const string &url) const;
 };
 
 class S3KeyValueReader {

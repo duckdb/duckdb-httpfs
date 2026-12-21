@@ -59,6 +59,9 @@ struct S3UrlScheme {
 	//! Whether the url is a plain http:// or https:// url. Such a url is signed as an S3 request only when an
 	//! s3-type secret's scope covers it (see S3SecretConfig::HttpSigningSecretTypes)
 	static bool IsHttpUrl(const string &url);
+	//! The host of a plain http(s) url or prefix: what sits between the scheme and the first '/', '?' or '#'.
+	//! Empty when the url names no host ("https://", "https:///path")
+	static string HttpUrlHost(const string &url);
 	static optional<S3ProviderMatch> TryMatch(const string &url);
 	static optional<S3ProviderMatch> TryMatch(const string &url, const vector<string> &scheme_alias_prefixes);
 	static S3ProviderMatch Match(const string &url);
@@ -85,6 +88,9 @@ struct S3SecretConfig {
 	static S3ProviderType ProviderTypeOf(const string &secret_type);
 
 	static vector<string> DefaultSecretScope(const string &secret_type);
+	//! Refuse an http(s) scope entry without a host: "https://" would opt every http(s) url into signing with this
+	//! secret's credentials, which no user means. Only the http-signing secret types carry such scopes
+	static void ValidateScope(const string &secret_type, const vector<string> &scope);
 	static void SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function);
 	static void ApplySecretDefaults(const CreateSecretInput &input, KeyValueSecret &secret);
 	static bool TryApplySecretOption(const CreateSecretInput &input, const string &name, const Value &value,
