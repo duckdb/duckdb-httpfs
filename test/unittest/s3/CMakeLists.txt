@@ -2,6 +2,7 @@ target_sources(
   unittest_httpfs
   PRIVATE mock_s3_server.cpp
           gcs_generation_test.cpp
+          provider_none_test.cpp
           s3_refresh_test.cpp
           s3_request_test.cpp
           s3_url_boundary_test.cpp

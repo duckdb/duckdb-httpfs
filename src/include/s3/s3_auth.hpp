@@ -89,6 +89,9 @@ struct S3AuthConfig {
 
 	//! Authentication
 	S3AuthCredentials credentials;
+	//! The secret the configuration was read from, if any
+	string matched_secret_name;
+	string matched_secret_provider;
 
 	//! Endpoint and URL behavior
 	string endpoint;
@@ -111,18 +114,22 @@ struct S3AuthConfig {
 	S3AuthRequestOptions request_options;
 };
 
-class S3KeyValueReader {
+class S3KeyValueReader : public KeyValueSecretReader {
 public:
 	S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpenerInfo> info, const char **secret_types,
 	                 idx_t secret_types_len);
 	explicit S3KeyValueReader(const KeyValueSecretReader &reader);
 
 public:
+	optional_ptr<const KeyValueSecret> GetMatchedSecret() const {
+		return secret;
+	}
+
 	template <class TYPE>
 	SettingLookupResult TryGetSecretKeyOrSetting(const Identifier &secret_key, const Identifier &setting_name,
 	                                             TYPE &result) {
 		Value temp_result;
-		auto setting_scope = reader.TryGetSecretKeyOrSetting(secret_key, setting_name, temp_result);
+		auto setting_scope = KeyValueSecretReader::TryGetSecretKeyOrSetting(secret_key, setting_name, temp_result);
 		if (!temp_result.IsNull() && !(setting_scope && setting_scope.GetScope() == SettingScope::GLOBAL &&
 		                               !use_env_variables_for_secret_settings)) {
 			result = temp_result.GetValue<TYPE>();
@@ -132,19 +139,19 @@ public:
 
 	template <class TYPE>
 	SettingLookupResult TryGetSecretKey(const Identifier &secret_key, TYPE &value_out) {
-		return reader.TryGetSecretKey(secret_key, value_out);
+		return KeyValueSecretReader::TryGetSecretKey(secret_key, value_out);
 	}
 
 	template <class TYPE>
 	SettingLookupResult TryGetSecretKeysOrSetting(const Identifier &secret_key, const Identifier &legacy_secret_key,
 	                                              const Identifier &setting_name, TYPE &result) {
 		Value temp_result;
-		auto setting_scope = reader.TryGetSecretKey(secret_key, temp_result);
+		auto setting_scope = KeyValueSecretReader::TryGetSecretKey(secret_key, temp_result);
 		if (!setting_scope) {
-			setting_scope = reader.TryGetSecretKey(legacy_secret_key, temp_result);
+			setting_scope = KeyValueSecretReader::TryGetSecretKey(legacy_secret_key, temp_result);
 		}
 		if (!setting_scope) {
-			setting_scope = reader.TryGetSecretKeyOrSetting(secret_key, setting_name, temp_result);
+			setting_scope = KeyValueSecretReader::TryGetSecretKeyOrSetting(secret_key, setting_name, temp_result);
 		}
 		if (!temp_result.IsNull() && !(setting_scope && setting_scope.GetScope() == SettingScope::GLOBAL &&
 		                               !use_env_variables_for_secret_settings)) {
@@ -155,7 +162,6 @@ public:
 
 private:
 	bool use_env_variables_for_secret_settings;
-	KeyValueSecretReader reader;
 };
 
 class S3AuthParams {
@@ -175,6 +181,11 @@ public:
 	const S3AuthRefreshIdentity &GetRefreshIdentity() const {
 		return refresh_identity;
 	}
+	const string &GetMatchedSecretName() const {
+		return matched_secret_name;
+	}
+	//! The matched secret decided that requests go out unsigned (PROVIDER none)
+	bool IsAnonymousBySecret() const;
 	S3AuthParams WithRegion(string region) const;
 	bool operator==(const S3AuthParams &other) const;
 
@@ -187,6 +198,9 @@ private:
 	S3AuthURLParams url;
 	S3AuthRequestOptions request_options;
 	S3AuthRefreshIdentity refresh_identity;
+	//! The secret the configuration was read from, if any (not part of the refresh identity)
+	string matched_secret_name;
+	string matched_secret_provider;
 };
 
 struct S3AuthResolveOptions {

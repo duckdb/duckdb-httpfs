@@ -3,6 +3,7 @@
 #include "s3/s3_provider.hpp"
 #include "s3/s3fs.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/file_system.hpp"
 
@@ -206,6 +207,75 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateS3SecretFromConfig(ClientC
 	return CreateSecretFunctionInternal(context, input);
 }
 
+static bool IsCredentialOption(const string &name) {
+	return name == "key_id" || name == "secret" || name == "session_token" || name == "bearer_token";
+}
+
+static bool IsSignedRequestOption(const string &name) {
+	return name == "requester_pays" || name == "kms_key_id" || name == "sse_c_key" || name == "user_project";
+}
+
+unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateS3SecretFromNone(ClientContext &context,
+                                                                       CreateSecretInput &input) {
+	for (const auto &option : input.options) {
+		auto name = StringUtil::Lower(option.first);
+		if (IsCredentialOption(name)) {
+			throw InvalidInputException("PROVIDER none takes no credentials: '%s' cannot be set. Requests matched by "
+			                            "this secret are sent unsigned; use PROVIDER config to pass credentials.",
+			                            StringUtil::Upper(name));
+		}
+		if (IsSignedRequestOption(name)) {
+			throw InvalidInputException("PROVIDER none sends unsigned requests, and '%s' requires signed requests; "
+			                            "use PROVIDER config with credentials.",
+			                            StringUtil::Upper(name));
+		}
+	}
+	auto secret = CreateSecretFunctionInternal(context, input);
+	auto &kv_secret = secret->Cast<KeyValueSecret>();
+	// Store the credentials as explicit empty strings: a matched secret that lacks a credential key falls
+	// through to the s3_* settings, which environment variables fill at load
+	kv_secret.secret_map["key_id"] = Value("");
+	kv_secret.secret_map["secret"] = Value("");
+	kv_secret.secret_map["session_token"] = Value("");
+	kv_secret.secret_map["kms_key_id"] = Value("");
+	kv_secret.secret_map["requester_pays"] = Value::BOOLEAN(false);
+	if (input.type == S3SecretConfig::GCS_SECRET_TYPE) {
+		kv_secret.secret_map["bearer_token"] = Value("");
+	}
+	return secret;
+}
+
+void CreateS3SecretFunctions::SetNoneProviderNamedParams(CreateSecretFunction &function, const string &type) {
+	// The consumer-side options of the config provider: where the bucket is and how to talk to it
+	function.named_parameters["region"] = LogicalType::VARCHAR;
+	function.named_parameters["endpoint"] = LogicalType::VARCHAR;
+	function.named_parameters["url_style"] = LogicalType::VARCHAR;
+	function.named_parameters["use_ssl"] = LogicalType::BOOLEAN;
+	function.named_parameters["verify_ssl"] = LogicalType::BOOLEAN;
+	function.named_parameters["url_compatibility_mode"] = LogicalType::BOOLEAN;
+	function.named_parameters["http_proxy"] = LogicalType::VARCHAR;
+	function.named_parameters["http_proxy_password"] = LogicalType::VARCHAR;
+	function.named_parameters["http_proxy_username"] = LogicalType::VARCHAR;
+	function.named_parameters["extra_http_headers"] = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
+	if (type == S3SecretConfig::R2_SECRET_TYPE) {
+		function.named_parameters["account_id"] = LogicalType::VARCHAR;
+	}
+
+	// Accepted by the binder so that CreateS3SecretFromNone can reject them with a clear message
+	function.named_parameters["key_id"] = LogicalType::VARCHAR;
+	function.named_parameters["secret"] = LogicalType::VARCHAR;
+	function.named_parameters["session_token"] = LogicalType::VARCHAR;
+	function.named_parameters["requester_pays"] = LogicalType::BOOLEAN;
+	function.named_parameters["kms_key_id"] = LogicalType::VARCHAR;
+	if (type == S3SecretConfig::S3_SECRET_TYPE) {
+		function.named_parameters["sse_c_key"] = LogicalType::VARCHAR;
+	}
+	if (type == S3SecretConfig::GCS_SECRET_TYPE) {
+		function.named_parameters["bearer_token"] = LogicalType::VARCHAR;
+		function.named_parameters["user_project"] = LogicalType::VARCHAR;
+	}
+}
+
 void CreateS3SecretFunctions::SetBaseNamedParams(CreateSecretFunction &function, string &type) {
 	function.named_parameters["key_id"] = LogicalType::VARCHAR;
 	function.named_parameters["secret"] = LogicalType::VARCHAR;
@@ -255,6 +325,17 @@ void CreateS3SecretFunctions::RegisterCreateSecretFunction(ExtensionLoader &load
 	CreateSecretFunction from_empty_config_fun2 = {type, "config", CreateS3SecretFromConfig};
 	SetBaseNamedParams(from_empty_config_fun2, type);
 	loader.RegisterFunction(from_empty_config_fun2);
+
+	if (type == S3SecretConfig::AWS_SECRET_TYPE) {
+		// The aws type is an SDK identity; its 'none' provider stays with the aws extension
+		return;
+	}
+	CreateSecretFunction none_fun = {type, "none", CreateS3SecretFromNone};
+	SetNoneProviderNamedParams(none_fun, type);
+	// duckdb-aws also registers a 'none' provider for these types; a second registration must not throw, and
+	// this implementation wins: it is the one that stores explicit empty credentials
+	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	config.secret_manager->RegisterSecretFunction(std::move(none_fun), OnCreateConflict::REPLACE_ON_CONFLICT);
 }
 
 void CreateBearerTokenFunctions::Register(ExtensionLoader &loader) {

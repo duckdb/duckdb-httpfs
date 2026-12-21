@@ -146,6 +146,11 @@ static void SetEndpoint(S3AuthConfig &config, string endpoint) {
 S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const string &file_path) {
 	S3AuthConfig config;
 	config.route = S3UrlScheme::MatchRoutedUrl(file_path);
+	auto matched_secret = secret_reader.GetMatchedSecret();
+	if (matched_secret) {
+		config.matched_secret_name = matched_secret->GetName().GetIdentifierName();
+		config.matched_secret_provider = matched_secret->GetProvider().GetIdentifierName();
+	}
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
 	secret_reader.TryGetSecretKeyOrSetting("region", "s3_region", credentials.region);
@@ -290,6 +295,8 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 	              config.use_global_endpoint};
 	result.request_options = std::move(request_options);
 	result.refresh_identity = {config.use_ssl};
+	result.matched_secret_name = std::move(config.matched_secret_name);
+	result.matched_secret_provider = std::move(config.matched_secret_provider);
 	if (result.request_options.sse_customer_key) {
 		if (!result.request_options.kms_key_id.empty()) {
 			throw InvalidInputException("SSE_C_KEY and KMS_KEY_ID cannot be configured together");
@@ -305,6 +312,11 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 		}
 	}
 	return result;
+}
+
+bool S3AuthParams::IsAnonymousBySecret() const {
+	return StringUtil::CIEquals(matched_secret_provider, "none") &&
+	       provider.GetAuthType(*this) == S3AuthType::ANONYMOUS;
 }
 
 S3AuthParams S3AuthParams::WithRegion(string region) const {
@@ -327,10 +339,10 @@ S3KeyValueReader::S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpener
     : S3KeyValueReader(KeyValueSecretReader {opener_p, info, secret_types, secret_types_len}) {
 }
 
-S3KeyValueReader::S3KeyValueReader(const KeyValueSecretReader &_reader) : reader(_reader) {
+S3KeyValueReader::S3KeyValueReader(const KeyValueSecretReader &_reader) : KeyValueSecretReader(_reader) {
 	Value use_env_vars_for_secret_info_setting;
-	reader.TryGetSecretKeyOrSetting("enable_global_s3_configuration", "enable_global_s3_configuration",
-	                                use_env_vars_for_secret_info_setting);
+	KeyValueSecretReader::TryGetSecretKeyOrSetting("enable_global_s3_configuration", "enable_global_s3_configuration",
+	                                               use_env_vars_for_secret_info_setting);
 	use_env_variables_for_secret_settings =
 	    !use_env_vars_for_secret_info_setting.IsNull() && use_env_vars_for_secret_info_setting.GetValue<bool>();
 }

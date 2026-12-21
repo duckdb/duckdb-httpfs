@@ -27,9 +27,13 @@ protected:
 	static unique_ptr<BaseSecret> CreateS3SecretFromSettings(ClientContext &context, CreateSecretInput &input);
 	//! Function for the "config" provider: creates secret from parameters passed by user
 	static unique_ptr<BaseSecret> CreateS3SecretFromConfig(ClientContext &context, CreateSecretInput &input);
+	//! Function for the "none" provider: creates a secret whose scope is read anonymously (unsigned requests)
+	static unique_ptr<BaseSecret> CreateS3SecretFromNone(ClientContext &context, CreateSecretInput &input);
 
 	//! Helper function to set named params of secret function
 	static void SetBaseNamedParams(CreateSecretFunction &function, string &type);
+	//! Helper function to set named params of the "none" provider
+	static void SetNoneProviderNamedParams(CreateSecretFunction &function, const string &type);
 	//! Helper function to create secret types s3/r2/gcs
 	static void RegisterCreateSecretFunction(ExtensionLoader &loader, string type);
 };
