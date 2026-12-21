@@ -473,8 +473,8 @@ void S3RequestUtil::SignHttpRequest(EncryptionUtil &encryption_util, BaseRequest
 		// no credentials resolve: the request stays a plain unsigned http(s) request
 		return;
 	case S3AuthType::BEARER:
-		request.headers.Set("Authorization", "Bearer " + credentials.oauth2_bearer_token);
-		request.headers.Set("Host", parsed_url.GetHost());
+		request.headers["Authorization"] = "Bearer " + credentials.oauth2_bearer_token;
+		request.headers["Host"] = parsed_url.GetHost();
 		return;
 	case S3AuthType::SIGV4:
 		S3HeaderBuilder(encryption_util, parsed_url.GetEncodedPath(), query, parsed_url.GetHost(), "s3", operation,

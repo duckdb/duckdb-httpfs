@@ -200,7 +200,7 @@ CREATE SECRET gcs_bearer (
 	                                                       f.server.Endpoint(), f.server.Endpoint()));
 	f.con.BeginTransaction();
 	{
-		ClientContextFileOpener opener(f.con.context->GetContext());
+		ClientContextFileOpener opener(*f.con.context);
 		FileOpenerInfo info;
 		info.file.path = f.HttpObjectUrl();
 		auto params = S3AuthResolver::Resolve(&opener, info);
@@ -229,7 +229,7 @@ CREATE SECRET aws_regional (
 ))");
 	auto url = string("https://my-bucket.s3.eu-west-1.amazonaws.com/some/key.parquet");
 	f.con.BeginTransaction();
-	ClientContextFileOpener opener(f.con.context->GetContext());
+	ClientContextFileOpener opener(*f.con.context);
 	FileOpenerInfo info;
 	info.file.path = url;
 	auto params = S3AuthResolver::Resolve(&opener, info);
@@ -256,7 +256,7 @@ CREATE SECRET aws_path (
 ))");
 	auto url = string("https://s3.eu-central-1.amazonaws.com/my-bucket/dir/file.csv");
 	f.con.BeginTransaction();
-	ClientContextFileOpener opener(f.con.context->GetContext());
+	ClientContextFileOpener opener(*f.con.context);
 	FileOpenerInfo info;
 	info.file.path = url;
 	auto params = S3AuthResolver::Resolve(&opener, info);
@@ -280,7 +280,7 @@ CREATE SECRET aws_legacy (
 ))");
 	auto url = string("https://s3.amazonaws.com/my-bucket/key.csv");
 	f.con.BeginTransaction();
-	ClientContextFileOpener opener(f.con.context->GetContext());
+	ClientContextFileOpener opener(*f.con.context);
 	FileOpenerInfo info;
 	info.file.path = url;
 	auto params = S3AuthResolver::Resolve(&opener, info);
@@ -304,7 +304,7 @@ CREATE SECRET own_host (
 ))");
 	auto url = string("https://storage.example.org/my-bucket/a/b.parquet");
 	f.con.BeginTransaction();
-	ClientContextFileOpener opener(f.con.context->GetContext());
+	ClientContextFileOpener opener(*f.con.context);
 	FileOpenerInfo info;
 	info.file.path = url;
 	auto params = S3AuthResolver::Resolve(&opener, info);
@@ -330,7 +330,7 @@ CREATE SECRET vhost_endpoint (
 ))");
 	auto url = string("https://my-bucket.storage.example.org/a/b.parquet");
 	f.con.BeginTransaction();
-	ClientContextFileOpener opener(f.con.context->GetContext());
+	ClientContextFileOpener opener(*f.con.context);
 	FileOpenerInfo info;
 	info.file.path = url;
 	auto params = S3AuthResolver::Resolve(&opener, info);
@@ -353,7 +353,7 @@ CREATE SECRET encoder (
 	SECRET 'AWS_SECRET'
 ))");
 	f.con.BeginTransaction();
-	ClientContextFileOpener opener(f.con.context->GetContext());
+	ClientContextFileOpener opener(*f.con.context);
 	FileOpenerInfo info;
 	info.file.path = "https://s3.eu-west-1.amazonaws.com/b/with space/a%2Bb.csv";
 	auto params = S3AuthResolver::Resolve(&opener, info);
