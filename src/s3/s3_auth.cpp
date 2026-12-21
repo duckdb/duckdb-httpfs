@@ -146,6 +146,12 @@ static void SetEndpoint(S3AuthConfig &config, string endpoint) {
 S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const string &file_path) {
 	S3AuthConfig config;
 	config.route = S3UrlScheme::MatchRoutedUrl(file_path);
+	if (S3UrlScheme::IsHttpUrl(file_path)) {
+		// a plain http(s) url keeps its scheme for transport; the provider comes from the matched secret's type
+		auto scheme = StringUtil::Lower(file_path.substr(0, file_path.find("://") + 3));
+		config.route = {S3SecretConfig::ProviderTypeOf(secret_reader.GetSecretType()), std::move(scheme),
+		                S3UrlSchemeOrigin::HTTP};
+	}
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
 	secret_reader.TryGetSecretKeyOrSetting("region", "s3_region", credentials.region);
@@ -219,6 +225,23 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 	S3Url::ApplyAuthQueryParameters(file_path, config);
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
+
+	if (config.route.origin == S3UrlSchemeOrigin::HTTP) {
+		auto host_info = S3Url::ParseHttpHost(file_path);
+		if (host_info.is_aws) {
+			// an AWS host fully determines bucket and region; a configured region cannot redirect the url
+			if (!host_info.region.empty()) {
+				credentials.region = host_info.region;
+			}
+		} else if (EndpointIsUnresolved(config.endpoint)) {
+			// the url names its own host; without an ENDPOINT in the secret that host is the endpoint
+			SetEndpoint(config, config.route.prefix + host_info.host);
+		}
+		if (config.url_style.empty()) {
+			// on a non-endpoint host the first path segment is the bucket unless URL_STYLE says otherwise
+			config.url_style = "path";
+		}
+	}
 
 	if (config.route.type == S3ProviderType::GCS) {
 		if (EndpointIsUnresolved(config.endpoint)) {

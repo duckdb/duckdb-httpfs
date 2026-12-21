@@ -1,4 +1,5 @@
 #include "http/httpfs.hpp"
+#include "s3/s3_auth.hpp"
 #include "s3/s3_provider.hpp"
 #include "s3/s3_request.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -62,6 +63,25 @@ bool HTTPFSUtil::ShouldRetry(const BaseRequest &request, const HTTPResponse &res
 	return HTTPUtil::ShouldRetry(request, response) || S3RequestUtil::IsRequestTimeout(response);
 }
 
+EncryptionUtil &HTTPFSUtil::GetEncryptionUtil() const {
+	if (!db) {
+		throw InternalException("HTTPFS provider has no database to read the encryption util from");
+	}
+	auto &config = DBConfig::GetConfig(*db);
+	if (!config.encryption_util) {
+		throw InternalException("HTTPFS encryption util has not been initialized");
+	}
+	return *config.encryption_util;
+}
+
+void HTTPFSUtil::PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) {
+	HTTPUtil::PrepareAttempt(request, attempt, max_attempts);
+	auto &params = request.params.Cast<HTTPFSParams>();
+	if (params.http_url_signing) {
+		S3RequestUtil::SignHttpRequest(GetEncryptionUtil(), request, *params.http_url_signing);
+	}
+}
+
 struct HTTPParametersInitializer {
 private:
 	HTTPParametersInitializer(HTTPUtil &http_util, optional_ptr<FileOpener> opener_p,
@@ -85,9 +105,37 @@ private:
 		}
 		ReadSettings();
 		SetUserAgent();
+		InitializeHttpUrlSigning();
 		auto settings_reader = CreateSettingsReader();
 		ReadSecrets(*settings_reader);
+		if (result->http_url_signing) {
+			// the signature owns the Authorization header; a bearer token would make the client send a second one
+			result->bearer_token.clear();
+		}
 		return std::move(result);
+	}
+
+	//! A plain http(s) url is signed as an S3 request when an s3-type secret's scope covers it: the scope is the
+	//! opt-in. Default s3 scopes are s3://-style, so only a secret the user scoped to an http(s) prefix matches.
+	//! The auth material resolves here, where the secrets are reachable; the signature itself is computed per
+	//! attempt, right before the request is handed to the HTTP client (HTTPFSUtil::PrepareAttempt).
+	void InitializeHttpUrlSigning() {
+		if (!info || !S3UrlScheme::IsHttpUrl(info->file.path)) {
+			return;
+		}
+		auto signing_types = S3SecretConfig::HttpSigningSecretTypes();
+		try {
+			S3NamedSecretReader probe(*opener, info, signing_types.data(), signing_types.size());
+			if (probe.GetSecretType().empty()) {
+				return;
+			}
+		} catch (InvalidConfigurationException &) {
+			// the file names a secret this probe does not take (an http secret, or one out of scope): the url is
+			// not opted in; whatever is wrong with the named secret surfaces when the plain http read uses it
+			return;
+		}
+		auto auth_params = S3AuthResolver::Resolve(opener, *info);
+		result->http_url_signing = make_shared_ptr<S3AuthParams>(std::move(auth_params));
 	}
 
 	void ReadSettings() {
@@ -166,7 +214,8 @@ private:
 	}
 
 	unique_ptr<KeyValueSecretReader> CreateSettingsReader() {
-		if (IsS3Path()) {
+		// a signed http(s) url is an S3 request, so it reads request settings the way an s3:// url does
+		if (IsS3Path() || result->http_url_signing) {
 			auto provider_secret_types = S3SecretConfig::SecretTypes();
 			vector<const char *> s3_secret_types(provider_secret_types.begin(), provider_secret_types.end());
 			s3_secret_types.push_back("http");

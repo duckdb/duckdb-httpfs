@@ -234,12 +234,32 @@ const array<const char *, 4> &S3SecretConfig::SecretTypes() {
 	return SECRET_TYPES;
 }
 
+const array<const char *, 3> &S3SecretConfig::HttpSigningSecretTypes() {
+	static constexpr array<const char *, 3> HTTP_SIGNING_SECRET_TYPES = {S3_SECRET_TYPE, R2_SECRET_TYPE,
+	                                                                     GCS_SECRET_TYPE};
+	return HTTP_SIGNING_SECRET_TYPES;
+}
+
+S3ProviderType S3SecretConfig::ProviderTypeOf(const string &secret_type) {
+	if (StringUtil::CIEquals(secret_type, R2_SECRET_TYPE)) {
+		return S3ProviderType::R2;
+	}
+	if (StringUtil::CIEquals(secret_type, GCS_SECRET_TYPE)) {
+		return S3ProviderType::GCS;
+	}
+	return S3ProviderType::S3;
+}
+
 const array<const char *, 14> &S3SecretConfig::CredentialMaterialKeys() {
 	static constexpr array<const char *, 14> CREDENTIAL_MATERIAL_KEYS = {
 	    "key_id",     "secret",   "session_token",          "region",         "endpoint",     "kms_key_id",
 	    "url_style",  "use_ssl",  "url_compatibility_mode", "requester_pays", "bearer_token", "user_project",
 	    "account_id", "sse_c_key"};
 	return CREDENTIAL_MATERIAL_KEYS;
+}
+
+bool S3UrlScheme::IsHttpUrl(const string &url) {
+	return StringUtil::CIStartsWith(url, "http://") || StringUtil::CIStartsWith(url, "https://");
 }
 
 optional<S3ProviderMatch> S3UrlScheme::TryMatch(const string &url) {

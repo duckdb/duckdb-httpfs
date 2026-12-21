@@ -33,6 +33,8 @@ class HTTPFSUtil;
 class HTTPException;
 class HTTPRequestSession;
 struct HTTPFSParams;
+class S3AuthParams;
+class EncryptionUtil;
 
 struct HTTPFSHeaderValue {
 	static bool IsEmpty(const string &value) {
@@ -78,6 +80,9 @@ public:
 	shared_ptr<HTTPState> state;
 	string user_agent = {""};
 	idx_t force_download_threshold = 0;
+	//! Auth material of the s3-type secret whose scope covers this plain http(s) url; requests carrying it are
+	//! signed as S3 requests per attempt, right before they are handed to the HTTP client
+	shared_ptr<const S3AuthParams> http_url_signing;
 
 private:
 	friend class HTTPFSUtil;
@@ -108,6 +113,10 @@ public:
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;
 
 	static HTTPUtil &GetHTTPUtil(optional_ptr<FileOpener> opener);
+	//! The encryption util registered on the database, which the SigV4 signature needs
+	EncryptionUtil &GetEncryptionUtil() const;
+	//! Signs the attempt when the url is covered by an s3-type secret's http(s) scope
+	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	static const char *GetRequestMethod(RequestType request_type);
 	static HTTPException GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
 	                                        const string &operation, const string &display_url,
