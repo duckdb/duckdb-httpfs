@@ -1,5 +1,6 @@
 #include "catch.hpp"
-#include "test_exception_matcher.hpp"
+
+#include "duckdb/common/error_data.hpp"
 
 #include "s3/mock_s3_server.hpp"
 #include "s3/s3_test_helper.hpp"
@@ -113,9 +114,16 @@ TEST_CASE("a second 'none' registration replaces instead of throwing", "[httpfs]
 	                                  }};
 
 	// what duckdb-aws does today: registering with ERROR_ON_CONFLICT throws once httpfs holds the provider
-	REQUIRE_THROWS_MATCHES(secret_manager.RegisterSecretFunction(duplicate, OnCreateConflict::ERROR_ON_CONFLICT),
-	                       std::exception,
-	                       ExceptionMatches(ExceptionType::INTERNAL, Catch::Contains("Attempted to override")));
+	bool threw = false;
+	try {
+		secret_manager.RegisterSecretFunction(duplicate, OnCreateConflict::ERROR_ON_CONFLICT);
+	} catch (std::exception &ex) {
+		threw = true;
+		ErrorData error(ex);
+		REQUIRE(error.Type() == ExceptionType::INTERNAL);
+		REQUIRE_THAT(error.RawMessage(), Catch::Contains("Attempted to override"));
+	}
+	REQUIRE(threw);
 
 	// REPLACE_ON_CONFLICT is what httpfs registers with: the second registration wins silently
 	REQUIRE_NOTHROW(secret_manager.RegisterSecretFunction(duplicate, OnCreateConflict::REPLACE_ON_CONFLICT));
