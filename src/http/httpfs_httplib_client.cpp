@@ -162,11 +162,11 @@ public:
 	void ConfigureRequestDeadline(BaseRequest &info) {
 		info.InterruptCheck();
 		auto remaining = time_t(0);
-		if (info.deadline.IsValid()) {
-			const auto now = NumericCast<idx_t>(TimePoint::GetTickMs());
-			const auto remaining_ms = info.deadline.GetIndex() > now ? info.deadline.GetIndex() - now : 1;
+		const auto remaining_ms = HTTPInterruptState::RemainingTimeMs(info.deadline);
+		if (remaining_ms.IsValid()) {
+			// Zero disables the socket timeout. Keep a deadline that just expired bounded.
 			remaining = NumericCast<time_t>(
-			    MinValue<idx_t>(remaining_ms, NumericCast<idx_t>(NumericLimits<time_t>::Maximum())));
+			    ClampValue<idx_t>(remaining_ms.GetIndex(), 1, NumericCast<idx_t>(NumericLimits<time_t>::Maximum())));
 		}
 		client->set_max_timeout(remaining);
 		auto seconds = NumericCast<time_t>(info.params.timeout);
