@@ -447,6 +447,14 @@ string S3Provider::GetBadRequestError(const S3AuthParams &auth_params, const str
 }
 
 string S3Provider::GetAuthError(const S3AuthParams &auth_params) const {
+	if (auth_params.IsAnonymousBySecret()) {
+		string extra_text = "\n\nAuthentication Failure - the request was sent unsigned because secret '" +
+		                    auth_params.GetMatchedSecretName() + "' is PROVIDER none.";
+		extra_text += "\n* PROVIDER none stores no credentials: requests in its scope are anonymous.";
+		extra_text += "\n* If this path needs credentials, narrow that secret's SCOPE or create a secret with "
+		              "credentials whose scope matches this path more closely.";
+		return extra_text;
+	}
 	auto &credentials = auth_params.GetCredentials();
 	if (GetType() == S3ProviderType::GCS) {
 		string extra_text = "\n\nAuthentication Failure - GCS authentication failed.";
