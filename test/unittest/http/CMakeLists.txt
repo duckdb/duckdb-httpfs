@@ -4,6 +4,8 @@ target_sources(
           connection_reuse_test.cpp
           fd_exhaustion_test.cpp
           http_cache_policy_test.cpp
+          http_patch_request_test.cpp
+          http_redirect_policy_test.cpp
           hffs_test.cpp
           http_request_session_test.cpp
           http_test_helper.cpp

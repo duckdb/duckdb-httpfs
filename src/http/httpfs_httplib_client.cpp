@@ -170,25 +170,7 @@ public:
 		return transfer.Finish(std::move(result));
 	}
 	unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
-		if (state) {
-			state->RecordRequest(RequestType::PUT_REQUEST);
-			state->RecordBytesSent(info.buffer_in_len);
-		}
-		auto headers = TransformHeaders(info.headers);
-		auto body_size = NumericCast<size_t>(info.buffer_in_len);
-		auto body = info.buffer_in;
-		auto content_provider = [body, body_size](size_t offset, size_t length,
-		                                          duckdb_httplib_openssl::DataSink &sink) {
-			if (offset > body_size || length > body_size - offset) {
-				return false;
-			}
-			return sink.write(const_char_ptr_cast(body + NumericCast<idx_t>(offset)), length);
-		};
-		// The provider overload appends Content-Type even when it is already in headers.
-		auto content_type = info.headers.HasHeader("Content-Type") ? string() : info.content_type;
-		return TransformBufferedResult(
-		    client->Put(info.path, headers, body_size, std::move(content_provider), content_type));
+		return SendBodyRequest(info, info.buffer_in, info.buffer_in_len, info.content_type, false);
 	}
 
 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
@@ -215,6 +197,11 @@ public:
 		}
 		auto headers = TransformHeaders(info.headers);
 		return TransformBufferedResult(client->Options(info.path, headers));
+	}
+
+	unique_ptr<HTTPResponse> Patch(PatchRequestInfo &info) override {
+		// PatchRequestInfo borrows its body: buffer_in must stay alive until this synchronous request returns.
+		return SendBodyRequest(info, info.buffer_in, info.buffer_in_len, info.content_type, true);
 	}
 
 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
@@ -251,6 +238,31 @@ public:
 	}
 
 private:
+	// Shared PUT/PATCH mechanics. The body travels in the request instead of through a content
+	// provider: httplib's redirect handling copies the request on 301/302/307/308 (replaying the
+	// method and body) and clears only the body and headers on a 303 — a content provider would
+	// still stream the body into the 303's follow-up GET. Two httplib deviations from the curl
+	// clients, pinned by http_redirect_policy_test.cpp: the 303 header clear drops ALL request
+	// headers, not just the body-describing set the explicit curl loop strips; and a redirect to
+	// another origin goes through create_redirect_client, which erases the Authorization,
+	// Proxy-Authorization and Cookie headers and does not carry auth settings over.
+	unique_ptr<HTTPResponse> SendBodyRequest(BaseRequest &info, const_data_ptr_t buffer_in, idx_t buffer_in_len,
+	                                         const string &request_content_type, bool is_patch) {
+		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		if (state) {
+			state->RecordRequest(info.type);
+			state->RecordBytesSent(buffer_in_len);
+		}
+		auto headers = TransformHeaders(info.headers);
+		auto body = const_char_ptr_cast(buffer_in);
+		auto body_size = NumericCast<size_t>(buffer_in_len);
+		// These overloads append Content-Type even when it is already in headers.
+		auto content_type = info.headers.HasHeader("Content-Type") ? string() : request_content_type;
+		auto result = is_patch ? client->Patch(info.path, headers, body, body_size, content_type)
+		                       : client->Put(info.path, headers, body, body_size, content_type);
+		return TransformBufferedResult(result);
+	}
+
 	static duckdb_httplib_openssl::Headers TransformHeaders(const HTTPHeaders &header_map) {
 		duckdb_httplib_openssl::Headers headers;
 		for (auto &entry : header_map) {
