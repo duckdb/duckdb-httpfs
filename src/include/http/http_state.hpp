@@ -227,6 +227,7 @@ struct HTTPStateCounters {
 	idx_t get_count = 0;
 	idx_t put_count = 0;
 	idx_t post_count = 0;
+	idx_t patch_count = 0;
 	idx_t delete_count = 0;
 	idx_t options_count = 0;
 
@@ -269,6 +270,7 @@ private:
 	atomic<idx_t> get_count {0};
 	atomic<idx_t> put_count {0};
 	atomic<idx_t> post_count {0};
+	atomic<idx_t> patch_count {0};
 	atomic<idx_t> delete_count {0};
 	atomic<idx_t> options_count {0};
 	atomic<idx_t> total_bytes_received {0};
