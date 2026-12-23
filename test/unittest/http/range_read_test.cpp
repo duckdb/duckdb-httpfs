@@ -919,4 +919,244 @@ TEST_CASE("HTTP full-download fallback rejects HEAD and GET length mismatches", 
 	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
 }
 
+TEST_CASE("HTTP retries a range request the server answered with the full body", "[httpfs][range-retry]") {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.range.behavior_requests = 1;
+	auto expected = config.object.data.substr(READ_OFFSET, READ_LENGTH);
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 1);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto actual = HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(actual == expected);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, expected_range) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 0);
+}
+
+TEST_CASE("HTTP falls back to a full download once range retries are exhausted", "[httpfs][range-retry]") {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	auto expected = config.object.data.substr(READ_OFFSET, READ_LENGTH);
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 2);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto actual = HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(actual == expected);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, expected_range) == 3);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+}
+
+TEST_CASE("HTTP retries the size probe the server answered with the full body", "[httpfs][range-retry]") {
+	static constexpr idx_t OBJECT_SIZE = 8192;
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(OBJECT_SIZE);
+	// HEAD fails without being retried, so the open learns the size from a bytes=0-1 GET
+	config.failures.transient_head_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.range.behavior_requests = 1;
+	auto expected = config.object.data.substr(READ_OFFSET, READ_LENGTH);
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 1);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ);
+	REQUIRE(handle);
+	REQUIRE(handle->GetFileSize() == OBJECT_SIZE);
+	auto outcome = HTTPTestHelper::TryReadHandle(con, *handle, READ_OFFSET, READ_LENGTH);
+	handle.reset();
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	INFO(outcome.error);
+	REQUIRE_FALSE(outcome.failed);
+	REQUIRE(outcome.data == expected);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "HEAD", 400) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, "bytes=0-1") == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, "bytes=0-1") == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 0);
+}
+
+TEST_CASE("HTTP falls back to a full download when a retried range request fails after being ignored",
+          "[httpfs][range-retry]") {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.range.behavior_requests = 1;
+	config.range.failures_after_behavior = 100;
+	auto expected = config.object.data.substr(READ_OFFSET, READ_LENGTH);
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 3);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto actual = HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(actual == expected);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, expected_range) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 500, expected_range) == 3);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+}
+
+TEST_CASE("HTTP readers waiting on a range probe that failed after an ignored range fall back without retrying",
+          "[httpfs][range-retry][range-probe]") {
+	static constexpr idx_t READ_LENGTH = 1024;
+	const vector<idx_t> offsets {0, 2048, 4096, 6144};
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	const auto expected_data = config.object.data;
+	config.range.advertise = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.range.behavior_requests = 1;
+	config.range.failures_after_behavior = 100;
+	config.full_get.block_until_released = true;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 2);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags =
+	    FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO | FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
+	vector<unique_ptr<FileHandle>> handles;
+	for (idx_t i = 0; i < offsets.size(); i++) {
+		handles.push_back(fs.OpenFile(server.HTTPPath(), flags));
+	}
+
+	std::atomic<bool> start {false};
+	vector<HTTPReadOutcome> outcomes(offsets.size());
+	vector<std::thread> readers;
+	for (idx_t i = 0; i < offsets.size(); i++) {
+		readers.emplace_back([&, i]() {
+			while (!start.load()) {
+				std::this_thread::yield();
+			}
+			outcomes[i] = HTTPTestHelper::TryReadHandle(con, *handles[i], offsets[i], READ_LENGTH);
+		});
+	}
+	start = true;
+	const auto full_get_started = server.WaitForFullGet();
+	server.ReleaseFullGet();
+	for (auto &reader : readers) {
+		reader.join();
+	}
+
+	REQUIRE(full_get_started);
+	for (idx_t i = 0; i < outcomes.size(); i++) {
+		INFO(outcomes[i].error);
+		REQUIRE_FALSE(outcomes[i].failed);
+		REQUIRE(outcomes[i].data == expected_data.substr(offsets[i], READ_LENGTH));
+	}
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	// Only the probe owner spends http_retries=2: one ignored range, then two failed sends
+	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
+	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 500) == 2);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+static void ConfigureS3RangeRetry(MockS3Server &server, DuckDB &db, Connection &con, idx_t retries) {
+	HTTPTestHelper::Configure(db, con, retries);
+	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET range_retry (TYPE S3, KEY_ID 'test-key', SECRET 'test-secret', "
+	                                    "REGION 'us-east-1', ENDPOINT '" +
+	                                        server.Endpoint() + "', URL_STYLE 'path', USE_SSL false)");
+}
+
+TEST_CASE("S3 retries a range request the server answered with the full body", "[httpfs][range-retry]") {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.range.behavior_requests = 1;
+	auto expected = config.object.data.substr(READ_OFFSET, READ_LENGTH);
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureS3RangeRetry(server, db, con, 1);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto actual = HTTPTestHelper::ReadRange(con, server.S3Path(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(actual == expected);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, expected_range) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 1);
+}
+
+TEST_CASE("S3 range retries share the operation's retry budget", "[httpfs][range-retry]") {
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.range.behavior_requests = 1;
+	config.range.failures_after_behavior = 100;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureS3RangeRetry(server, db, con, 2);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto outcome = HTTPTestHelper::TryReadRange(con, server.S3Path(), 113, 1024);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	INFO(outcome.error);
+	REQUIRE(outcome.failed);
+	REQUIRE_FALSE(outcome.internal_error);
+	// One ignored range and two failed sends: the range retry and the transport retries spend one http_retries=2
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, expected_range) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 500, expected_range) == 2);
+}
+
 } // namespace duckdb

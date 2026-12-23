@@ -148,6 +148,8 @@ struct S3RequestSpec {
 
 struct S3RequestData {
 	friend struct S3RequestExecutor;
+	//! Range reads run their retries in the operation's budget
+	friend class S3FileSystem;
 
 private:
 	S3RequestData(S3RequestOperation operation_p, S3AuthParams auth_params_p, HTTPRetryBudget &retry_budget_p)

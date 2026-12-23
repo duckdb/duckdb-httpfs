@@ -182,8 +182,11 @@ struct MockS3BulkDeleteConfig {
 
 struct MockS3RangeConfig {
 	MockS3RangeBehavior behavior = MockS3RangeBehavior::NORMAL;
-	//! Number of leading range GETs affected by transient range behaviors
+	//! Number of leading range GETs affected by transient range behaviors (IGNORE_RANGE: 0 means all)
 	idx_t behavior_requests = 0;
+	//! Number of range GETs answered with `failure_status` once the behavior's leading requests are spent
+	idx_t failures_after_behavior = 0;
+	int failure_status = 500;
 	//! Number of bytes to omit from an injected truncated range response
 	idx_t truncated_bytes = 1;
 	//! Advertise byte-range support on HEAD responses
