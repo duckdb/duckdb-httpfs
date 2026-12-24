@@ -1,0 +1,365 @@
+#include "catch.hpp"
+#include "duckdb.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/http/http_transport_manager.hpp"
+#include "duckdb/main/http/http_util.hpp"
+#include "s3/mock_s3_server.hpp"
+#include "s3/s3_auth.hpp"
+#include "s3/s3_url.hpp"
+#include "s3/s3_test_helper.hpp"
+
+using namespace duckdb;
+
+namespace {
+
+struct SignHttpUrlsFixture {
+	SignHttpUrlsFixture() : SignHttpUrlsFixture(MakeConfig()) {
+	}
+
+	explicit SignHttpUrlsFixture(MockS3ServerConfig config) : server(std::move(config)), db(nullptr), con(db) {
+		S3TestHelper::LoadExtension(db);
+		S3TestHelper::RequireQueryOk(con, "SET httpfs_connection_caching=false");
+		S3TestHelper::RequireQueryOk(con, "SET enable_global_s3_configuration=false");
+	}
+
+	static MockS3ServerConfig MakeConfig() {
+		MockS3ServerConfig config;
+		config.auth.stale_key_id = "NEVER_STALE";
+		return config;
+	}
+
+	string HttpObjectUrl() const {
+		return "http://" + server.Endpoint() + "/" + S3TestHelper::BUCKET + "/" + S3TestHelper::OBJECT_KEY;
+	}
+
+	void CreateSecret(const string &name, const string &scope) {
+		S3TestHelper::RequireQueryOk(con, StringUtil::Format(R"(
+CREATE SECRET %s (
+	TYPE S3,
+	SCOPE '%s',
+	KEY_ID '%s',
+	SECRET '%s',
+	REGION 'us-east-1',
+	ENDPOINT '%s',
+	USE_SSL false,
+	URL_STYLE 'path'
+))",
+		                                                     name, scope, S3TestHelper::FRESH_KEY_ID,
+		                                                     S3TestHelper::FRESH_SECRET, server.Endpoint()));
+	}
+
+	string ReadFirstByte(const string &url) {
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		auto handle = fs.OpenFile(url, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		char result;
+		handle->Read(QueryContext(*con.context), &result, 1, 0);
+		return string(1, result);
+	}
+
+	MockS3Server server;
+	DuckDB db;
+	Connection con;
+};
+
+} // namespace
+
+TEST_CASE("An http url inside an s3 secret's http scope is signed as an S3 request", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
+
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	bool saw_head = false;
+	bool saw_range_get = false;
+	for (auto &observation : observations) {
+		// the host is the one in the url, the path is bucket and key, and the request is signed with the secret's key
+		REQUIRE(MockS3HeaderValues(observation, "Host") == vector<string> {f.server.Endpoint()});
+		REQUIRE(StringUtil::StartsWith(observation.path, string("/") + S3TestHelper::BUCKET));
+		REQUIRE(StringUtil::Contains(observation.authorization, "Credential=" + string(S3TestHelper::FRESH_KEY_ID)));
+		REQUIRE(StringUtil::Contains(observation.authorization, "SignedHeaders="));
+		REQUIRE(!MockS3HeaderValues(observation, "x-amz-date").empty());
+		saw_head |= observation.method == "HEAD";
+		saw_range_get |= observation.method == "GET" && !observation.range.empty();
+	}
+	REQUIRE(saw_head);
+	REQUIRE(saw_range_get);
+}
+
+TEST_CASE("A default-scoped s3 secret never touches http urls", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	// no SCOPE: the default s3://-style scopes apply, so the http url stays a plain unsigned request
+	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
+CREATE SECRET default_scoped (
+	TYPE S3,
+	KEY_ID '%s',
+	SECRET '%s',
+	REGION 'us-east-1',
+	ENDPOINT '%s',
+	USE_SSL false,
+	URL_STYLE 'path'
+))",
+	                                                       S3TestHelper::FRESH_KEY_ID, S3TestHelper::FRESH_SECRET,
+	                                                       f.server.Endpoint()));
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.authorization.empty());
+	}
+}
+
+TEST_CASE("A secret scoped to another http prefix does not sign", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	f.CreateSecret("other_host", "http://other.example/");
+	f.CreateSecret("other_bucket", "http://" + f.server.Endpoint() + "/another-bucket/");
+
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.authorization.empty());
+	}
+}
+
+TEST_CASE("A raw transport-manager session to a scoped http url is signed", "[s3][sign_http_urls]") {
+	// core's extension installer fetches over GetHTTPTransportManager().CreateSession(context, url), never through
+	// the file system; this is the path that makes INSTALL from a private repository work
+	SignHttpUrlsFixture f;
+	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
+
+	f.con.BeginTransaction();
+	{
+		auto &transport_manager = f.db.instance->config.GetHTTPTransportManager();
+		auto session = transport_manager.CreateSession(*f.con.context, f.HttpObjectUrl());
+		GetRequestInfo get_request(f.HttpObjectUrl(), HTTPHeaders(), session.Parameters(), nullptr, nullptr);
+		auto response = session.Request(get_request);
+		REQUIRE(response);
+		REQUIRE(response->Success());
+		REQUIRE(response->body == f.server.ObjectData());
+	}
+	f.con.Rollback();
+
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 1);
+	REQUIRE(observations[0].method == "GET");
+	REQUIRE(StringUtil::Contains(observations[0].authorization, "Credential=" + string(S3TestHelper::FRESH_KEY_ID)));
+	REQUIRE(!MockS3HeaderValues(observations[0], "x-amz-date").empty());
+}
+
+TEST_CASE("Every attempt of a retried request is signed", "[s3][sign_http_urls]") {
+	auto config = SignHttpUrlsFixture::MakeConfig();
+	config.failures.transient_get_failures = 1;
+	config.failures.failure_is_request_timeout = true;
+	SignHttpUrlsFixture f(std::move(config));
+	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
+
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	idx_t get_attempts = 0;
+	for (auto &observation : observations) {
+		if (observation.method != "GET") {
+			continue;
+		}
+		get_attempts++;
+		REQUIRE(StringUtil::Contains(observation.authorization, "Credential=" + string(S3TestHelper::FRESH_KEY_ID)));
+		REQUIRE(!MockS3HeaderValues(observation, "x-amz-date").empty());
+	}
+	REQUIRE(get_attempts >= 2);
+}
+
+TEST_CASE("A bearer-only GCS secret scoped to an http url sends its bearer token", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
+CREATE SECRET gcs_bearer (
+	TYPE GCS,
+	SCOPE 'http://%s/',
+	BEARER_TOKEN 'gcs-bearer-token',
+	ENDPOINT '%s',
+	USE_SSL false,
+	URL_STYLE 'path'
+))",
+	                                                       f.server.Endpoint(), f.server.Endpoint()));
+	f.con.BeginTransaction();
+	{
+		ClientContextFileOpener opener(*f.con.context);
+		FileOpenerInfo info;
+		info.file.path = f.HttpObjectUrl();
+		auto params = S3AuthResolver::Resolve(&opener, info);
+		REQUIRE(params.GetProvider().GetType() == S3ProviderType::GCS);
+	}
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	f.con.Rollback();
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.authorization == "Bearer gcs-bearer-token");
+	}
+}
+
+TEST_CASE("An https amazonaws url resolves bucket and region from its host", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	// the secret names no ENDPOINT and a different REGION; the AWS host is fully determined and wins
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET aws_regional (
+	TYPE S3,
+	SCOPE 'https://my-bucket.s3.eu-west-1.amazonaws.com/',
+	KEY_ID 'AWS_KEY',
+	SECRET 'AWS_SECRET',
+	REGION 'us-east-1'
+))");
+	auto url = string("https://my-bucket.s3.eu-west-1.amazonaws.com/some/key.parquet");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = url;
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	REQUIRE(params.GetCredentials().region == "eu-west-1");
+	REQUIRE(params.GetURLParams().endpoint_mode == S3EndpointMode::AUTOMATIC);
+	REQUIRE(params.GetURLParams().endpoint.GetHost() == "s3.eu-west-1.amazonaws.com");
+	auto parsed = S3Url::Parse(url, params);
+	REQUIRE(parsed.GetBucket() == "my-bucket");
+	REQUIRE(parsed.GetKey() == "some/key.parquet");
+	REQUIRE(parsed.GetHost() == "my-bucket.s3.eu-west-1.amazonaws.com");
+	REQUIRE(parsed.GetEncodedPath() == "/some/key.parquet");
+	REQUIRE(f.server.Observations().empty());
+}
+
+TEST_CASE("A path-style amazonaws url reads bucket off the path and region off the host", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET aws_path (
+	TYPE S3,
+	SCOPE 'https://s3.eu-central-1.amazonaws.com/',
+	KEY_ID 'AWS_KEY',
+	SECRET 'AWS_SECRET'
+))");
+	auto url = string("https://s3.eu-central-1.amazonaws.com/my-bucket/dir/file.csv");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = url;
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	REQUIRE(params.GetCredentials().region == "eu-central-1");
+	auto parsed = S3Url::Parse(url, params);
+	REQUIRE(parsed.GetBucket() == "my-bucket");
+	REQUIRE(parsed.GetKey() == "dir/file.csv");
+	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/dir/file.csv");
+}
+
+TEST_CASE("The legacy global amazonaws endpoint takes the region from the secret", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET aws_legacy (
+	TYPE S3,
+	SCOPE 'https://s3.amazonaws.com/',
+	KEY_ID 'AWS_KEY',
+	SECRET 'AWS_SECRET',
+	REGION 'ap-southeast-2'
+))");
+	auto url = string("https://s3.amazonaws.com/my-bucket/key.csv");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = url;
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	REQUIRE(params.GetCredentials().region == "ap-southeast-2");
+	auto parsed = S3Url::Parse(url, params);
+	REQUIRE(parsed.GetBucket() == "my-bucket");
+	REQUIRE(parsed.GetKey() == "key.csv");
+}
+
+TEST_CASE("A non-AWS host that is not the secret's endpoint is not refused", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	// the user named the host in the scope; without URL_STYLE the first path segment is the bucket
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET own_host (
+	TYPE S3,
+	SCOPE 'https://storage.example.org/',
+	KEY_ID 'OWN_KEY',
+	SECRET 'OWN_SECRET',
+	REGION 'auto'
+))");
+	auto url = string("https://storage.example.org/my-bucket/a/b.parquet");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = url;
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	// the url's own host becomes the endpoint, so the first path segment is the bucket
+	REQUIRE(params.GetURLParams().endpoint.GetHost() == "storage.example.org");
+	auto parsed = S3Url::Parse(url, params);
+	REQUIRE(parsed.GetBucket() == "my-bucket");
+	REQUIRE(parsed.GetKey() == "a/b.parquet");
+	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/a/b.parquet");
+}
+
+TEST_CASE("A virtual-hosted bucket below the secret's endpoint parses vhost-style", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET vhost_endpoint (
+	TYPE S3,
+	SCOPE 'https://my-bucket.storage.example.org/',
+	KEY_ID 'OWN_KEY',
+	SECRET 'OWN_SECRET',
+	REGION 'auto',
+	ENDPOINT 'storage.example.org'
+))");
+	auto url = string("https://my-bucket.storage.example.org/a/b.parquet");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = url;
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	auto parsed = S3Url::Parse(url, params);
+	REQUIRE(parsed.GetBucket() == "my-bucket");
+	REQUIRE(parsed.GetKey() == "a/b.parquet");
+	// a virtual-hosted request's path carries only the key
+	REQUIRE(parsed.GetEncodedPath() == "/a/b.parquet");
+	REQUIRE(parsed.GetHost() == "my-bucket.storage.example.org");
+}
+
+TEST_CASE("The signed canonical path is the request path re-encoded the S3 way", "[s3][sign_http_urls]") {
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET encoder (
+	TYPE S3,
+	SCOPE 'https://s3.eu-west-1.amazonaws.com/',
+	KEY_ID 'AWS_KEY',
+	SECRET 'AWS_SECRET'
+))");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = "https://s3.eu-west-1.amazonaws.com/b/with space/a%2Bb.csv";
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	auto parsed = S3Url::Parse(info.file.path, params);
+	// '+' in a path is a literal plus, not an encoded space, and spaces encode as %20
+	REQUIRE(parsed.GetKey() == "with space/a+b.csv");
+	REQUIRE(parsed.GetEncodedPath() == "/b/with%20space/a%2Bb.csv");
+}

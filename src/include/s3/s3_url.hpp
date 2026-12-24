@@ -48,6 +48,18 @@ private:
 
 enum class S3URLEncodeMode : uint8_t { PATH, QUERY_COMPONENT };
 
+//! The host a plain http(s) url names, and what its shape says when it is an AWS S3 endpoint
+struct S3HttpHostInfo {
+	//! The url's host (with port when present), verbatim
+	string host;
+	//! Whether the host is an AWS S3 endpoint: s3[.region].amazonaws.com, bare or with a bucket label in front
+	bool is_aws = false;
+	//! The region the AWS host names; empty for the legacy global endpoint
+	string region;
+	//! The bucket a virtual-hosted AWS host names; empty for path-style AWS hosts
+	string bucket;
+};
+
 struct S3Url {
 	static string Decode(const string &input);
 	static string Encode(const string &input, S3URLEncodeMode mode);
@@ -56,9 +68,13 @@ struct S3Url {
 	static string GetDisplayUrl(const string &url, const S3AuthParams &params);
 	//! Translate an unversioned S3 or GCS copy-source reference to a filesystem path
 	static string GetCopySourcePath(string source, const S3AuthParams &params);
+	//! Read the host off a plain http(s) url, and bucket and region off its shape when it is an AWS endpoint
+	static S3HttpHostInfo ParseHttpHost(const string &url);
+
+	static unordered_map<string, string> ParseQueryParameters(const string &url_query_param);
 
 private:
-	static unordered_map<string, string> ParseQueryParameters(const string &url_query_param);
+	static ParsedS3Url ParseHttpUrl(const string &url, const S3AuthParams &params, const string &prefix);
 	static void ReadQueryParams(const string &url_query_param, S3AuthConfig &config);
 };
 

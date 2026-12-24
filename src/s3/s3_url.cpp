@@ -1,4 +1,5 @@
 #include "s3/s3_url.hpp"
+#include "s3/s3_provider.hpp"
 
 #include "duckdb/common/string_util.hpp"
 
@@ -172,11 +173,142 @@ string S3Url::GetDisplayUrl(const string &url, const S3AuthParams &params) {
 	return query_position == string::npos ? url : url.substr(0, query_position);
 }
 
+S3HttpHostInfo S3Url::ParseHttpHost(const string &url) {
+	S3HttpHostInfo result;
+	auto scheme_end = url.find("://");
+	auto host_start = scheme_end == string::npos ? 0 : scheme_end + 3;
+	auto host_end = url.find('/', host_start);
+	result.host = url.substr(host_start, host_end == string::npos ? string::npos : host_end - host_start);
+
+	static const string AWS_SUFFIX = ".amazonaws.com";
+	auto host = StringUtil::Lower(result.host);
+	// AWS endpoints carry no port; a host with one is some other server
+	if (!StringUtil::EndsWith(host, AWS_SUFFIX) || host.find(':') != string::npos) {
+		return result;
+	}
+	auto labels = host.substr(0, host.size() - AWS_SUFFIX.size());
+	string region;
+	if (labels == "s3") {
+		// path style on the legacy global endpoint: s3.amazonaws.com/bucket
+		result.is_aws = true;
+	} else if (StringUtil::StartsWith(labels, "s3.")) {
+		// path style on a regional endpoint: s3.<region>.amazonaws.com/bucket
+		region = labels.substr(3);
+	} else if (StringUtil::EndsWith(labels, ".s3")) {
+		// virtual-hosted on the legacy global endpoint: <bucket>.s3.amazonaws.com
+		result.is_aws = true;
+		result.bucket = result.host.substr(0, labels.size() - 3);
+	} else {
+		auto separator = labels.find(".s3.");
+		if (separator == string::npos || separator == 0) {
+			return result;
+		}
+		// virtual-hosted on a regional endpoint: <bucket>.s3.<region>.amazonaws.com
+		region = labels.substr(separator + 4);
+		result.bucket = result.host.substr(0, separator);
+	}
+	if (!region.empty()) {
+		// a region is a single label; anything else (dualstack, accesspoint, ...) is out of scope
+		if (region.find('.') != string::npos) {
+			return S3HttpHostInfo {result.host, false, "", ""};
+		}
+		result.is_aws = true;
+		result.region = std::move(region);
+	}
+	return result;
+}
+
+//! A plain http(s) url an s3-type secret signs names the request target directly: the host is used as written, and
+//! bucket and key are read off it. Path style when the host is the secret's endpoint (http://endpoint/bucket/key),
+//! virtual-hosted when the host is a bucket below it (http://bucket.endpoint/key); an AWS host carries the style in
+//! its shape. Any other host was named on purpose (the user scoped a secret to it), so it is not refused: the first
+//! path segment is the bucket, unless URL_STYLE says the bucket is the host's first label.
+ParsedS3Url S3Url::ParseHttpUrl(const string &url, const S3AuthParams &params, const string &prefix) {
+	D_ASSERT(StringUtil::CIStartsWith(url, prefix));
+	auto host_start = prefix.size();
+	auto path_start = url.find('/', host_start);
+	if (path_start == string::npos) {
+		throw IOException("URL needs to contain a '/' after the host");
+	}
+	auto request_host = url.substr(host_start, path_start - host_start);
+	auto rest = url.substr(path_start);
+	string query_string;
+	auto question_pos = rest.find('?');
+	if (question_pos != string::npos) {
+		query_string = rest.substr(question_pos + 1);
+		rest = rest.substr(0, question_pos);
+	}
+	// The path arrives percent-encoded; decoding and re-encoding below yields the canonical form the signature
+	// covers, which is how S3-compatible servers recompute it. '+' stays itself: in a path it is a literal
+	// character, not an encoded space.
+	auto path = StringUtil::URLDecode(rest, false);
+
+	auto host = StringUtil::Lower(request_host);
+	auto endpoint = StringUtil::Lower(params.GetURLParams().endpoint.GetAuthority());
+	auto host_info = ParseHttpHost(url);
+	string bucket;
+	string key;
+	bool use_path = false;
+	auto take_bucket_from_path = [&]() {
+		auto bucket_end = path.find('/', 1);
+		bucket = path.substr(1, bucket_end == string::npos ? string::npos : bucket_end - 1);
+		key = bucket_end == string::npos ? string() : path.substr(bucket_end);
+		use_path = true;
+	};
+	if (host == endpoint) {
+		take_bucket_from_path();
+	} else if (StringUtil::EndsWith(host, "." + endpoint)) {
+		bucket = request_host.substr(0, host.size() - endpoint.size() - 1);
+		key = path;
+	} else if (host_info.is_aws && host_info.bucket.empty()) {
+		take_bucket_from_path();
+	} else if (host_info.is_aws) {
+		bucket = host_info.bucket;
+		key = path;
+	} else if (params.GetURLParams().style == S3URLStyle::VIRTUAL_HOSTED && host.find('.') != string::npos) {
+		bucket = request_host.substr(0, host.find('.'));
+		key = path;
+	} else {
+		take_bucket_from_path();
+	}
+	if (bucket.empty()) {
+		throw IOException("URL needs to contain a bucket name");
+	}
+	if (key.empty() || key == "/") {
+		throw IOException("URL needs to contain key");
+	}
+
+	string encoded_path;
+	if (use_path) {
+		encoded_path = "/" + Encode(bucket, S3URLEncodeMode::PATH);
+	}
+	auto encoded_bucket_path = encoded_path.empty() ? "/" : encoded_path + "/";
+	encoded_path += Encode(key, S3URLEncodeMode::PATH);
+
+	ParsedS3Url result;
+	if (!query_string.empty()) {
+		auto query_params = ParseQueryParameters(query_string);
+		result.object_version = S3Provider::ParseObjectVersion(params.GetProvider().GetType(), query_params);
+	}
+	result.prefix = prefix;
+	result.bucket = std::move(bucket);
+	result.key = key.substr(1);
+	result.query_string = std::move(query_string);
+	result.host = std::move(request_host);
+	result.encoded_path = std::move(encoded_path);
+	result.encoded_bucket_path = std::move(encoded_bucket_path);
+	result.use_ssl = StringUtil::CIStartsWith(prefix, "https://");
+	return result;
+}
+
 ParsedS3Url S3Url::Parse(const string &url, const S3AuthParams &params) {
 	string prefix, host, bucket, key, encoded_path, encoded_bucket_path, query_string;
 
 	auto &route = params.GetProvider().GetRoute();
 	prefix = route.prefix;
+	if (route.origin == S3UrlSchemeOrigin::HTTP) {
+		return ParseHttpUrl(url, params, prefix);
+	}
 	D_ASSERT(StringUtil::CIStartsWith(url, prefix));
 	auto prefix_end_pos = url.find("//") + 2;
 	auto slash_pos = url.find('/', prefix_end_pos);

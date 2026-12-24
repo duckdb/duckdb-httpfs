@@ -111,6 +111,26 @@ struct S3AuthConfig {
 	S3AuthRequestOptions request_options;
 };
 
+//! Exposes the name and type of the secret the core reader matched
+class S3NamedSecretReader : public KeyValueSecretReader {
+public:
+	using KeyValueSecretReader::KeyValueSecretReader;
+	explicit S3NamedSecretReader(const KeyValueSecretReader &reader) : KeyValueSecretReader(reader) {
+	}
+
+	string GetSecretName() const {
+		return secret ? secret->GetName().GetIdentifierName() : string();
+	}
+
+	string GetSecretType() const {
+		return secret ? secret->GetType().GetIdentifierName() : string();
+	}
+	//! Whether the matched secret covers the url through an http(s) scope entry that names a host. A hostless entry
+	//! ("https://") is refused at CREATE SECRET by this extension; a secret another provider or an older build
+	//! created with one must not opt every http(s) url into signing either
+	bool HasHostedHttpScopeFor(const string &url) const;
+};
+
 class S3KeyValueReader {
 public:
 	S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpenerInfo> info, const char **secret_types,
@@ -135,6 +155,16 @@ public:
 		return reader.TryGetSecretKey(secret_key, value_out);
 	}
 
+	//! The name of the secret the path matched; empty when no secret matched
+	string GetSecretName() const {
+		return reader.GetSecretName();
+	}
+
+	//! The type of the secret the path matched; empty when no secret matched
+	string GetSecretType() const {
+		return reader.GetSecretType();
+	}
+
 	template <class TYPE>
 	SettingLookupResult TryGetSecretKeysOrSetting(const Identifier &secret_key, const Identifier &legacy_secret_key,
 	                                              const Identifier &setting_name, TYPE &result) {
@@ -155,7 +185,7 @@ public:
 
 private:
 	bool use_env_variables_for_secret_settings;
-	KeyValueSecretReader reader;
+	S3NamedSecretReader reader;
 };
 
 class S3AuthParams {
