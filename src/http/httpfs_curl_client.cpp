@@ -196,11 +196,8 @@ static bool CurlObeysRedirectCodes() {
 #endif
 }
 
-// Headers that describe the request body; a 303 turns the request into a bodyless GET, which must
-// not carry them. This set defines the 303 policy, but only the explicit loop below can enforce it:
-// native curl following replays the caller's header list verbatim (no per-hop editing), and the
-// vendored cpp-httplib clears ALL request headers on a 303. The per-mode behaviour is pinned by
-// http_redirect_policy_test.cpp.
+// Body headers removed when the explicit redirect loop turns a 303 into a GET.
+// Native curl following replays caller headers without per-hop filtering.
 static bool IsBodyHeader(const string &name) {
 	return StringUtil::CIEquals(name, "Content-Length") || StringUtil::CIEquals(name, "Content-Type") ||
 	       StringUtil::CIEquals(name, "Content-MD5") || StringUtil::CIEquals(name, "x-amz-content-sha256") ||
