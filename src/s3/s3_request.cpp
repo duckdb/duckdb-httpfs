@@ -932,7 +932,7 @@ string S3RequestUtil::GetPayloadHash(EncryptionUtil &encryption_util, const_data
 }
 
 S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &url,
-                                          string &result, const_data_ptr_t buffer_in, idx_t buffer_in_len,
+                                          const_data_ptr_t buffer_in, idx_t buffer_in_len,
                                           const S3RequestQuery &query) {
 	if (S3RequestUtil::GetOperationInfo(operation).request_type != RequestType::POST_REQUEST) {
 		throw InternalException("S3 PostRequest requires a POST operation");
@@ -943,13 +943,11 @@ S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3Request
 	    GetEncryptionUtil(), session,
 	    S3RequestSpec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""},
 	    [&](S3RequestData &request_data) {
-		    result.clear();
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    auto response =
-		        RunPostRequest(request_data.target, request_data.headers, params, result, buffer_in, buffer_in_len,
-		                       [&](BaseRequest &request) {
-			                       return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                       });
+		    auto response = RunPostRequest(
+		        request_data.target, request_data.headers, params, buffer_in, buffer_in_len, [&](BaseRequest &request) {
+			        return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		        });
 		    return HTTPResultBase {std::move(response)};
 	    });
 }

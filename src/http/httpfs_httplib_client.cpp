@@ -215,17 +215,18 @@ public:
 		if (req.headers.find("Content-Type") == req.headers.end()) {
 			req.headers.emplace("Content-Type", "application/octet-stream");
 		}
+		string response_body;
 		req.content_receiver = [&](const char *data, size_t data_length, uint64_t /*offset*/,
 		                           uint64_t /*total_length*/) {
-			info.buffer_out += string(data, data_length);
+			response_body.append(data, data_length);
 			return true;
 		};
 		// First assign body, this is the body that will be uploaded
 		req.body.assign(const_char_ptr_cast(info.buffer_in), info.buffer_in_len);
 		auto transformed_req = TransformResult(client->send(req));
-		transformed_req->body = info.buffer_out;
+		transformed_req->body = std::move(response_body);
 		if (state) {
-			state->RecordBytesReceived(info.buffer_out.size());
+			state->RecordBytesReceived(transformed_req->body.size());
 		}
 		return transformed_req;
 	}
