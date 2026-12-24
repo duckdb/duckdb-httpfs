@@ -1,5 +1,6 @@
 #include "s3/s3_upload_session.hpp"
 
+#include "s3/s3_provider.hpp"
 #include "s3/s3_request.hpp"
 #include "s3/s3_url.hpp"
 #include "s3/s3_xml_response.hpp"
@@ -8,7 +9,9 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/uuid.hpp"
 
+#include <cerrno>
 #include <cstring>
 
 namespace duckdb {
@@ -55,8 +58,10 @@ void S3UploadSession::WriteClaim::Fail(ErrorData error, FailureDisposition dispo
 }
 
 S3UploadSession::S3UploadSession(S3FileSystem &s3fs_p, shared_ptr<HTTPRequestSession> request_session_p, string path_p,
-                                 S3UploadConfig config_p)
-    : s3fs(s3fs_p), request_session(std::move(request_session_p)), path(std::move(path_p)), config(config_p) {
+                                 S3UploadConfig config_p, bool exclusive_create_p)
+    : s3fs(s3fs_p), request_session(std::move(request_session_p)), path(std::move(path_p)), config(config_p),
+      exclusive_create(exclusive_create_p),
+      create_token(exclusive_create_p ? UUID::ToString(UUID::GenerateRandomUUID()) : string()) {
 }
 
 S3UploadSession::~S3UploadSession() noexcept = default;
@@ -351,8 +356,10 @@ string S3UploadSession::InitializeMultipartUpload(FailureDisposition &dispositio
 	string result;
 	// An upload may be created even if its ID never reaches us.
 	disposition = FailureDisposition::AMBIGUOUS;
-	auto request_result = s3fs.get().PostRequest(*request_session, S3RequestOperation::CREATE_MULTIPART_UPLOAD, path,
-	                                             result, nullptr, 0, S3RequestQuery({{"uploads", ""}}));
+	// The token goes with the upload's metadata into the object that CompleteMultipartUpload publishes
+	auto request_result =
+	    s3fs.get().PostRequest(*request_session, S3RequestOperation::CREATE_MULTIPART_UPLOAD, path, result, nullptr, 0,
+	                           S3RequestQuery({{"uploads", ""}}), GetCreateCondition(CreateRequest::INITIATE));
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
 	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
@@ -457,12 +464,128 @@ S3RequestResult S3UploadSession::RunUploadRequest(S3RequestOperation operation, 
 	return result;
 }
 
-void S3UploadSession::UploadObject(const_data_ptr_t data, idx_t size) {
-	auto request_result = RunUploadRequest(S3RequestOperation::PUT_OBJECT, data, size, S3RequestQuery());
-	auto &response = request_result.response;
-	if (response->status != HTTPStatusCode::OK_200 && response->status != HTTPStatusCode::Created_201) {
-		throw GetStatusError(*response, request_result.context);
+// The headers of an exclusive create: PutObject carries both the condition and the token; CreateMultipartUpload the
+// token, which the upload's metadata takes into the published object; CompleteMultipartUpload the condition
+S3CreateCondition S3UploadSession::GetCreateCondition(CreateRequest request) const {
+	S3CreateCondition result;
+	if (exclusive_create) {
+		result.if_absent = request != CreateRequest::INITIATE;
+		if (request != CreateRequest::COMPLETE) {
+			result.token = create_token;
+		}
 	}
+	return result;
+}
+
+// Whether the object at the path carries this session's token (see ResolveFailedPublish)
+S3UploadSession::CreateOutcome S3UploadSession::CheckCreateOutcome() {
+	D_ASSERT(exclusive_create);
+	try {
+		auto request_result = s3fs.get().HeadRequest(*request_session, path);
+		auto &response = *request_result.response;
+		if (response.HasRequestError()) {
+			return CreateOutcome::UNKNOWN;
+		}
+		if (response.status == HTTPStatusCode::NotFound_404) {
+			return CreateOutcome::MISSING;
+		}
+		if (response.status != HTTPStatusCode::OK_200) {
+			return CreateOutcome::UNKNOWN;
+		}
+		return S3Provider::HasCreateToken(response.headers, create_token) ? CreateOutcome::OURS : CreateOutcome::OTHER;
+	} catch (std::exception &) {
+		return CreateOutcome::UNKNOWN;
+	}
+}
+
+void S3UploadSession::ThrowAlreadyExists() {
+	throw IOException({{"errno", std::to_string(EEXIST)}},
+	                  "Unable to write URL \"%s\" for exclusive create: it already exists", GetDisplayPath());
+}
+
+void S3UploadSession::UploadObject(const_data_ptr_t data, idx_t size) {
+	std::exception_ptr error;
+	Refusal refusal = Refusal::NONE;
+	try {
+		auto request_result = s3fs.get().PutRequest(*request_session, S3RequestOperation::PUT_OBJECT, path, data, size,
+		                                            S3RequestQuery(), GetCreateCondition(CreateRequest::PUT));
+		auto &response = *request_result.response;
+		HTTPFSUtil::ThrowIfRequestError(response, RequestType::PUT_REQUEST, request_result.context.display_url);
+		if (response.status == HTTPStatusCode::OK_200 || response.status == HTTPStatusCode::Created_201) {
+			return;
+		}
+		refusal = GetRefusal(response);
+		error = std::make_exception_ptr(GetStatusError(response, request_result.context));
+	} catch (std::exception &) {
+		// No answer, or thrown during the request (a credential refresh, an interrupt in a back-off)
+		error = std::current_exception();
+	}
+	// A single PUT leaves no upload to clean up, so its disposition does not matter
+	FinishFailedPublish(refusal, error, nullptr);
+}
+
+S3UploadSession::Refusal S3UploadSession::GetRefusal(const HTTPResponse &response, const string &error_code) {
+	if (response.HasRequestError()) {
+		return Refusal::NONE;
+	}
+	if (response.status == HTTPStatusCode::PreconditionFailed_412 || error_code == "PreconditionFailed") {
+		return Refusal::PRECONDITION_FAILED;
+	}
+	if (response.status == HTTPStatusCode::Conflict_409 || error_code == "ConditionalRequestConflict") {
+		return Refusal::CONFLICT;
+	}
+	return Refusal::NONE;
+}
+
+// Whatever the last answer to an exclusive publish was, an earlier attempt may have published: core resends a
+// PutObject after a dropped connection or a 5xx, and S3RequestExecutor resends a publish after throttling, a
+// RequestTimeout or a 5xx (and a PutObject after a conditional-write conflict), so the last attempt can fail in its
+// own way after an earlier one went through. The token in the object decides.
+S3UploadSession::PublishResolution S3UploadSession::ResolveFailedPublish(Refusal refusal) {
+	D_ASSERT(exclusive_create);
+	switch (CheckCreateOutcome()) {
+	case CreateOutcome::OURS:
+		return PublishResolution::PUBLISHED;
+	case CreateOutcome::OTHER:
+		// A refusal (412, or 409 for overlapping conditional writes) with another writer's object is "exists";
+		// another failure is reported as it came
+		return refusal == Refusal::NONE ? PublishResolution::ORIGINAL_ERROR : PublishResolution::ALREADY_EXISTS;
+	case CreateOutcome::MISSING:
+		return PublishResolution::ORIGINAL_ERROR;
+	case CreateOutcome::UNKNOWN:
+		return PublishResolution::UNKNOWN_OUTCOME;
+	}
+	throw InternalException("Unknown S3 create outcome");
+}
+
+void S3UploadSession::FinishFailedPublish(Refusal refusal, std::exception_ptr error,
+                                          optional_ptr<FailureDisposition> disposition) {
+	D_ASSERT(error);
+	if (!exclusive_create) {
+		std::rethrow_exception(error);
+	}
+	switch (ResolveFailedPublish(refusal)) {
+	case PublishResolution::PUBLISHED:
+		return;
+	case PublishResolution::ALREADY_EXISTS:
+		if (disposition) {
+			*disposition = FailureDisposition::DEFINITIVE;
+		}
+		ThrowAlreadyExists();
+	case PublishResolution::ORIGINAL_ERROR:
+		std::rethrow_exception(error);
+	case PublishResolution::UNKNOWN_OUTCOME:
+		// After a refusal (412 or 409) the server has answered that this request did not publish, and AWS asks for a
+		// new multipart upload after a completion 409: a definitive failure, so the upload is aborted. An abort does
+		// not remove an object that an earlier attempt published. Otherwise the outcome stays ambiguous.
+		if (disposition) {
+			*disposition = refusal == Refusal::NONE ? FailureDisposition::AMBIGUOUS : FailureDisposition::DEFINITIVE;
+		}
+		throw IOException("S3 exclusive create of \"%s\" has an unknown outcome: the publish was not confirmed, and "
+		                  "whether the object is this upload's could not be checked",
+		                  GetDisplayPath());
+	}
+	throw InternalException("Unknown S3 publish resolution");
 }
 
 void S3UploadSession::UploadPart(PreparedPart &part) {
@@ -520,37 +643,49 @@ void S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
 	auto completion_body = S3XMLWriter::WriteCompleteMultipartUploadRequest(snapshot.etags);
 
 	S3RequestQuery query {{"uploadId", *snapshot.upload_id}};
-	string result;
+	std::exception_ptr error;
+	Refusal refusal = Refusal::NONE;
 	// Completion may succeed even if receiving or processing its response fails.
 	// Only a complete rejection permits abort.
 	disposition = FailureDisposition::AMBIGUOUS;
-	auto request_result =
-	    s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path, result,
-	                           const_data_ptr_cast(completion_body.data()), completion_body.size(), query);
-	auto &response = request_result.response;
-	auto &request_context = request_result.context;
-	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
-	if (!IsSuccessfulStatus(response->status)) {
-		disposition = FailureDisposition::DEFINITIVE;
-		throw GetStatusError(*response, request_context);
+	try {
+		string result;
+		auto request_result =
+		    s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path, result,
+		                           const_data_ptr_cast(completion_body.data()), completion_body.size(), query,
+		                           GetCreateCondition(CreateRequest::COMPLETE));
+		auto &response = *request_result.response;
+		auto &request_context = request_result.context;
+		HTTPFSUtil::ThrowIfRequestError(response, RequestType::POST_REQUEST, request_context.display_url);
+		S3XMLResponse parsed_response;
+		if (!IsSuccessfulStatus(response.status)) {
+			disposition = FailureDisposition::DEFINITIVE;
+			refusal = GetRefusal(response);
+			error = std::make_exception_ptr(GetStatusError(response, request_context));
+		} else if (!S3XMLResponseParser::TryParse(result, parsed_response)) {
+			error = std::make_exception_ptr(IOException(
+			    "S3 multipart upload completion for \"%s\" returned malformed XML.", request_context.display_url));
+		} else if (parsed_response.type == S3XMLResponseType::ERROR) {
+			// CompleteMultipartUpload can answer HTTP 200 with an error document (AWS S3 API reference), the
+			// refusal of the condition included
+			disposition = FailureDisposition::DEFINITIVE;
+			refusal = GetRefusal(response, parsed_response.error_code);
+			error = std::make_exception_ptr(HTTPException(
+			    response, "S3 multipart upload completion for \"%s\" failed: %s%s%s", request_context.display_url,
+			    parsed_response.error_code.empty() ? "S3 returned an embedded error" : parsed_response.error_code,
+			    parsed_response.error_message.empty() ? "" : ": ", parsed_response.error_message));
+		} else if (parsed_response.type != S3XMLResponseType::MULTIPART_COMPLETION) {
+			error = std::make_exception_ptr(
+			    IOException("S3 multipart upload completion for \"%s\" returned an unrecognized response.",
+			                request_context.display_url));
+		} else {
+			return;
+		}
+	} catch (std::exception &) {
+		// No answer, or thrown during the request (a credential refresh, an interrupt in a back-off)
+		error = std::current_exception();
 	}
-
-	S3XMLResponse parsed_response;
-	if (!S3XMLResponseParser::TryParse(result, parsed_response)) {
-		throw IOException("S3 multipart upload completion for \"%s\" returned malformed XML.",
-		                  request_context.display_url);
-	}
-	if (parsed_response.type == S3XMLResponseType::ERROR) {
-		disposition = FailureDisposition::DEFINITIVE;
-		throw HTTPException(
-		    *response, "S3 multipart upload completion for \"%s\" failed: %s%s%s", request_context.display_url,
-		    parsed_response.error_code.empty() ? "S3 returned an embedded error" : parsed_response.error_code,
-		    parsed_response.error_message.empty() ? "" : ": ", parsed_response.error_message);
-	}
-	if (parsed_response.type != S3XMLResponseType::MULTIPART_COMPLETION) {
-		throw IOException("S3 multipart upload completion for \"%s\" returned an unrecognized response.",
-		                  request_context.display_url);
-	}
+	FinishFailedPublish(refusal, error, &disposition);
 }
 
 string S3UploadSession::GetDisplayPath() const {
