@@ -88,6 +88,40 @@ static ssize_t WriteMockResponseHeaders(httplib::Stream &stream, httplib::Header
 	return end_size < 0 ? end_size : total_size + end_size;
 }
 
+static void SetChunkedResponse(httplib::Response &response, const string &data,
+                               const vector<pair<string, string>> &response_trailers, bool truncate = false) {
+	httplib::Headers trailers;
+	string trailer_names;
+	for (const auto &trailer : response_trailers) {
+		if (trailers.count(trailer.first) == 0) {
+			trailer_names += (trailer_names.empty() ? "" : ", ") + trailer.first;
+		}
+		trailers.emplace(trailer.first, trailer.second);
+	}
+	if (!trailer_names.empty()) {
+		response.set_header("Trailer", trailer_names);
+	}
+	response.body.clear();
+	response.set_chunked_content_provider("application/octet-stream",
+	                                      [&data, trailers, truncate](size_t offset, httplib::DataSink &sink) {
+		                                      if (offset >= data.size()) {
+			                                      if (truncate) {
+				                                      return false;
+			                                      }
+			                                      sink.done_with_trailer(trailers);
+			                                      return true;
+		                                      }
+		                                      const auto length = MinValue<size_t>(7, data.size() - offset);
+		                                      if (!sink.write(data.data() + offset, length)) {
+			                                      return false;
+		                                      }
+		                                      if (offset + length == data.size() && !truncate) {
+			                                      sink.done_with_trailer(trailers);
+		                                      }
+		                                      return true;
+	                                      });
+}
+
 static string ExtractCredentialKey(const string &authorization) {
 	auto credential_pos = authorization.find("Credential=");
 	if (credential_pos == string::npos) {
@@ -1430,7 +1464,7 @@ public:
 
 			auto range = GetHeader(request, "Range");
 			if (range.empty()) {
-				response.status = 200;
+				response.status = config.full_get.status;
 				SetGetHeaders(response, generation);
 				for (const auto &header : config.full_get.response_headers) {
 					response.headers.erase(header.first);
@@ -1456,21 +1490,8 @@ public:
 					return;
 				}
 				if (config.full_get.chunked) {
-					response.set_chunked_content_provider(
-					    "application/octet-stream", [this, &data](size_t offset, httplib::DataSink &sink) {
-						    if (offset >= data.size()) {
-							    sink.done();
-							    return true;
-						    }
-						    const auto length = MinValue<size_t>(7, data.size() - offset);
-						    if (!sink.write(data.data() + offset, length)) {
-							    return false;
-						    }
-						    if (offset + length == data.size()) {
-							    sink.done();
-						    }
-						    return true;
-					    });
+					SetChunkedResponse(response, data, config.full_get.response_trailers,
+					                   config.full_get.truncate_chunked);
 					Record(request, response.status);
 					return;
 				}
@@ -1677,6 +1698,10 @@ public:
 			server.Options(route_path, [this](const httplib::Request &request, httplib::Response &response) {
 				response.status = 200;
 				response.set_content(config.http_response.options_body, "application/octet-stream");
+				if (!config.http_response.options_trailers.empty()) {
+					SetChunkedResponse(response, config.http_response.options_body,
+					                   config.http_response.options_trailers);
+				}
 				Record(request, response.status);
 			});
 		}

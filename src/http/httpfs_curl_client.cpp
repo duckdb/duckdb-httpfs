@@ -22,10 +22,29 @@ static size_t RequestWriteCallback(void *contents, size_t size, size_t nmemb, vo
 	return total_size;
 }
 
+struct CURLResponseHeaders {
+	HTTPHeaders headers;
+	HTTPHeaders trailers;
+
+public:
+	void AddHeader(string name, string value) {
+		auto &fields = past_initial_header_block ? trailers : headers;
+		fields.Append(std::move(name), std::move(value));
+	}
+
+	void EndInitialHeaders() {
+		past_initial_header_block = true;
+	}
+
+private:
+	//! The closing blank line of the initial header block has been received.
+	bool past_initial_header_block = false;
+};
+
 static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
 	auto total_size = size * nmemb;
 	string header(char_ptr_cast(contents), total_size);
-	auto &header_collection = *static_cast<vector<HTTPHeaders> *>(userp);
+	auto &header_collection = *static_cast<vector<CURLResponseHeaders> *>(userp);
 
 	// Trim trailing \r\n
 	if (!header.empty() && header.back() == '\n') {
@@ -35,11 +54,17 @@ static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, v
 		}
 	}
 
-	// If header starts with HTTP/... curl has followed a redirect and we have a new Header,
-	// so we push back a new header_collection and store headers from the redirect there.
+	// Each status line starts a separate response, including redirects and informational responses.
 	if (header.rfind("HTTP/", 0) == 0) {
 		header_collection.emplace_back();
-		header_collection.back().InsertIfAbsent("__RESPONSE_STATUS__", header);
+		header_collection.back().AddHeader("__RESPONSE_STATUS__", std::move(header));
+		return total_size;
+	}
+	if (header.empty()) {
+		if (!header_collection.empty()) {
+			header_collection.back().EndInitialHeaders();
+		}
+		return total_size;
 	}
 
 	idx_t colon_pos = header.find(':');
@@ -53,7 +78,7 @@ static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, v
 		if (!value.empty() && value.front() == ' ') {
 			value.erase(0, 1);
 		}
-		header_collection.back().Append(std::move(name), std::move(value));
+		header_collection.back().AddHeader(std::move(name), std::move(value));
 	}
 	// TODO: log headers that don't follow the header format
 
@@ -173,7 +198,7 @@ struct RequestInfo {
 	string url = "";
 	string body = "";
 	uint16_t response_code = 0;
-	vector<HTTPHeaders> header_collection;
+	vector<CURLResponseHeaders> header_collection;
 };
 
 static bool curl_force_explicit_body_redirects = false;
@@ -372,17 +397,25 @@ private:
 			if (parsing_error) {
 				std::rethrow_exception(parsing_error);
 			}
-			if (delivery_state == DeliveryState::STOPPED && result == CURLE_WRITE_ERROR) {
-				result = CURLE_OK;
-			}
 			if (result == CURLE_OK && delivery_state == DeliveryState::AWAITING_HEADERS &&
 			    client.request_info->response_code != 0) {
 				// Preserve the existing final notification for responses excluded by the redirect filter.
+				if (!client.request_info->header_collection.empty()) {
+					selected_response = client.request_info->header_collection.size() - 1;
+				}
 				delivery_state = request.OnResponseHeaders(client.TransformResponseCurl(CURLE_OK, false))
 				                     ? DeliveryState::BODY
 				                     : DeliveryState::STOPPED;
 			}
-			auto response = request.FinalizeResponse(client.GetRequestError(result));
+			// Normalize intentional STOP for core without treating an aborted native transfer as complete.
+			const auto error_result =
+			    delivery_state == DeliveryState::STOPPED && result == CURLE_WRITE_ERROR ? CURLE_OK : result;
+			auto response = request.FinalizeResponse(client.GetRequestError(error_result));
+			// A followed intermediate response must not contribute trailers to the returned response.
+			if (result == CURLE_OK && selected_response.IsValid() &&
+			    selected_response.GetIndex() + 1 == client.request_info->header_collection.size()) {
+				client.AppendResponseTrailers(*response, selected_response.GetIndex());
+			}
 			if (delivery_state == DeliveryState::AWAITING_HEADERS) {
 				// Preserve a received status even if the transfer failed before completing its headers.
 				response->status = HTTPUtil::ToStatusCode(client.request_info->response_code);
@@ -443,6 +476,9 @@ private:
 			if (response_code < 200 || (response_code >= 300 && response_code < 400)) {
 				return;
 			}
+			if (!client.request_info->header_collection.empty()) {
+				selected_response = client.request_info->header_collection.size() - 1;
+			}
 			delivery_state = request.OnResponseHeaders(client.TransformResponseCurl(CURLE_OK, false))
 			                     ? DeliveryState::BODY
 			                     : DeliveryState::STOPPED;
@@ -468,6 +504,8 @@ private:
 		//! Retain metadata parsing failures until curl unwinds, core owns consumer exceptions.
 		std::exception_ptr parsing_error;
 		idx_t bytes_received = 0;
+		//! The header block delivered to core, not a later block from a followed response.
+		optional_idx selected_response;
 		DeliveryState delivery_state = DeliveryState::AWAITING_HEADERS;
 	};
 
@@ -1022,7 +1060,7 @@ private:
 		response->url = request_info->url;
 		response->reason = HTTPUtil::GetStatusMessage(status_code);
 		if (!request_info->header_collection.empty()) {
-			response->headers = request_info->header_collection.back();
+			response->headers = request_info->header_collection.back().headers;
 			// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
 			response->headers.RemoveAll("__RESPONSE_STATUS__");
 		}
@@ -1030,8 +1068,20 @@ private:
 		return response;
 	}
 
+	void AppendResponseTrailers(HTTPResponse &response, idx_t response_index) {
+		// Keep trailers combined with headers for existing consumers.
+		for (const auto &header : request_info->header_collection[response_index].trailers) {
+			if (!StringUtil::CIEquals(header.first, "__RESPONSE_STATUS__")) {
+				response.headers.Append(header.first, header.second);
+			}
+		}
+	}
+
 	unique_ptr<HTTPResponse> TransformBufferedResponseCurl(CURLcode res) {
 		auto response = TransformResponseCurl(res);
+		if (!response->HasRequestError() && !request_info->header_collection.empty()) {
+			AppendResponseTrailers(*response, request_info->header_collection.size() - 1);
+		}
 		if (state) {
 			state->RecordBytesReceived(request_info->body.size());
 		}

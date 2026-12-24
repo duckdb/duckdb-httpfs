@@ -200,10 +200,15 @@ struct MockS3RangeConfig {
 };
 
 struct MockS3FullGetConfig {
+	int32_t status = 200;
 	//! Replace these response headers on full GETs
 	vector<pair<string, string>> response_headers;
-	//! Send successful responses with chunked transfer encoding and no Content-Length
+	//! Send responses with chunked transfer encoding and no Content-Length
 	bool chunked = false;
+	//! Fields sent after the chunked response body, including repeated values
+	vector<pair<string, string>> response_trailers;
+	//! Disconnect after the body without the terminating chunk or trailers
+	bool truncate_chunked = false;
 	//! Hold the response body until ReleaseFullGet is called
 	bool block_until_released = false;
 };
@@ -219,6 +224,8 @@ struct MockS3HTTPResponseConfig {
 	//! Zero retains the default 204/200 selection based on whether a body is configured
 	int object_delete_status = 0;
 	string options_body;
+	//! Send the OPTIONS body chunked with these trailers
+	vector<pair<string, string>> options_trailers;
 };
 
 struct MockS3UploadConfig {

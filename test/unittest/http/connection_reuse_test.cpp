@@ -684,6 +684,176 @@ TEST_CASE("HTTP GET delivers final 204 headers once", "[httpfs][get-completion]"
 	CHECK(response->body.empty());
 }
 
+TEST_CASE("Curl GET preserves trailers on the delivered response", "[httpfs][curl][response-trailers]") {
+	const auto has_body = GENERATE(false, true);
+	const auto stream = GENERATE(false, true);
+	CAPTURE(has_body, stream);
+	MockS3ServerConfig config;
+	config.object.data = has_body ? "chunked response body" : "";
+	config.full_get.chunked = true;
+	config.full_get.response_headers.emplace_back("X-Repeated", "initial");
+	config.full_get.response_trailers = {{"X-Trailer-Only", "trailer"},
+	                                     {"X-Repeated", "first"},
+	                                     {"X-Repeated", "second"},
+	                                     {"__RESPONSE_STATUS__", "private"}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	GetRequestInfo request(server.HTTPPath(), HTTPHeaders(), params);
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPStatusCode::OK_200);
+		CHECK_FALSE(response.HasHeader("X-Trailer-Only"));
+		CHECK_FALSE(response.HasHeader("__RESPONSE_STATUS__"));
+		CHECK(response.headers.GetHeaderValues("X-Repeated") == vector<string> {"initial"});
+		CHECK(response.GetHeaderValue("Transfer-Encoding") == "chunked");
+		return HTTPResponseAction::CONTINUE;
+	};
+	if (stream) {
+		request.response_content_handler = [](const_data_ptr_t, idx_t) {
+			return HTTPResponseAction::CONTINUE;
+		};
+	}
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(response->GetHeaderValue("Transfer-Encoding") == "chunked");
+	CHECK(response->headers.GetHeaderValues("X-Trailer-Only") == vector<string> {"trailer"});
+	CHECK(response->headers.GetHeaderValues("X-Repeated") == vector<string> {"initial", "first", "second"});
+	CHECK_FALSE(response->HasHeader("__RESPONSE_STATUS__"));
+}
+
+TEST_CASE("Curl GET stopped or incomplete transfers do not publish trailers", "[httpfs][curl][response-trailers]") {
+	bool stop_in_headers = false;
+	bool stop_in_content = false;
+	MockS3ServerConfig config;
+	SECTION("Header STOP aborts the native transfer") {
+		stop_in_headers = true;
+	}
+	SECTION("Content STOP aborts the native transfer") {
+		stop_in_content = true;
+	}
+	SECTION("Missing terminating chunk fails the native transfer") {
+		config.full_get.truncate_chunked = true;
+	}
+	config.full_get.chunked = true;
+	config.full_get.response_trailers = {{"X-Trailer-Only", "trailer"}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	GetRequestInfo request(server.HTTPPath(), HTTPHeaders(), params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t content_calls = 0;
+	request.response_headers_handler = [&](const HTTPResponse &) {
+		return stop_in_headers ? HTTPResponseAction::STOP : HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+		content_calls++;
+		return stop_in_content ? HTTPResponseAction::STOP : HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK(response->status == HTTPStatusCode::OK_200);
+	CHECK_FALSE(response->HasHeader("X-Trailer-Only"));
+	if (stop_in_headers || stop_in_content) {
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(content_calls == (stop_in_content ? 1 : 0));
+	} else {
+		CHECK(response->GetRequestError().GetType() == HTTPRequestErrorType::TRANSPORT);
+		CHECK(content_calls > 0);
+	}
+}
+
+TEST_CASE("Curl GET deferred header STOP retains completed trailers", "[httpfs][curl][response-trailers]") {
+	MockS3ServerConfig config;
+	config.object.data.clear();
+	// A 302 without Location completes without following another response.
+	config.full_get.status = 302;
+	config.full_get.chunked = true;
+	config.full_get.response_trailers = {{"X-Trailer-Only", "trailer"}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	GetRequestInfo request(server.HTTPPath(), HTTPHeaders(), params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	bool stopped = false;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		stopped = true;
+		CHECK(response.status == HTTPStatusCode::Found_302);
+		CHECK_FALSE(response.HasHeader("X-Trailer-Only"));
+		return HTTPResponseAction::STOP;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(stopped);
+	CHECK(response->status == HTTPStatusCode::Found_302);
+	CHECK(response->GetHeaderValue("X-Trailer-Only") == "trailer");
+}
+
+TEST_CASE("Curl GET trailers exclude followed intermediate responses", "[httpfs][curl][response-trailers]") {
+	MockS3ServerConfig final_config;
+	final_config.full_get.chunked = true;
+	final_config.full_get.response_headers = {{"X-Selected", "final"}};
+	final_config.full_get.response_trailers = {{"X-Trailer-Only", "final"}};
+	MockS3Server final_server(std::move(final_config));
+	MockS3ServerConfig redirect_config;
+	redirect_config.object.data.clear();
+	redirect_config.full_get.status = 302;
+	redirect_config.full_get.chunked = true;
+	redirect_config.full_get.response_headers = {{"Location", final_server.HTTPPath()}, {"X-Redirect-Only", "initial"}};
+	redirect_config.full_get.response_trailers = {{"X-Redirect-Trailer", "redirect"}};
+	MockS3Server redirect_server(std::move(redirect_config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	GetRequestInfo request(redirect_server.HTTPPath(), HTTPHeaders(), params);
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		CHECK(response.GetHeaderValue("X-Selected") == "final");
+		CHECK_FALSE(response.HasHeader("X-Redirect-Only"));
+		CHECK_FALSE(response.HasHeader("X-Redirect-Trailer"));
+		CHECK_FALSE(response.HasHeader("X-Trailer-Only"));
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->GetHeaderValue("X-Selected") == "final");
+	CHECK(response->GetHeaderValue("X-Trailer-Only") == "final");
+	CHECK_FALSE(response->HasHeader("X-Redirect-Only"));
+	CHECK_FALSE(response->HasHeader("X-Redirect-Trailer"));
+}
+
+TEST_CASE("Curl buffered OPTIONS retains trailers", "[httpfs][curl][response-trailers]") {
+	MockS3ServerConfig config;
+	config.http_response.options_body = "options body";
+	config.http_response.options_trailers = {{"X-Trailer-Only", "trailer"}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	OptionsRequestInfo options(server.HTTPPath(), HTTPHeaders(), params);
+	auto response = http_util.Request(options);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->body == "options body");
+	CHECK(response->GetHeaderValue("X-Trailer-Only") == "trailer");
+}
+
 TEST_CASE("Curl response headers accept exact empty fields", "[httpfs][curl][headers]") {
 	RunCurlExactEmptyResponseHeaderScenario();
 }
