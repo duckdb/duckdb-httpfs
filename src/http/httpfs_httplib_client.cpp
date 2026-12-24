@@ -256,12 +256,19 @@ private:
 			state->RecordBytesSent(buffer_in_len);
 		}
 		auto headers = TransformHeaders(info.headers);
-		auto body = const_char_ptr_cast(buffer_in);
 		auto body_size = NumericCast<size_t>(buffer_in_len);
+		// Borrow the upload buffer instead of copying it into httplib's request body.
+		auto content_provider = [buffer_in, body_size](size_t offset, size_t length,
+		                                               duckdb_httplib_openssl::DataSink &sink) {
+			if (offset > body_size || length > body_size - offset) {
+				return false;
+			}
+			return sink.write(const_char_ptr_cast(buffer_in + NumericCast<idx_t>(offset)), length);
+		};
 		// These overloads append Content-Type even when it is already in headers.
 		auto content_type = info.headers.HasHeader("Content-Type") ? string() : request_content_type;
-		auto result = is_patch ? client->Patch(info.path, headers, body, body_size, content_type)
-		                       : client->Put(info.path, headers, body, body_size, content_type);
+		auto result = is_patch ? client->Patch(info.path, headers, body_size, std::move(content_provider), content_type)
+		                       : client->Put(info.path, headers, body_size, std::move(content_provider), content_type);
 		return TransformBufferedResult(result);
 	}
 
