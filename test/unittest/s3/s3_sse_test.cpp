@@ -274,6 +274,16 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['%s'] = 'redacted'
 )",
 	                                           SSE_C_KEY_HEADER)) > 0);
+
+	S3TestHelper::RequireQueryOk(con, "SET redact_http_logs=false");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	REQUIRE(ReadOneByte(con, S3TestHelper::S3_PATH, false) == server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(QueryCount(con, StringUtil::Format(R"(
+SELECT count(*) FROM duckdb_logs_parsed('HTTP')
+WHERE request.headers['%s'] = '%s'
+)",
+	                                           SSE_C_KEY_HEADER, SSE_C_KEY)) > 0);
 }
 
 static void RunSSECustomerAlias(const string &client_implementation) {

@@ -40,19 +40,6 @@ HTTPUtil &HTTPFSUtil::GetHTTPUtil(Context &context) {
 	return HTTPUtil::Get(context.GetDatabase());
 }
 
-void HTTPFSUtil::LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) {
-	if (!request.params.logger || !request.params.logger->ShouldLog(HTTPLogType::NAME, HTTPLogType::LEVEL)) {
-		return;
-	}
-	if (!request.headers.HasHeader("x-amz-server-side-encryption-customer-key")) {
-		HTTPUtil::LogRequest(request, response);
-		return;
-	}
-	auto sanitized_request = request;
-	sanitized_request.headers.Set("x-amz-server-side-encryption-customer-key", "redacted");
-	HTTPUtil::LogRequest(sanitized_request, response);
-}
-
 void HTTPFSUtil::PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) {
 	HTTPUtil::PrepareAttempt(request, attempt, max_attempts);
 	if (attempt <= 1 || !request.params.logger ||

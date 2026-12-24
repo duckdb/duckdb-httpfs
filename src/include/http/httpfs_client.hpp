@@ -105,7 +105,6 @@ public:
 	static unique_ptr<HTTPFSParams> InitializeRawParameters(HTTPFSUtil &http_util, Context &context,
 	                                                        optional_ptr<FileLookupInfo> info);
 	unique_ptr<HTTPClient> InitializeClient(HTTPParams &http_params, const string &proto_host_port) override;
-	void LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) override;
 	//! Log each retried attempt of a request at the HTTPFS info log level.
 	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;
