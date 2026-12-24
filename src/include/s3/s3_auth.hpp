@@ -67,12 +67,16 @@ struct S3AuthRequestOptions {
 	//! Server-side encryption
 	string kms_key_id;
 	optional<S3SSECustomerKey> sse_customer_key;
+	//! SSE-S3: send x-amz-server-side-encryption: AES256 on the requests that create an object
+	bool sse_s3 = false;
 
 	//! Request billing
 	bool requester_pays = false;
 	string user_project;
 
 	bool operator==(const S3AuthRequestOptions &other) const;
+	//! Validates the SSE secret option and returns its canonical value
+	static string ParseSSE(const string &value);
 };
 
 struct S3AuthRefreshIdentity {

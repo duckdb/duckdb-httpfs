@@ -69,6 +69,7 @@ struct S3RequestOperationInfo {
 	//! Which throttled responses the operation is sent again after, with core's throttled retries
 	S3ThrottleRetry retry_throttled;
 	bool retry_received_response;
+	//! S3 accepts the SSE-KMS and SSE-S3 headers only on the requests that create the object
 	bool uses_kms_headers;
 	bool uses_sse_customer_headers;
 };

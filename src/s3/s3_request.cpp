@@ -183,6 +183,8 @@ public:
 	                  S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
 	      use_sse_customer(auth_params.GetRequestOptions().sse_customer_key.has_value() &&
 	                       S3RequestUtil::GetOperationInfo(operation_p).uses_sse_customer_headers),
+	      use_sse_s3(auth_params.GetRequestOptions().sse_s3 &&
+	                 S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
 	      headers(headers_p) {
 	}
 
@@ -223,6 +225,9 @@ private:
 		if (use_sse_kms) {
 			headers.Set("x-amz-server-side-encryption", "aws:kms");
 			headers.Set("x-amz-server-side-encryption-aws-kms-key-id", request_options.kms_key_id);
+		}
+		if (use_sse_s3) {
+			headers.Set("x-amz-server-side-encryption", "AES256");
 		}
 		if (use_sse_customer) {
 			auto &sse_customer_key = *request_options.sse_customer_key;
@@ -332,6 +337,7 @@ private:
 	const string content_md5;
 	const bool use_sse_kms;
 	const bool use_sse_customer;
+	const bool use_sse_s3;
 	HTTPHeaders &headers;
 };
 

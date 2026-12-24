@@ -70,8 +70,8 @@ static void ConfigureClient(Connection &con, const string &client_implementation
 	S3TestHelper::RequireQueryOk(con, "SET enable_server_cert_verification=false");
 }
 
-static void CreateSSESecret(Connection &con, const string &name, const string &scope, const string &endpoint,
-                            const string &key = SSE_C_KEY, const string &extra_options = string()) {
+static void CreateTestSecret(Connection &con, const string &name, const string &scope, const string &endpoint,
+                             const string &encryption_options) {
 	S3TestHelper::RequireQueryOk(con, StringUtil::Format(R"(
 CREATE OR REPLACE SECRET %s (
 	TYPE S3,
@@ -83,9 +83,18 @@ CREATE OR REPLACE SECRET %s (
 	USE_SSL false,
 	VERIFY_SSL false,
 	URL_STYLE 'path',
-	SSE_C_KEY '%s'%s
+	%s
 ))",
-	                                                     name, scope, endpoint, key, extra_options));
+	                                                     name, scope, endpoint, encryption_options));
+}
+
+static void CreateSSESecret(Connection &con, const string &name, const string &scope, const string &endpoint,
+                            const string &key = SSE_C_KEY, const string &extra_options = string()) {
+	CreateTestSecret(con, name, scope, endpoint, StringUtil::Format("SSE_C_KEY '%s'%s", key, extra_options));
+}
+
+static void CreateSSES3Secret(Connection &con, const string &endpoint, const string &extra_options = string()) {
+	CreateTestSecret(con, "sse_s3", "s3://refresh-bucket/", endpoint, "SSE 'aes256'" + extra_options);
 }
 
 static string ReadOneByte(Connection &con, const string &path, bool force_download) {
@@ -506,7 +515,107 @@ CREATE OR REPLACE SECRET plain (
 	REQUIRE(server.Observations().size() == request_count);
 }
 
+static void RunSSES3Matrix(const string &client_implementation) {
+	MockS3ServerConfig config;
+	config.use_ssl = true;
+	config.auth.stale_key_id = "NEVER_STALE";
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::LoadExtension(db);
+	ConfigureClient(con, client_implementation);
+	CreateSSES3Secret(con, "https://" + server.Endpoint());
+
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	REQUIRE(ReadOneByte(con, S3TestHelper::S3_PATH, false) == server.ObjectData().substr(0, 1));
+	WriteObject(con, S3TestHelper::S3_PATH, 32);
+	S3TestHelper::RequireQueryOk(con, "SET s3_uploader_max_filesize='50GB'");
+	WriteObject(con, S3TestHelper::S3_PATH, 10ULL * 1024ULL * 1024ULL + 1);
+	auto glob_result = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY);
+	REQUIRE(glob_result->GetAllFiles().size() == 1);
+	fs.RemoveFile(S3TestHelper::S3_PATH);
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	idx_t single_puts = 0;
+	idx_t multipart_inits = 0;
+	idx_t upload_parts = 0;
+	for (const auto &observation : observations) {
+		auto is_single_put = observation.method == "PUT" && !observation.part_number.IsValid();
+		auto is_multipart_init = observation.method == "POST" && StringUtil::Contains(observation.target, "uploads");
+		single_puts += is_single_put;
+		multipart_inits += is_multipart_init;
+		upload_parts += observation.method == "PUT" && observation.part_number.IsValid();
+		if (is_single_put || is_multipart_init) {
+			REQUIRE(observation.server_side_encryption == "AES256");
+			REQUIRE(CountValue(SignedHeaders(observation), "x-amz-server-side-encryption") == 1);
+		} else {
+			REQUIRE(observation.server_side_encryption.empty());
+		}
+		REQUIRE(observation.kms_key_id.empty());
+		REQUIRE_FALSE(observation.has_sse_customer_key);
+	}
+	REQUIRE(single_puts == 1);
+	REQUIRE(multipart_inits == 1);
+	REQUIRE(upload_parts > 0);
+}
+
+static void RunSSES3Validation(const string &client_implementation) {
+	MockS3ServerConfig config;
+	config.use_ssl = true;
+	config.auth.stale_key_id = "NEVER_STALE";
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::LoadExtension(db);
+	ConfigureClient(con, client_implementation);
+	auto https_endpoint = "https://" + server.Endpoint();
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+
+	CreateSSES3Secret(con, https_endpoint, ",\n\tKMS_KEY_ID 'kms-key'");
+	REQUIRE(StringUtil::Contains(RequireOpenError(con, S3TestHelper::S3_PATH),
+	                             "SSE and KMS_KEY_ID cannot be configured together"));
+	CreateSSES3Secret(con, https_endpoint, StringUtil::Format(",\n\tSSE_C_KEY '%s'", SSE_C_KEY));
+	REQUIRE(StringUtil::Contains(RequireOpenError(con, S3TestHelper::S3_PATH),
+	                             "SSE and SSE_C_KEY cannot be configured together"));
+	// a KMS key from the setting conflicts just like one from the secret
+	CreateSSES3Secret(con, https_endpoint);
+	S3TestHelper::RequireQueryOk(con, "SET s3_kms_key_id='setting-kms-key'");
+	REQUIRE(StringUtil::Contains(RequireOpenError(con, S3TestHelper::S3_PATH),
+	                             "SSE and KMS_KEY_ID cannot be configured together"));
+	REQUIRE(server.Observations().empty());
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+
+	REQUIRE(StringUtil::Contains(RequireQueryError(con, "CREATE SECRET bad_sse (TYPE S3, SSE 'aws:kms')"),
+	                             "SSE must be 'AES256'"));
+	for (const auto secret_type : {"AWS", "R2", "GCS"}) {
+		auto error = RequireQueryError(con, StringUtil::Format("CREATE SECRET invalid_%s (TYPE %s, SSE 'AES256')",
+		                                                       StringUtil::Lower(secret_type), secret_type));
+		REQUIRE(StringUtil::Contains(StringUtil::Lower(error), "sse"));
+	}
+}
+
 } // namespace
+
+TEST_CASE("S3 SSE-S3 sends the AES256 header only when creating an object", "[httpfs][s3][sse-s3][request]") {
+	for (const auto client_implementation : {"curl", "httplib"}) {
+		DYNAMIC_SECTION(client_implementation) {
+			RunSSES3Matrix(client_implementation);
+		}
+	}
+}
+
+TEST_CASE("S3 SSE-S3 rejects invalid values and other server-side encryption", "[httpfs][s3][sse-s3][secret]") {
+	for (const auto client_implementation : {"curl", "httplib"}) {
+		DYNAMIC_SECTION(client_implementation) {
+			RunSSES3Validation(client_implementation);
+		}
+	}
+}
 
 TEST_CASE("S3 SSE-C key validation derives the required digest", "[httpfs][s3][sse-c][secret]") {
 	auto key = S3SSECustomerKey::Create(SSE_C_KEY);

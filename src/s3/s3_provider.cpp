@@ -234,11 +234,13 @@ const array<const char *, 4> &S3SecretConfig::SecretTypes() {
 	return SECRET_TYPES;
 }
 
-const array<const char *, 14> &S3SecretConfig::CredentialMaterialKeys() {
-	static constexpr array<const char *, 14> CREDENTIAL_MATERIAL_KEYS = {
-	    "key_id",     "secret",   "session_token",          "region",         "endpoint",     "kms_key_id",
-	    "url_style",  "use_ssl",  "url_compatibility_mode", "requester_pays", "bearer_token", "user_project",
-	    "account_id", "sse_c_key"};
+const array<const char *, 15> &S3SecretConfig::CredentialMaterialKeys() {
+	static constexpr array<const char *, 15> CREDENTIAL_MATERIAL_KEYS = {
+	    "key_id",         "secret",       "session_token",
+	    "region",         "endpoint",     "kms_key_id",
+	    "url_style",      "use_ssl",      "url_compatibility_mode",
+	    "requester_pays", "bearer_token", "user_project",
+	    "account_id",     "sse_c_key",    "sse"};
 	return CREDENTIAL_MATERIAL_KEYS;
 }
 
@@ -311,6 +313,7 @@ vector<string> S3SecretConfig::DefaultSecretScope(const string &secret_type) {
 void S3SecretConfig::SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function) {
 	if (secret_type == S3_SECRET_TYPE) {
 		function.named_parameters["sse_c_key"] = LogicalType::VARCHAR;
+		function.named_parameters["sse"] = LogicalType::VARCHAR;
 	} else if (secret_type == R2_SECRET_TYPE) {
 		function.named_parameters["account_id"] = LogicalType::VARCHAR;
 	} else if (secret_type == GCS_SECRET_TYPE) {
@@ -337,6 +340,10 @@ bool S3SecretConfig::TryApplySecretOption(const CreateSecretInput &input, const 
 		auto sse_customer_key = S3SSECustomerKey::Create(value.ToString());
 		secret.secret_map["sse_c_key"] = sse_customer_key.GetKey();
 		secret.redact_keys.insert("sse_c_key");
+		return true;
+	}
+	if (name == "sse" && input.type == S3_SECRET_TYPE) {
+		secret.secret_map["sse"] = S3AuthRequestOptions::ParseSSE(value.ToString());
 		return true;
 	}
 	if (name == "account_id" && input.type == R2_SECRET_TYPE) {

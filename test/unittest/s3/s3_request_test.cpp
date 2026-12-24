@@ -2607,6 +2607,42 @@ TEST_CASE("S3 request signing remains deterministic", "[httpfs][s3][signing]") {
 	        "Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4");
 }
 
+TEST_CASE("S3 SSE-S3 header is limited to operations that create the object", "[httpfs][s3][signing]") {
+	::AESStateSSLFactory encryption_util;
+	auto config = TestAuthConfig();
+	config.credentials.region = "eu-west-1";
+	config.credentials.access_key_id = "key";
+	config.credentials.secret_access_key = "secret";
+	config.request_options.sse_s3 = true;
+	auto auth_params = ResolveTestAuth(std::move(config));
+	auto parsed_url = ParseTestS3Url("s3://bucket/key", "bucket.example.com", "path");
+
+	const array<S3RequestOperation, 2> operations_with_sse {S3RequestOperation::PUT_OBJECT,
+	                                                        S3RequestOperation::CREATE_MULTIPART_UPLOAD};
+	for (const auto operation : operations_with_sse) {
+		auto headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(),
+		                                            auth_params, "20260730", "20260730T120000Z");
+		REQUIRE(headers.GetHeaderValue("x-amz-server-side-encryption") == "AES256");
+		REQUIRE_FALSE(headers.HasHeader("x-amz-server-side-encryption-aws-kms-key-id"));
+		REQUIRE(StringUtil::Contains(headers.GetHeaderValue("Authorization"),
+		                             ";x-amz-date;x-amz-server-side-encryption, Signature="));
+	}
+
+	const array<S3RequestOperation, 8> operations_without_sse {S3RequestOperation::HEAD_OBJECT,
+	                                                           S3RequestOperation::GET_OBJECT,
+	                                                           S3RequestOperation::DELETE_OBJECT,
+	                                                           S3RequestOperation::LIST_OBJECTS,
+	                                                           S3RequestOperation::DELETE_OBJECTS,
+	                                                           S3RequestOperation::UPLOAD_PART,
+	                                                           S3RequestOperation::COMPLETE_MULTIPART_UPLOAD,
+	                                                           S3RequestOperation::ABORT_MULTIPART_UPLOAD};
+	for (const auto operation : operations_without_sse) {
+		auto headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(),
+		                                            auth_params, "20260730", "20260730T120000Z");
+		REQUIRE_FALSE(headers.HasHeader("x-amz-server-side-encryption"));
+	}
+}
+
 TEST_CASE("S3 request signing includes optional headers", "[httpfs][s3][signing]") {
 	::AESStateSSLFactory encryption_util;
 	auto config = TestAuthConfig();
