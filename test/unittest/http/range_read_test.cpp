@@ -135,7 +135,7 @@ static void RunPersistentShortRead(bool metadata_probe) {
 	INFO(error.Message());
 	CHECK(error.Type() == ExceptionType::IO);
 	CHECK(StringUtil::Contains(error.RawMessage(), "error for HTTP GET to '" + server.HTTPPath() + "'"));
-	CHECK(StringUtil::Contains(error.RawMessage(), "transport failure"));
+	CHECK(StringUtil::StartsWith(error.RawMessage(), "TRANSPORT: "));
 	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 206, metadata_probe ? "bytes=0-1" : expected_range) == 4);
 }
 
@@ -390,7 +390,7 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 				}
 				auto response = make_uniq<HTTPResponse>(failed_status);
 				response->headers.Set("Content-Length", "1234");
-				response->request_error = "incomplete HEAD response";
+				response->request_error = {HTTPRequestErrorType::UNKNOWN, "incomplete HEAD response"};
 				return response;
 			}
 			REQUIRE(request.type == RequestType::GET_REQUEST);
@@ -426,7 +426,7 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 	    fs.OpenFile("http://127.0.0.1:1/metadata",
 	                FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS),
 	    std::exception,
-	    ExceptionMatches(ExceptionType::IO, Catch::Equals("incomplete HEAD response error for HTTP HEAD "
+	    ExceptionMatches(ExceptionType::IO, Catch::Equals("UNKNOWN: incomplete HEAD response error for HTTP HEAD "
 	                                                      "to 'http://127.0.0.1:1/metadata'")));
 	CHECK(provider->head_requests == (provider->probe_first ? 2 : 1));
 	CHECK(provider->get_requests == (provider->probe_first ? 1 : 0));
@@ -578,7 +578,7 @@ TEST_CASE("HTTP metadata probes only follow eligible HEAD responses", "[httpfs][
 	con.Rollback();
 }
 
-TEST_CASE("HTTP request error reporting preserves error types and context", "[httpfs][errors]") {
+TEST_CASE("HTTP request errors preserve diagnostics and request context", "[httpfs][errors]") {
 	HTTPResponse response(HTTPStatusCode::OK_200);
 	const string display_url = "s3://bucket/object";
 
@@ -588,29 +588,31 @@ TEST_CASE("HTTP request error reporting preserves error types and context", "[ht
 	}
 	SECTION("plain request errors take precedence over a successful status") {
 		response.url = "https://endpoint.invalid/object?private-parameter";
-		response.request_error = "connection closed";
+		response.request_error = {HTTPRequestErrorType::UNKNOWN, "connection closed"};
 		REQUIRE_THROWS_MATCHES(
 		    HTTPFSUtil::ThrowIfRequestError(response, RequestType::DELETE_REQUEST, display_url), std::exception,
-		    ExceptionMatches(ExceptionType::IO,
-		                     Catch::Equals("connection closed error for HTTP DELETE to 's3://bucket/object'")));
+		    ExceptionMatches(
+		        ExceptionType::IO,
+		        Catch::Equals("UNKNOWN: connection closed error for HTTP DELETE to 's3://bucket/object'")));
 	}
-	SECTION("serialized exceptions retain their type and metadata") {
+	SECTION("exception-shaped request errors are reported as plain text") {
 		const auto type = GENERATE(ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT);
 		const unordered_map<string, string> extra_info = {
 		    {"status_code", "503"}, {"response_body", "response details"}, {"header_x-request-id", "request-42"}};
 		const Exception original(extra_info, type, "callback failed");
-		const ErrorData expected(original);
-		response.request_error = original.what();
+		response.request_error = {HTTPRequestErrorType::UNKNOWN, original.what()};
+		const string expected_message =
+		    "UNKNOWN: " + string(original.what()) + " error for HTTP GET to 's3://bucket/object'";
 		auto report_error = [&]() {
 			try {
 				HTTPFSUtil::ThrowIfRequestError(response, RequestType::GET_REQUEST, display_url);
 			} catch (const std::exception &ex) {
-				CHECK(ErrorData(ex).ExtraInfo() == expected.ExtraInfo());
+				CHECK(ErrorData(ex).ExtraInfo().empty());
 				throw;
 			}
 		};
 		REQUIRE_THROWS_MATCHES(report_error(), std::exception,
-		                       ExceptionMatches(type, Catch::Equals("callback failed")));
+		                       ExceptionMatches(ExceptionType::IO, Catch::Equals(expected_message)));
 	}
 }
 
@@ -681,8 +683,9 @@ TEST_CASE("HTTP GET request errors take precedence over precondition failures", 
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::PreconditionFailed_412);
 			response->success = false;
 			if (request_error) {
-				response->request_error =
-				    serialized ? IOException("incomplete response").what() : "incomplete response";
+				response->request_error = {HTTPRequestErrorType::UNKNOWN,
+				                           serialized ? IOException("incomplete response").what()
+				                                      : "incomplete response"};
 			}
 			return response;
 		}

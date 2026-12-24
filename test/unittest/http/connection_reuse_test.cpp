@@ -5,6 +5,7 @@
 #include "http/http_request_session.hpp"
 #include "http/http_state.hpp"
 #include "http/httpfs_client.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
 
@@ -56,6 +57,7 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	auto failed_response = session.Request(failed_request);
 	REQUIRE(failed_response);
 	REQUIRE(failed_response->HasRequestError());
+	CHECK(failed_response->GetRequestError().GetType() == HTTPRequestErrorType::TRANSPORT);
 
 	HeadRequestInfo completed_error_request(server.HTTPPath(), HTTPHeaders(), params);
 	auto completed_error_response = session.Request(completed_error_request);
@@ -374,6 +376,107 @@ TEST_CASE("HTTP request sessions allow follow-up requests after completed errors
 
 TEST_CASE("Curl terminal transport errors are not reused", "[httpfs][request-session]") {
 	RunCurlTerminalTransportErrorIsNotReused();
+}
+
+TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers", "[httpfs][get-completion]") {
+	const auto use_curl = GENERATE(false, true);
+	const auto truncate = GENERATE(false, true);
+	const idx_t retries = GENERATE(0, 1);
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName(), truncate, retries);
+
+	MockS3ServerConfig config;
+	config.failures.transient_get_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	config.failures.truncate_failure_transfer = truncate;
+	const auto object_data = config.object.data;
+	MockS3Server server(std::move(config));
+
+	HTTPFSParams params(http_util);
+	params.retries = retries;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	HTTPStatusCode callback_status = HTTPStatusCode::INVALID;
+	string callback_body;
+	string content;
+	GetRequestInfo request(
+	    server.HTTPPath(), HTTPHeaders(), params,
+	    [&](const HTTPResponse &response) {
+		    response_calls++;
+		    callback_status = response.status;
+		    callback_body = response.body;
+		    return true;
+	    },
+	    [&](const_data_ptr_t data, idx_t size) {
+		    content_calls++;
+		    content.append(const_char_ptr_cast(data), size);
+		    return true;
+	    });
+	request.try_request = true;
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	const bool retried = truncate && retries > 0;
+	const bool failed_transfer = truncate && !retried;
+	CHECK(response->HasRequestError() == failed_transfer);
+	CHECK(response->status == (retried ? HTTPStatusCode::OK_200 : HTTPStatusCode::BadRequest_400));
+	CHECK(response->Success() == retried);
+	CHECK(response_calls == (failed_transfer ? 0 : 1));
+	CHECK(content == (retried ? object_data : string()));
+	CHECK(server.Observations().size() == (retried ? 2 : 1));
+	if (failed_transfer) {
+		CHECK_FALSE(response->GetRequestError().GetMessage().empty());
+		if (!use_curl) {
+			CHECK(response->HasHeader("Content-Length"));
+			CHECK(response->body == "<");
+		}
+	} else {
+		CHECK(callback_status == response->status);
+		if (!retried) {
+			CHECK(StringUtil::Contains(callback_body, "InvalidRequest"));
+			CHECK(response->body == callback_body);
+		}
+	}
+	if (!retried) {
+		CHECK(content_calls == 0);
+	}
+}
+
+TEST_CASE("HTTP GET response handlers can stop before reading the body", "[httpfs][get-completion]") {
+	const auto use_curl = GENERATE(false, true);
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
+	MockS3Server server {MockS3ServerConfig()};
+	HTTPFSParams params(http_util);
+	params.retries = 1;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	GetRequestInfo request(
+	    server.HTTPPath(), HTTPHeaders(), params,
+	    [&](const HTTPResponse &) {
+		    response_calls++;
+		    return false;
+	    },
+	    [&](const_data_ptr_t, idx_t) {
+		    content_calls++;
+		    return true;
+	    });
+	request.try_request = true;
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->Success());
+	CHECK(response->status == HTTPStatusCode::OK_200);
+	CHECK(response_calls == 1);
+	CHECK(content_calls == 0);
+	CHECK(server.Observations().size() == 1);
 }
 
 TEST_CASE("Curl response headers accept exact empty fields", "[httpfs][curl][headers]") {

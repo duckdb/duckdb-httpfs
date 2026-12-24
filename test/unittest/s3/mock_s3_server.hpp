@@ -153,6 +153,8 @@ struct MockS3FailureConfig {
 	bool failure_is_request_timeout = true;
 	//! Whether injected 400 bodies are truncated mid-XML (an open <Code> with no closing tag)
 	bool truncated_failure_body = false;
+	//! Disconnect during an injected HTTP 400 body
+	bool truncate_failure_transfer = false;
 };
 
 struct MockS3ListConfig {

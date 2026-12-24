@@ -634,17 +634,6 @@ bool S3RequestUtil::IsRetryableReceivedResponse(const HTTPResponse &response) {
 	       error.code == "ServiceUnavailable" || error.code == "TooManyRequests" || error.code == "RequestTimeout";
 }
 
-static bool IsS3RequestTimeoutError(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto status_entry = extra_info.find("status_code");
-	auto body_entry = extra_info.find("response_body");
-	if (status_entry == extra_info.end() || status_entry->second != "400" || body_entry == extra_info.end()) {
-		return false;
-	}
-	S3XMLError s3_error;
-	return S3XMLResponseParser::TryParseError(body_entry->second, s3_error) && s3_error.code == "RequestTimeout";
-}
-
 static bool ShouldRetryReceivedResponse(const S3RequestData &request_data, const HTTPResponse &response) {
 	if (response.HasRequestError()) {
 		return false;
@@ -872,19 +861,11 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendSessionRequest(HTTPRequestSessio
 	request.retry_budget = request_data.retry_budget;
 	// Return failures for S3 recovery and caller-side reporting.
 	request.try_request = true;
-	try {
-		auto response = session.Request(request);
-		auto request_timeout = response && S3RequestUtil::IsRequestTimeout(*response);
-		if (request_timeout) {
-			InvalidateSessionConnections(session);
-		}
-		return response;
-	} catch (std::exception &ex) {
-		if (IsS3RequestTimeoutError(ErrorData(ex))) {
-			InvalidateSessionConnections(session);
-		}
-		throw;
+	auto response = session.Request(request);
+	if (response && S3RequestUtil::IsRequestTimeout(*response)) {
+		InvalidateSessionConnections(session);
 	}
+	return response;
 }
 
 unique_ptr<HTTPResponse> S3RequestExecutor::SendHandleRequest(S3FileHandle &s3_handle, S3RequestData &request_data,

@@ -722,6 +722,14 @@ public:
 			                     "<Error><Code>InvalidRequest</Code><Message>malformed request</Message></Error>",
 			                     "application/xml");
 		}
+		if (config.failures.truncate_failure_transfer) {
+			response.set_content_provider(response.body.size(), "application/xml",
+			                              [](size_t, size_t, httplib::DataSink &sink) {
+				                              sink.write("<", 1);
+				                              return false;
+			                              });
+			response.body.clear();
+		}
 		Record(request, response.status);
 	}
 

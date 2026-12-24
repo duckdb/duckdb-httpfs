@@ -761,6 +761,33 @@ private:
 		request_info->response_code = 0;
 	}
 
+	static HTTPRequestErrorType ClassifyRequestError(CURLcode error) {
+		switch (error) {
+		case CURLE_OK:
+			return HTTPRequestErrorType::NONE;
+		case CURLE_OPERATION_TIMEDOUT:
+			return HTTPRequestErrorType::TIMEOUT;
+		case CURLE_COULDNT_RESOLVE_PROXY:
+		case CURLE_COULDNT_RESOLVE_HOST:
+		case CURLE_COULDNT_CONNECT:
+			return HTTPRequestErrorType::CONNECT;
+		case CURLE_SSL_CONNECT_ERROR:
+		case CURLE_PEER_FAILED_VERIFICATION:
+		case CURLE_SSL_ISSUER_ERROR:
+		case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+		case CURLE_SSL_INVALIDCERTSTATUS:
+		case CURLE_SSL_CLIENTCERT:
+			return HTTPRequestErrorType::TLS;
+		case CURLE_SEND_ERROR:
+		case CURLE_RECV_ERROR:
+		case CURLE_GOT_NOTHING:
+		case CURLE_PARTIAL_FILE:
+			return HTTPRequestErrorType::TRANSPORT;
+		default:
+			return HTTPRequestErrorType::UNKNOWN;
+		}
+	}
+
 	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
 		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
 		auto response = make_uniq<HTTPResponse>(status_code);
@@ -770,15 +797,17 @@ private:
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			response->request_error =
-			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
+			response->request_error = {
+			    ClassifyRequestError(res),
+			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))};
 			return response;
 		}
 		if (request_info->response_code == 0) {
 			// curl reported success without a status line: the connection ended before a response arrived
 			response->url = request_info->url;
-			response->request_error =
-			    HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived");
+			response->request_error = {
+			    HTTPRequestErrorType::TRANSPORT,
+			    HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived")};
 			return response;
 		}
 		if (include_body) {

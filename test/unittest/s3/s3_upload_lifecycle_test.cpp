@@ -621,6 +621,7 @@ struct S3UploadLifecycleTest {
 	}
 
 	static void Run(const string &client_implementation) {
+		const auto transfer_error_prefix = client_implementation == "curl" ? "TRANSPORT: " : "UNKNOWN: ";
 		SECTION("abort before initialization does not publish") {
 			RunAbortBeforeInitialization(client_implementation);
 		}
@@ -647,11 +648,11 @@ struct S3UploadLifecycleTest {
 		}
 		SECTION("completion transport loss is ambiguous") {
 			RunAmbiguousCompletion(client_implementation, MockS3MultipartCompletionBehavior::COMMIT_THEN_DISCONNECT,
-			                       "transport failure");
+			                       transfer_error_prefix);
 		}
 		SECTION("a retryable completion response followed by transport loss is ambiguous") {
 			RunAmbiguousCompletion(client_implementation, MockS3MultipartCompletionBehavior::COMMIT_THEN_DISCONNECT,
-			                       "transport failure", true);
+			                       transfer_error_prefix, true);
 		}
 		SECTION("empty completion success is ambiguous") {
 			RunAmbiguousCompletion(client_implementation, MockS3MultipartCompletionBehavior::EMPTY_SUCCESS,
@@ -668,7 +669,7 @@ struct S3UploadLifecycleTest {
 		SECTION("initialization transport loss is ambiguous") {
 			RunAmbiguousInitialization(client_implementation,
 			                           MockS3MultipartInitializationBehavior::CREATE_THEN_DISCONNECT,
-			                           "transport failure");
+			                           transfer_error_prefix);
 		}
 		SECTION("malformed initialization success is ambiguous") {
 			RunAmbiguousInitialization(client_implementation, MockS3MultipartInitializationBehavior::MALFORMED_SUCCESS,
@@ -710,7 +711,7 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 				// Inject a final failed outcome with a status the caller would otherwise accept.
 				attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
-				response->request_error = request_error;
+				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 				return response;
 			}
 			if (request.type == RequestType::DELETE_REQUEST) {
@@ -754,18 +755,20 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 			handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		} catch (const std::exception &ex) {
 			first_error = ex.what();
-			CHECK(ErrorData(ex).ExtraInfo() == extra_info);
+			CHECK(ErrorData(ex).ExtraInfo().empty());
 			throw;
 		}
 	};
+	const auto request_message =
+	    "UNKNOWN: " + provider->request_error + " error for HTTP PUT to '" + S3TestHelper::S3_PATH + "'";
 	REQUIRE_THROWS_MATCHES(write(), std::exception,
-	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::StartsWith("part processing failed")));
+	                       ExceptionMatches(ExceptionType::IO, Catch::StartsWith(request_message)));
 	const auto message = ErrorData(first_error).RawMessage();
 	if (provider->fail_abort) {
 		CHECK(StringUtil::Contains(message, "Additionally, Failed to abort S3 multipart upload"));
 		CHECK(StringUtil::Contains(message, "abort processing failed"));
 	} else {
-		CHECK(message == "part processing failed");
+		CHECK(message == request_message);
 	}
 	S3UploadLifecycleTest::RequireStableError(*handle, first_error);
 	handle.reset();
@@ -778,7 +781,7 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 	CHECK(S3UploadLifecycleTest::Count(observations, "POST", "uploadId") == 0);
 }
 
-TEST_CASE("S3 multipart processing errors preserve their cause without aborting", "[httpfs][s3][upload][errors]") {
+TEST_CASE("S3 multipart failures preserve their cause without aborting", "[httpfs][s3][upload][errors]") {
 	class FailedMultipartHTTPUtil : public HTTPFSCurlUtil {
 	public:
 		explicit FailedMultipartHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
@@ -791,17 +794,19 @@ TEST_CASE("S3 multipart processing errors preserve their cause without aborting"
 				// Fail only after the server has received and completed the request.
 				attempts++;
 				auto error = Exception(extra_info, ExceptionType::INVALID_INPUT, "multipart processing failed");
-				if (!serialized_error) {
+				if (!return_request_error) {
 					throw error;
 				}
-				response->request_error = error.what();
+				request_error = error.what();
+				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 			}
 			return response;
 		}
 
 		const unordered_map<string, string> extra_info = {{"detail", "multipart callback"}};
+		string request_error;
 		bool initialization = false;
-		bool serialized_error = false;
+		bool return_request_error = false;
 		idx_t attempts = 0;
 	};
 
@@ -815,12 +820,12 @@ TEST_CASE("S3 multipart processing errors preserve their cause without aborting"
 	auto provider = make_shared_ptr<FailedMultipartHTTPUtil>(*db.instance);
 	SECTION("escaping completion processing exception") {
 	}
-	SECTION("serialized completion processing exception") {
-		provider->serialized_error = true;
+	SECTION("exception-shaped completion request error") {
+		provider->return_request_error = true;
 	}
-	SECTION("serialized initialization processing exception") {
+	SECTION("exception-shaped initialization request error") {
 		provider->initialization = true;
-		provider->serialized_error = true;
+		provider->return_request_error = true;
 	}
 	db.instance->config.SetHTTPUtil(provider);
 	con.BeginTransaction();
@@ -833,9 +838,17 @@ TEST_CASE("S3 multipart processing errors preserve their cause without aborting"
 		    handle->Sync();
 	    },
 	    error);
-	CHECK(error.Type() == ExceptionType::INVALID_INPUT);
-	CHECK(error.ExtraInfo() == provider->extra_info);
-	CHECK(StringUtil::StartsWith(error.RawMessage(), "multipart processing failed"));
+	if (provider->return_request_error) {
+		CHECK(error.Type() == ExceptionType::IO);
+		CHECK(error.ExtraInfo().empty());
+		CHECK(StringUtil::StartsWith(error.RawMessage(), "UNKNOWN: " + provider->request_error +
+		                                                     " error for HTTP POST to '" + S3TestHelper::S3_PATH +
+		                                                     "'"));
+	} else {
+		CHECK(error.Type() == ExceptionType::INVALID_INPUT);
+		CHECK(error.ExtraInfo() == provider->extra_info);
+		CHECK(StringUtil::StartsWith(error.RawMessage(), "multipart processing failed"));
+	}
 	const auto context = provider->initialization ? "cannot be aborted without an upload ID"
 	                                              : "No further completion or abort request will be issued";
 	CHECK(StringUtil::Contains(error.RawMessage(), context));
@@ -870,7 +883,7 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 			if (request.type == RequestType::DELETE_REQUEST) {
 				abort_attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::NoContent_204);
-				response->request_error = request_error;
+				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 				return response;
 			}
 			return HTTPFSCurlUtil::SendRequest(request, client);
@@ -887,14 +900,11 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 	Connection con(db);
 	S3UploadLifecycleTest::Configure(db, con, server, "curl");
 	auto provider = make_shared_ptr<FailedAbortHTTPUtil>(*db.instance);
-	auto expected_type = ExceptionType::IO;
-	unordered_map<string, string> expected_extra_info;
 	SECTION("plain request errors retain their cause") {
 	}
-	SECTION("serialized request errors retain their type and metadata") {
-		expected_type = ExceptionType::INVALID_INPUT;
-		expected_extra_info = {{"detail", "abort callback"}};
-		provider->request_error = Exception(expected_extra_info, expected_type, "incomplete abort response").what();
+	SECTION("exception-shaped request errors retain their text") {
+		provider->request_error =
+		    Exception({{"detail", "abort callback"}}, ExceptionType::INVALID_INPUT, "incomplete abort response").what();
 	}
 	db.instance->config.SetHTTPUtil(provider);
 	con.BeginTransaction();
@@ -903,12 +913,11 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	ErrorData error;
 	S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }, error);
-	CHECK(error.Type() == expected_type);
-	CHECK(error.ExtraInfo() == expected_extra_info);
+	CHECK(error.Type() == ExceptionType::IO);
+	CHECK(error.ExtraInfo().empty());
 	CHECK(StringUtil::Contains(error.RawMessage(), "Failed to abort S3 multipart upload"));
-	CHECK(StringUtil::Contains(error.RawMessage(), S3TestHelper::S3_PATH));
-	CHECK(StringUtil::Contains(error.RawMessage(), "incomplete abort response"));
-	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "exception_type"));
+	CHECK(StringUtil::Contains(error.RawMessage(), "UNKNOWN: " + provider->request_error +
+	                                                   " error for HTTP DELETE to '" + S3TestHelper::S3_PATH + "'"));
 	handle->AbortWrite();
 	CHECK(provider->abort_attempts == 1);
 	CHECK(StringUtil::Contains(S3UploadLifecycleTest::RequireError([&]() { handle->Close(); }),

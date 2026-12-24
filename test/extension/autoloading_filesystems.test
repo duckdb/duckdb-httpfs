@@ -41,7 +41,9 @@ set autoinstall_extension_repository='{LOCAL_EXTENSION_REPO}';
 statement ok
 SET s3_endpoint='false_endpoint';
 
+set ignore_error_messages
+
 statement error
 SELECT * FROM 's3://some-bucket/a-file.csv'
 ----
-<REGEX>:.*transport failure.*(Could not establish connection|resolve host).*HTTP HEAD to 'https://some-bucket.false_endpoint/a-file.csv'.*
+<REGEX>:.*IO Error: CONNECT: .*(Could not establish connection|resolve host).*HTTP HEAD to 's3://some-bucket/a-file.csv'.*

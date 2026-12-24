@@ -1739,7 +1739,7 @@ TEST_CASE("S3 parallel glob does not reissue thrown throttling errors", "[httpfs
 	CHECK(CountShrinkWarnings(con) == 0);
 }
 
-TEST_CASE("S3 parallel glob preserves serialized request errors without reissuing", "[httpfs][s3][retry]") {
+TEST_CASE("S3 parallel glob reports request-error text without reissuing", "[httpfs][s3][retry]") {
 	class FailingListHTTPUtil : public HTTPFSCurlUtil {
 	public:
 		explicit FailingListHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
@@ -1750,7 +1750,7 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 				// Inject a final outcome, bypassing core's transport retries.
 				prefix_attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
-				response->request_error = request_error;
+				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 				return response;
 			}
 			return HTTPFSCurlUtil::SendRequest(request, client);
@@ -1760,10 +1760,8 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 		std::atomic<idx_t> prefix_attempts {0};
 	};
 
-	const auto type = ExceptionType::HTTP;
-	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, type,
+	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, ExceptionType::HTTP,
 	                         "injected listing failure");
-	const ErrorData expected(original);
 	MockS3Server server(MakeTreeListConfig());
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -1778,11 +1776,13 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 		try {
 			files->GetAllFiles();
 		} catch (const std::exception &ex) {
-			CHECK(ErrorData(ex).ExtraInfo() == expected.ExtraInfo());
+			CHECK(ErrorData(ex).ExtraInfo().empty());
 			throw;
 		}
 	};
-	REQUIRE_THROWS_MATCHES(list(), std::exception, ExceptionMatches(type, Catch::Equals("injected listing failure")));
+	REQUIRE_THROWS_MATCHES(list(), std::exception,
+	                       ExceptionMatches(ExceptionType::IO, Catch::StartsWith("UNKNOWN: " + provider->request_error +
+	                                                                             " error for HTTP GET to '")));
 	CHECK(provider->prefix_attempts.load() == 1);
 	con.Rollback();
 	CHECK(CountShrinkWarnings(con) == 0);

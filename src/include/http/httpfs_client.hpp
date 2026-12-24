@@ -114,7 +114,7 @@ public:
 
 	static HTTPUtil &GetHTTPUtil(Context &context);
 	static const char *GetRequestMethod(RequestType request_type);
-	//! Preserve serialized exceptions and report plain request errors as IO errors.
+	//! Report transport failures as IO errors with request context.
 	static void ThrowIfRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url);
 	static HTTPException GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
 	                                        const string &operation, const string &display_url,

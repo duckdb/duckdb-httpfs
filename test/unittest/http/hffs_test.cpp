@@ -172,14 +172,16 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 	CHECK(MockS3HeaderValues(observations[0], "X-HF-Test") == vector<string> {"present"});
 }
 
-TEST_CASE("Hugging Face list request errors preserve exception types", "[httpfs][hffs][error]") {
+TEST_CASE("Hugging Face list reports exception-shaped request errors as text", "[httpfs][hffs][error]") {
 	class FailingHTTPUtil : public HTTPFSCurlUtil {
 	public:
 		unique_ptr<HTTPResponse> SendRequest(BaseRequest &, unique_ptr<HTTPClient> &) override {
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			response->request_error = InvalidInputException("listing failed").what();
+			response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 			return response;
 		}
+
+		string request_error = InvalidInputException("listing failed").what();
 	};
 	FailingHTTPUtil http_util;
 	HTTPFSParams params(http_util);
@@ -189,8 +191,10 @@ TEST_CASE("Hugging Face list request errors preserve exception types", "[httpfs]
 	url.endpoint = "http://127.0.0.1:1";
 	auto next_page_url = url.endpoint + "/listing";
 
+	const auto expected_message =
+	    "UNKNOWN: " + http_util.request_error + " error for HTTP GET to '" + next_page_url + "'";
 	REQUIRE_THROWS_MATCHES(TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url), std::exception,
-	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Equals("listing failed")));
+	                       ExceptionMatches(ExceptionType::IO, Catch::Equals(expected_message)));
 }
 
 TEST_CASE("Hugging Face list retries discard partial listing data and pagination", "[httpfs][hffs][retry]") {

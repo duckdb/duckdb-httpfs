@@ -130,9 +130,9 @@ string HTTPFSUtil::DescribeRequestError(const string &client_error, int os_errno
 	}
 #endif
 	if (os_errno != 0) {
-		return StringUtil::Format("transport failure: %s, errno %d", described, os_errno);
+		return StringUtil::Format("%s, errno %d", described, os_errno);
 	}
-	return "transport failure: " + described;
+	return described;
 }
 
 } // namespace duckdb

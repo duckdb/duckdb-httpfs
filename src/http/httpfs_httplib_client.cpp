@@ -50,14 +50,18 @@ private:
 
 		unique_ptr<HTTPResponse> Finish(duckdb_httplib_openssl::Result result) {
 			request.bytes_received = total_bytes;
+			if (stopped_response) {
+				return std::move(stopped_response);
+			}
+			// Error headers can arrive before the body transfer fails.
+			if (result.error() != duckdb_httplib_openssl::Error::Success) {
+				return client.TransformResult(result, std::move(deferred_response));
+			}
 			if (deferred_response) {
 				if (request.response_handler) {
 					request.response_handler(*deferred_response);
 				}
 				return std::move(deferred_response);
-			}
-			if (stopped_response) {
-				return std::move(stopped_response);
 			}
 			return client.TransformResult(result);
 		}
@@ -277,15 +281,41 @@ private:
 		return result;
 	}
 
-	static unique_ptr<HTTPResponse> TransformResult(const duckdb_httplib_openssl::Result &res) {
+	static HTTPRequestErrorType ClassifyRequestError(duckdb_httplib_openssl::Error error) {
+		switch (error) {
+		case duckdb_httplib_openssl::Error::Success:
+			return HTTPRequestErrorType::NONE;
+		case duckdb_httplib_openssl::Error::ConnectionTimeout:
+		case duckdb_httplib_openssl::Error::Timeout:
+			return HTTPRequestErrorType::TIMEOUT;
+		case duckdb_httplib_openssl::Error::Connection:
+		case duckdb_httplib_openssl::Error::ProxyConnection:
+			return HTTPRequestErrorType::CONNECT;
+		case duckdb_httplib_openssl::Error::SSLConnection:
+		case duckdb_httplib_openssl::Error::SSLServerVerification:
+		case duckdb_httplib_openssl::Error::SSLServerHostnameVerification:
+			return HTTPRequestErrorType::TLS;
+		case duckdb_httplib_openssl::Error::ConnectionClosed:
+			return HTTPRequestErrorType::TRANSPORT;
+		default:
+			// Read also covers malformed responses and client-side limits.
+			return HTTPRequestErrorType::UNKNOWN;
+		}
+	}
+
+	static unique_ptr<HTTPResponse> TransformResult(const duckdb_httplib_openssl::Result &res,
+	                                                unique_ptr<HTTPResponse> response = nullptr) {
 		const auto os_errno = errno;
 		if (res.error() == duckdb_httplib_openssl::Error::Success) {
-			auto &response = res.value();
-			return TransformResponse(response);
+			D_ASSERT(!response);
+			return TransformResponse(res.value());
 		} else {
-			auto result = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			result->request_error = HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno);
-			return result;
+			if (!response) {
+				response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
+			}
+			response->request_error = {ClassifyRequestError(res.error()),
+			                           HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno)};
+			return response;
 		}
 	}
 

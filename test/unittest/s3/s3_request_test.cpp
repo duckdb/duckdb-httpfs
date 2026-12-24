@@ -938,7 +938,8 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation, bo
 	REQUIRE(threw);
 	if (disconnect) {
 		REQUIRE(error.Type() == ExceptionType::IO);
-		CHECK(StringUtil::Contains(error.RawMessage(), "transport failure"));
+		CHECK(
+		    StringUtil::StartsWith(error.RawMessage(), client_implementation == "curl" ? "TRANSPORT: " : "UNKNOWN: "));
 	} else {
 		REQUIRE(error.Type() == ExceptionType::HTTP);
 		REQUIRE(error.ExtraInfo().at("status_code") == "404");
@@ -2366,7 +2367,7 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		}
 		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
 		if (request_error) {
-			response->request_error = "incomplete response";
+			response->request_error = {HTTPRequestErrorType::UNKNOWN, "incomplete response"};
 		}
 		if (throw_failure) {
 			throw HTTPException(*response, "authentication failure");
