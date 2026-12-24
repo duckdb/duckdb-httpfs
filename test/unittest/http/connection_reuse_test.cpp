@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
 
 #include "http/http_test_helper.hpp"
 #include "http/http_metadata_cache.hpp"
@@ -682,6 +683,73 @@ TEST_CASE("HTTP GET delivers final 204 headers once", "[httpfs][get-completion]"
 	CHECK(response_calls == 1);
 	CHECK(content_calls == 0);
 	CHECK(response->body.empty());
+}
+
+TEST_CASE("HTTPFS rejects unsupported response callbacks before sending", "[httpfs][unsupported-callbacks]") {
+	const auto use_curl = GENERATE(false, true);
+	const auto headers_only = GENERATE(false, true);
+	const auto direct = GENERATE(false, true);
+	const idx_t method = GENERATE(0, 1, 2, 3, 4, 5, 6);
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	MockS3ServerConfig config;
+	config.http_response.options_body = "options body";
+	MockS3Server server(std::move(config));
+	HTTPFSParams params(http_util);
+	params.retries = 2;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	params.state = make_shared_ptr<HTTPState>();
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string payload = "request body";
+	auto data = const_data_ptr_cast(payload.data());
+	HeadRequestInfo head(server.HTTPPath(), {}, params);
+	PostRequestInfo post(server.HTTPPath() + "?uploads", {}, params, data, payload.size());
+	PutRequestInfo put(server.HTTPPath(), {}, params, data, payload.size(), "text/plain");
+	PatchRequestInfo patch(server.HTTPPath(), {}, params, data, payload.size(), "text/plain");
+	DeleteRequestInfo remove(server.HTTPPath(), {}, params);
+	OptionsRequestInfo options(server.HTTPPath(), {}, params);
+	PostRequestInfo post_as_get(server.HTTPPath(), {}, params, data, payload.size());
+	post_as_get.send_post_as_get_request = true;
+	vector<reference<BaseRequest>> requests = {head, post, put, patch, remove, options, post_as_get};
+	auto &request = requests[method].get();
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	CAPTURE(http_util.GetName(), headers_only, direct, method);
+	auto send = [&]() {
+		return direct ? client->Request(request) : http_util.Request(request, client);
+	};
+	// Prove this method reaches a working route before testing callback rejection.
+	REQUIRE(send()->Success());
+	REQUIRE(server.Observations().size() == 1);
+	const string wire_method = method == 6 ? "GET" : HTTPFSUtil::GetRequestMethod(request.type);
+	CHECK(server.Observations()[0].method == wire_method);
+	params.state->Reset();
+	idx_t callback_calls = 0;
+	if (headers_only) {
+		request.response_headers_handler = [&](const HTTPResponse &) {
+			callback_calls++;
+			return HTTPResponseAction::CONTINUE;
+		};
+	} else {
+		request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+			callback_calls++;
+			return HTTPResponseAction::CONTINUE;
+		};
+	}
+	CHECK_THROWS_MATCHES(
+	    send(), std::exception,
+	    ExceptionMatches(ExceptionType::NOT_IMPLEMENTED,
+	                     Catch::Equals("HTTPFS response callbacks are not supported for " +
+	                                   string(HTTPFSUtil::GetRequestMethod(request.type)) + " requests")));
+	CHECK(server.Observations().size() == 1);
+	CHECK(callback_calls == 0);
+	CHECK(params.state->GetCounters().IsEmpty());
+	request.response_headers_handler = nullptr;
+	request.response_content_handler = nullptr;
+	REQUIRE(send()->Success());
+	CHECK(server.Observations().size() == 2);
+	CHECK(server.Observations().back().method == wire_method);
 }
 
 TEST_CASE("Curl GET preserves trailers on the delivered response", "[httpfs][curl][response-trailers]") {

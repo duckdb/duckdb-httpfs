@@ -576,6 +576,7 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
 		ResetRequestInfo();
 		if (state) {
@@ -612,6 +613,7 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
 		ResetRequestInfo();
 		if (state) {
@@ -646,6 +648,7 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Options(OptionsRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		ResetRequestInfo();
 		if (state) {
 			state->RecordRequest(RequestType::OPTIONS_REQUEST);
@@ -679,6 +682,7 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
 		ResetRequestInfo();
 		if (state) {
@@ -757,6 +761,13 @@ public:
 	}
 
 private:
+	static void RejectUnsupportedResponseCallbacks(const BaseRequest &info) {
+		if (info.response_headers_handler || info.response_content_handler) {
+			throw NotImplementedException("HTTPFS response callbacks are not supported for %s requests",
+			                              HTTPFSUtil::GetRequestMethod(info.type));
+		}
+	}
+
 	// Applies the PUT/PATCH redirect policy for the duration of one request: 301/302/307/308
 	// preserve the verb and the body, a 303 is followed with a bodyless GET. Restores the handle's
 	// pooled defaults on destruction so the policy never leaks into other requests.
@@ -837,6 +848,7 @@ private:
 	// Shared PUT/PATCH mechanics; the verb-specific entry points stay explicit.
 	unique_ptr<HTTPResponse> SendBodyRequest(const char *verb, BaseRequest &info, const_data_ptr_t buffer_in,
 	                                         idx_t buffer_in_len, const string &content_type) {
+		RejectUnsupportedResponseCallbacks(info);
 		auto &params = info.params.Cast<HTTPFSParams>();
 		AddUserAgentIfAvailable(params, info.headers);
 		ResetRequestInfo();

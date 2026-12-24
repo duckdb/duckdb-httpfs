@@ -1678,6 +1678,12 @@ public:
 			HandleObjectPut(request, response);
 		});
 
+		server.Patch(route_path, [this](const httplib::Request &request, httplib::Response &response) {
+			response.status = 200;
+			response.set_content(request.body, "application/octet-stream");
+			Record(request, response.status);
+		});
+
 		server.Post(route_path, [this](const httplib::Request &request, httplib::Response &response) {
 			HandleObjectPost(request, response);
 		});
