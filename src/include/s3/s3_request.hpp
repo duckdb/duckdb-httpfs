@@ -166,6 +166,7 @@ public:
 private:
 	//! Borrowed from the executor for this operation, including all reconstructed requests.
 	HTTPRetryBudget &retry_budget;
+	optional_ptr<ClientContext> interrupt_context;
 };
 
 struct S3RequestUtil {

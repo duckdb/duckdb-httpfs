@@ -728,10 +728,18 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
                                        const RefreshCallback &refresh_auth_params, const SetRegionCallback &set_region,
                                        const FreshConnectionCallback &fresh_connection,
                                        const ReceivedResponseCallback &response_callback) {
-	HTTPRetryBudget retry_budget(session.Capture().snapshot->Params());
+	auto initial = session.Capture();
+	HTTPRetryBudget retry_budget(initial.snapshot->Params());
+	// An abort must still be able to clean up the upload after its caller was interrupted.
+	auto caller = initial.snapshot->Cast<S3RequestSnapshot>().client_context.lock();
+	HTTPInterruptState interrupt;
+	if (spec.operation != S3RequestOperation::ABORT_MULTIPART_UPLOAD) {
+		interrupt.interrupt_context = caller.get();
+	}
 	S3RequestResult result {};
-	retry_budget.Run([&]() {
+	auto run_attempt = [&]() {
 		auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
+		request_data.interrupt_context = interrupt.interrupt_context;
 		auto attempt = request(request_data);
 		auto &response = attempt.response;
 		auto decision = HTTPRetryDecision::Finish();
@@ -751,7 +759,8 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 		result = {std::move(attempt), S3RequestContext {request_data.operation, std::move(request_data.captured),
 		                                                std::move(request_data.target.display_url)}};
 		return decision;
-	});
+	};
+	retry_budget.Run(run_attempt, interrupt);
 	result.context.throttled_retries = retry_budget.ThrottledRetries();
 	return result;
 }
@@ -875,6 +884,7 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendSessionRequest(HTTPRequestSessio
                                                                BaseRequest &request) {
 	D_ASSERT(&request.params == request_data.http_params.get());
 	request.retry_budget = request_data.retry_budget;
+	request.interrupt_context = request_data.interrupt_context;
 	// Return failures for S3 recovery and caller-side reporting.
 	request.try_request = true;
 	try {
@@ -1165,7 +1175,7 @@ shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(optional_ptr<Fil
 	weak_ptr<ClientContext> weak_context;
 	auto context = Context::TryGetClientContext(FileOpener::TryGetContext(opener));
 	auto refresh_enabled = CredentialRefreshEnabled(opener);
-	if (context && refresh_enabled) {
+	if (context) {
 		weak_context = context->shared_from_this();
 	}
 	auto captured = request_session->Capture();
