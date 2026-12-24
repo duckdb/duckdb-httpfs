@@ -109,7 +109,7 @@ CREATE SECRET gcs_upload (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con, "gcs://refresh-bucket/object.bin");
 		auto payload = multipart ? CreateMultipartPayload() : string("single GCS PUT");
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->Close();
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -178,7 +178,7 @@ CREATE SECRET gcs_refresh_upload (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con, "gcs://refresh-bucket/object.bin");
 		auto payload = CreateMultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->Close();
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -264,8 +264,8 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload(10ULL * 1024ULL * 1024ULL + 1, 'x');
-		auto error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+		auto error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -368,11 +368,11 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload = "single PUT upload baseline";
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->Close();
 		string extra = "x";
-		auto write_after_finalize = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(extra.data()), extra.size()); });
+		auto write_after_finalize =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(extra.data()), extra.size()); });
 		REQUIRE(StringUtil::Contains(write_after_finalize, "finalized S3 upload"));
 		handle->Close();
 		handle.reset();
@@ -441,7 +441,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		if (!payload.empty()) {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+			handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		}
 		handle->Close();
 		handle.reset();
@@ -476,7 +476,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload = "unsupported single PUT response";
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto error = RequireError([&]() { handle->Close(); });
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
@@ -506,8 +506,8 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = CreateMultipartPayload();
-		auto first_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+		auto first_error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
 		handle.reset();
@@ -552,7 +552,7 @@ CREATE SECRET refresh_upload_policy (
 		std::exception_ptr write_error;
 		std::thread writer([&]() {
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+				handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 			} catch (...) {
 				write_error = std::current_exception();
 			}
@@ -613,7 +613,7 @@ CREATE SECRET refresh_upload_policy (
 		auto payload = CreatePayload(payload_size);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto before_close = server.Observations();
 		INFO(MockS3DescribeObservations(before_close));
 		if (payload_size <= INITIAL_PART_SIZE) {
@@ -655,13 +655,13 @@ CREATE SECRET refresh_upload_policy (
 		auto payload = CreatePayload(INITIAL_PART_SIZE + 1);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), INITIAL_PART_SIZE);
+		handle->Write(*con.context, data_ptr_cast(payload.data()), INITIAL_PART_SIZE);
 		auto after_first_write = server.Observations();
 		INFO(MockS3DescribeObservations(after_first_write));
 		REQUIRE(Count(after_first_write, "PUT") == 0);
 		REQUIRE(Count(after_first_write, "POST") == 0);
 
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + INITIAL_PART_SIZE, 1);
+		handle->Write(*con.context, data_ptr_cast(payload.data()) + INITIAL_PART_SIZE, 1);
 		auto after_second_write = server.Observations();
 		INFO(MockS3DescribeObservations(after_second_write));
 		REQUIRE(Count(after_second_write, "POST", "uploads") == 1);
@@ -693,9 +693,9 @@ CREATE SECRET refresh_upload_policy (
 		auto payload = CreatePayload(prefix_size + second_write_size);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), prefix_size);
+		handle->Write(*con.context, data_ptr_cast(payload.data()), prefix_size);
 		REQUIRE(server.Observations().empty());
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + prefix_size, second_write_size);
+		handle->Write(*con.context, data_ptr_cast(payload.data()) + prefix_size, second_write_size);
 		RequirePartSizes(server.Observations(),
 		                 {INITIAL_PART_SIZE, prefix_size + second_write_size - INITIAL_PART_SIZE});
 		handle->Close();
@@ -726,7 +726,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		for (auto write_size : write_sizes) {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + offset, write_size);
+			handle->Write(*con.context, data_ptr_cast(payload.data()) + offset, write_size);
 			offset += write_size;
 		}
 		REQUIRE(offset == payload.size());
@@ -850,8 +850,7 @@ CREATE SECRET refresh_upload_policy (
 		std::thread later([&]() {
 			later_started.store(true);
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + write_size, write_size,
-				              write_size);
+				handle->Write(*con.context, data_ptr_cast(payload.data()) + write_size, write_size, write_size);
 			} catch (...) {
 				later_error = std::current_exception();
 			}
@@ -864,7 +863,7 @@ CREATE SECRET refresh_upload_policy (
 		auto later_waited_for_admission = !later_finished.load() && server.Observations().empty();
 		std::thread earlier([&]() {
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), write_size, 0);
+				handle->Write(*con.context, data_ptr_cast(payload.data()), write_size, 0);
 			} catch (...) {
 				earlier_error = std::current_exception();
 			}
@@ -957,7 +956,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		for (auto write_size : write_sizes) {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + offset, write_size);
+			handle->Write(*con.context, data_ptr_cast(payload.data()) + offset, write_size);
 			offset += write_size;
 		}
 		handle->Close();
@@ -988,7 +987,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con, R2_PATH);
 		for (auto write_size : write_sizes) {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + offset, write_size);
+			handle->Write(*con.context, data_ptr_cast(payload.data()) + offset, write_size);
 			offset += write_size;
 		}
 		REQUIRE(offset == payload.size());
@@ -1017,7 +1016,7 @@ CREATE SECRET refresh_upload_policy (
 		auto payload = CreatePayload(3 * FIXED_PART_SIZE);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con, s3_routed ? S3TestHelper::S3_PATH : R2_PATH);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		try {
 			handle->Close();
 		} catch (...) {
@@ -1053,7 +1052,7 @@ CREATE SECRET refresh_upload_policy (
 		std::exception_ptr second_error;
 		std::thread first([&]() {
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), write_size, 0);
+				handle->Write(*con.context, data_ptr_cast(payload.data()), write_size, 0);
 			} catch (...) {
 				first_error = std::current_exception();
 			}
@@ -1061,8 +1060,7 @@ CREATE SECRET refresh_upload_policy (
 		auto part_1_started = server.WaitForPartUpload(1);
 		std::thread second([&]() {
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + write_size, write_size,
-				              write_size);
+				handle->Write(*con.context, data_ptr_cast(payload.data()) + write_size, write_size, write_size);
 			} catch (...) {
 				second_error = std::current_exception();
 			}
@@ -1129,7 +1127,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		for (auto write_size : write_sizes) {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + offset, write_size);
+			handle->Write(*con.context, data_ptr_cast(payload.data()) + offset, write_size);
 			offset += write_size;
 		}
 		auto error = RequireError([&]() { handle->Close(); });
@@ -1186,7 +1184,7 @@ CREATE SECRET refresh_upload_policy (
 		auto payload = CreatePayload(1ULL * 1024ULL * 1024ULL);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->Close();
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -1213,8 +1211,8 @@ CREATE SECRET refresh_upload_policy (
 		auto payload = CreatePayload(1ULL * 1024ULL * 1024ULL + 1);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
-		auto first_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+		auto first_error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
 		handle.reset();
@@ -1240,11 +1238,10 @@ CREATE SECRET refresh_upload_policy (
 		auto excessive_tail = CreatePayload(1ULL * 1024ULL * 1024ULL);
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), INITIAL_PART_SIZE);
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()) + INITIAL_PART_SIZE, 1);
-		auto first_error = RequireError([&]() {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(excessive_tail.data()), excessive_tail.size());
-		});
+		handle->Write(*con.context, data_ptr_cast(payload.data()), INITIAL_PART_SIZE);
+		handle->Write(*con.context, data_ptr_cast(payload.data()) + INITIAL_PART_SIZE, 1);
+		auto first_error = RequireError(
+		    [&]() { handle->Write(*con.context, data_ptr_cast(excessive_tail.data()), excessive_tail.size()); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
 		handle.reset();
@@ -1274,7 +1271,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload = "failed single PUT";
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto first_error = RequireError([&]() { handle->Sync(); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
@@ -1302,7 +1299,7 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = CreateMultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto first_error = RequireError([&]() { handle->Sync(); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
@@ -1334,8 +1331,8 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = CreateMultipartPayload();
-		auto first_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+		auto first_error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
 		handle.reset();
@@ -1364,9 +1361,9 @@ CREATE SECRET refresh_upload_policy (
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload = "out of order";
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), 1);
-		auto first_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size(), 0); });
+		handle->Write(*con.context, data_ptr_cast(payload.data()), 1);
+		auto first_error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size(), 0); });
 		auto second_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(second_error == first_error);
 		handle.reset();

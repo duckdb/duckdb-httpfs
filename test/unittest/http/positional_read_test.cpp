@@ -76,7 +76,7 @@ static ReadOutcome TryReadHandle(Connection &con, FileHandle &handle, idx_t offs
 	ReadOutcome result;
 	try {
 		result.data.resize(length, '?');
-		handle.Read(QueryContext(*con.context), result.data.data(), length, offset);
+		handle.Read(*con.context, result.data.data(), length, offset);
 	} catch (std::exception &ex) {
 		result.failed = true;
 		result.error = ex.what();
@@ -88,7 +88,7 @@ static ReadOutcome TryReadHandle(Connection &con, FileHandle &handle, idx_t offs
 
 static string ReadSequential(Connection &con, FileHandle &handle, idx_t length) {
 	string result(length, '?');
-	auto read_count = handle.Read(QueryContext(*con.context), result.data(), length);
+	auto read_count = handle.Read(*con.context, result.data(), length);
 	result.resize(NumericCast<idx_t>(read_count));
 	return result;
 }

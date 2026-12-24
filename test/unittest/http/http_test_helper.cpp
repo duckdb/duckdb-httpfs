@@ -80,7 +80,7 @@ HTTPReadOutcome HTTPTestHelper::TryReadHandle(Connection &con, FileHandle &handl
 	HTTPReadOutcome outcome;
 	try {
 		string buffer(length, '?');
-		handle.Read(QueryContext(*con.context), &buffer[0], length, offset);
+		handle.Read(*con.context, &buffer[0], length, offset);
 		outcome.data = std::move(buffer);
 	} catch (std::exception &ex) {
 		outcome.failed = true;
@@ -104,13 +104,13 @@ string HTTPTestHelper::ReadRange(Connection &con, const string &path, idx_t offs
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 	string buffer(length, '?');
-	handle->Read(QueryContext(*con.context), &buffer[0], length, offset);
+	handle->Read(*con.context, &buffer[0], length, offset);
 	return buffer;
 }
 
 string HTTPTestHelper::ReadSequential(Connection &con, FileHandle &handle, idx_t length) {
 	string buffer(length, '?');
-	auto read_count = handle.Read(QueryContext(*con.context), buffer.data(), length);
+	auto read_count = handle.Read(*con.context, buffer.data(), length);
 	buffer.resize(NumericCast<idx_t>(read_count));
 	return buffer;
 }

@@ -22,7 +22,6 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/secret/secret.hpp"
 
 #include <new>
@@ -113,7 +112,7 @@ static void RunChunkedFullGetScenario(const string &client_implementation) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
 	string result(object_data.size(), '\0');
-	handle->Read(QueryContext(*con.context), &result[0], result.size(), 0);
+	handle->Read(*con.context, &result[0], result.size(), 0);
 	REQUIRE(result == object_data);
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 
@@ -225,7 +224,7 @@ CREATE SECRET normalized_endpoint (
 	{
 		auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		char result;
-		handle->Read(QueryContext(*con.context), &result, 1, 0);
+		handle->Read(*con.context, &result, 1, 0);
 		REQUIRE(result == server.ObjectData()[0]);
 	}
 	auto glob_result = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY);
@@ -414,7 +413,7 @@ CREATE SECRET s3_region_redirect (
 		// the whole object, not just its start: a size taken from the region probe's range would truncate it
 		REQUIRE(handle->GetFileSize() == server.ObjectData().size());
 		string result(server.ObjectData().size(), '\0');
-		handle->Read(QueryContext(*con.context), &result[0], result.size(), 0);
+		handle->Read(*con.context, &result[0], result.size(), 0);
 		REQUIRE(result == server.ObjectData());
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
 	}
@@ -517,7 +516,7 @@ CREATE SECRET gcs_hmac (
 		auto handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		REQUIRE(handle);
 		char result;
-		handle->Read(QueryContext(*con.context), &result, 1, offset);
+		handle->Read(*con.context, &result, 1, offset);
 		REQUIRE(result == server.ObjectData()[offset]);
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
 	};
@@ -582,7 +581,7 @@ static void RunGCSBearerRequestScenario(const string &client_implementation) {
 	auto handle = fs.OpenFile(gcs_path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 	REQUIRE(handle);
 	char result;
-	handle->Read(QueryContext(*con.context), &result, 1, 0);
+	handle->Read(*con.context, &result, 1, 0);
 	REQUIRE(result == server.ObjectData()[0]);
 	handle.reset();
 
@@ -960,8 +959,8 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation, bo
 
 static S3AuthParams ReadSecretAuthParams(Connection &con, KeyValueSecret &secret,
                                          const string &path = "s3://bucket/key") {
-	ClientContextFileOpener opener(con.context->GetContext());
-	S3KeyValueReader secret_reader {KeyValueSecretReader(secret, opener)};
+	Context &context = con.context->GetContext();
+	S3KeyValueReader secret_reader {KeyValueSecretReader(secret, context)};
 	S3AuthResolveOptions options;
 	options.enable_deprecated_url_parameters = true;
 	return S3AuthResolver::Resolve(secret_reader, path, options);
@@ -2352,9 +2351,9 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
 	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(con.context->GetContext());
-	FileOpenerInfo info {S3TestHelper::S3_PATH};
-	auto session = S3RequestExecutor::CreateSession(opener, info.file, S3AuthResolver::Resolve(opener, info));
+	auto &context = con.context->GetContext();
+	FileLookupInfo info {S3TestHelper::S3_PATH};
+	auto session = S3RequestExecutor::CreateSession(context, info.file, S3AuthResolver::Resolve(context, info));
 	auto initial = session->Capture().snapshot;
 	::AESStateSSLFactory encryption_util;
 	S3RequestSpec spec {S3TestHelper::S3_PATH, S3RequestOperation::GET_OBJECT, {}, "", "", ""};
@@ -2414,8 +2413,8 @@ TEST_CASE("S3 malformed response cleanup does not require retry admission", "[ht
 			Connection con(db);
 			HTTPTestHelper::Configure(db, con, retries, client, true);
 			HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-			ClientContextFileOpener opener(con.context->GetContext());
-			auto session = S3RequestExecutor::CreateSession(opener, OpenFileInfo("s3://bucket/key"),
+			Context &context = con.context->GetContext();
+			auto session = S3RequestExecutor::CreateSession(context, OpenFileInfo("s3://bucket/key"),
 			                                                ResolveTestAuth(TestAuthConfig()));
 			::AESStateSSLFactory encryption_util;
 			S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::LIST_OBJECTS, {}, "", "", ""};
@@ -3014,7 +3013,7 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 		      S3TestHelper::FRESH_KEY_ID);
 		CHECK(result.display_url == S3TestHelper::S3_PATH);
 		CHECK(buffer == '\0');
-		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+		handle->Read(*con.context, &buffer, 1, 0);
 	};
 	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
 	                                   S3TestHelper::S3_PATH);
@@ -3050,7 +3049,7 @@ TEST_CASE("S3 response validation uses the sanitized display path", "[httpfs][s3
 			handle->file_system.Cast<HTTPFileSystem>().FullDownload(hfh, hfh.GetReadConfig(), write_cache);
 		} else {
 			char buffer;
-			handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+			handle->Read(*con.context, &buffer, 1, 0);
 		}
 	};
 	REQUIRE_THROWS_MATCHES(

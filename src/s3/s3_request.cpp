@@ -16,7 +16,6 @@
 #include "duckdb/function/scalar/strftime_format.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/logger.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
@@ -384,7 +383,7 @@ static void VerifyCopySourceAccess(optional_ptr<DatabaseInstance> database, cons
 			continue;
 		}
 		auto source_path = S3Url::GetCopySourcePath(headers.GetHeaderValue(header_name), auth_params);
-		if (!database->config.CanAccessFile(source_path, FileType::FILE_TYPE_REGULAR)) {
+		if (!database->config.CanAccessFile(database->GetContext(), source_path, FileType::FILE_TYPE_REGULAR)) {
 			throw PermissionException(
 			    "Cannot access S3 copy source \"%s\" - file system operations are disabled by configuration",
 			    source_path);
@@ -459,11 +458,10 @@ static bool IsAuthRefreshStatus(const HTTPResponse &response) {
 	return response.status == HTTPStatusCode::BadRequest_400 && IsAuthRefreshErrorBody(response.body);
 }
 
-S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil &http_util,
-                                                                     optional_ptr<FileOpener> opener,
+S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil &http_util, Context &context,
                                                                      const OpenFileInfo &file) {
-	FileOpenerInfo info(file);
-	auto params = HTTPFSUtil::InitializeRawParameters(http_util, opener, info);
+	FileLookupInfo info(file);
+	auto params = HTTPFSUtil::InitializeRawParameters(http_util, context, info);
 	return S3RefreshableHTTPParams(*params);
 }
 
@@ -479,30 +477,26 @@ static bool TryRefreshS3SecretForPath(ClientContext &context, const string &path
 	return refreshed_secret;
 }
 
-bool S3RequestExecutor::CredentialRefreshEnabled(optional_ptr<FileOpener> opener) {
+bool S3RequestExecutor::CredentialRefreshEnabled(Context &context) {
 	Value value;
-	if (FileOpener::TryGetCurrentSetting(opener, "httpfs_enable_credential_refresh", value)) {
+	if (context.TryGetCurrentSetting("httpfs_enable_credential_refresh", value)) {
 		return value.GetValue<bool>();
 	}
 	return true;
 }
 
-static bool ReloadS3AuthMaterial(optional_ptr<FileOpener> opener, const OpenFileInfo &file, S3AuthParams &auth_params,
+static bool ReloadS3AuthMaterial(Context &context, const OpenFileInfo &file, S3AuthParams &auth_params,
                                  HTTPFSParams &http_params, bool preserve_region) {
-	if (!opener) {
-		return false;
-	}
-
 	auto previous_region = auth_params.GetCredentials().region;
-	FileOpenerInfo info(file);
+	FileLookupInfo info(file);
 	auto reloaded_auth_params =
-	    S3AuthResolver::Resolve(opener, info, S3AuthResolveOptions::ForRefresh(auth_params.GetURLParams()));
+	    S3AuthResolver::Resolve(context, info, S3AuthResolveOptions::ForRefresh(auth_params.GetURLParams()));
 	if (preserve_region && !previous_region.empty() &&
 	    reloaded_auth_params.GetCredentials().region != previous_region) {
 		reloaded_auth_params = reloaded_auth_params.WithRegion(std::move(previous_region));
 	}
 	auto reloaded_http_params =
-	    S3RequestExecutor::ReadRefreshableHTTPParams(http_params.http_util.Cast<HTTPFSUtil>(), opener, file);
+	    S3RequestExecutor::ReadRefreshableHTTPParams(http_params.http_util.Cast<HTTPFSUtil>(), context, file);
 
 	if (reloaded_auth_params == auth_params && reloaded_http_params == S3RefreshableHTTPParams(http_params)) {
 		return false;
@@ -513,35 +507,35 @@ static bool ReloadS3AuthMaterial(optional_ptr<FileOpener> opener, const OpenFile
 	return true;
 }
 
-static bool TryRefreshS3AuthMaterial(optional_ptr<ClientContext> context, optional_ptr<FileOpener> opener,
+static bool TryRefreshS3AuthMaterial(optional_ptr<ClientContext> client_context, Context &context,
                                      const OpenFileInfo &file, S3AuthParams &auth_params, HTTPFSParams &http_params,
                                      bool credential_refresh_enabled, bool preserve_region = false) {
 	if (!credential_refresh_enabled) {
 		return false;
 	}
-	if (!context) {
+	if (!client_context) {
 		return false;
 	}
-	if (ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
+	if (ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region)) {
 		return true;
 	}
 
-	auto http_state = HTTPState::TryGetState(*context);
+	auto http_state = HTTPState::TryGetState(*client_context);
 	return http_state->RunCredentialRefresh([&]() {
-		if (ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
+		if (ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region)) {
 			return true;
 		}
 		string secret_name;
 		if (file.extended_info && file.extended_info->TryGetSecretName(secret_name)) {
-			auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*context);
-			auto secret = SecretManager::Get(*context).GetSecretByName(transaction, secret_name);
-			if (!secret || !CreateS3SecretFunctions::TryRefreshS3Secret(*context, *secret)) {
+			auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*client_context);
+			auto secret = SecretManager::Get(*client_context).GetSecretByName(transaction, secret_name);
+			if (!secret || !CreateS3SecretFunctions::TryRefreshS3Secret(*client_context, *secret)) {
 				return false;
 			}
-		} else if (!TryRefreshS3SecretForPath(*context, file.path)) {
+		} else if (!TryRefreshS3SecretForPath(*client_context, file.path)) {
 			return false;
 		}
-		return ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region);
+		return ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region);
 	});
 }
 
@@ -767,15 +761,16 @@ bool S3RequestExecutor::TryRefreshSession(HTTPRequestSession &session, const S3R
 		return false;
 	}
 
-	auto context = current_snapshot.client_context.lock();
-	if (!context) {
+	auto client_context = current_snapshot.client_context.lock();
+	if (!client_context) {
 		return false;
 	}
-	ClientContextFileOpener opener(context->GetContext());
+	Context &context = client_context->GetContext();
 	auto refreshed_auth_params = current_snapshot.auth_params;
 	auto refreshed_http_params = current_snapshot.Params();
-	if (!TryRefreshS3AuthMaterial(context, opener, current_snapshot.file, refreshed_auth_params, refreshed_http_params,
-	                              current_snapshot.credential_refresh_enabled, current_snapshot.region_redirected)) {
+	if (!TryRefreshS3AuthMaterial(client_context, context, current_snapshot.file, refreshed_auth_params,
+	                              refreshed_http_params, current_snapshot.credential_refresh_enabled,
+	                              current_snapshot.region_redirected)) {
 		return session.Capture().snapshot->Cast<S3RequestSnapshot>().credential_generation !=
 		       failed_snapshot.credential_generation;
 	}
@@ -1157,16 +1152,15 @@ HTTPException S3RequestUtil::GetError(const S3AuthParams &s3_auth_params, const 
 	return HTTPFSUtil::GetHTTPStatusError(response, request_type, operation, display_url, extra_text);
 }
 
-shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(optional_ptr<FileOpener> opener,
-                                                                const OpenFileInfo &file,
+shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(Context &context, const OpenFileInfo &file,
                                                                 const S3AuthParams &auth_params) {
-	FileOpenerInfo info(file);
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	FileLookupInfo info(file);
+	auto request_session = HTTPRequestSession::Create(context, info);
 	weak_ptr<ClientContext> weak_context;
-	auto context = Context::TryGetClientContext(FileOpener::TryGetContext(opener));
-	auto refresh_enabled = CredentialRefreshEnabled(opener);
-	if (context && refresh_enabled) {
-		weak_context = context->shared_from_this();
+	auto client_context = context.TryGetClientContext();
+	auto refresh_enabled = CredentialRefreshEnabled(context);
+	if (client_context && refresh_enabled) {
+		weak_context = client_context->shared_from_this();
 	}
 	auto captured = request_session->Capture();
 	request_session->TryPublish(captured.snapshot,

@@ -3,7 +3,6 @@
 #include "http/httpfs_client.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/logging/logger.hpp"
 

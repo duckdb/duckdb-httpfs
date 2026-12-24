@@ -13,7 +13,6 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 
@@ -197,7 +196,7 @@ static void RunRecoveringCompletionFaultScenario(const string &client_implementa
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	handle->Close();
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -235,7 +234,7 @@ static void RunFailedCompletionFaultScenario(const string &client_implementation
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	ErrorData error;
 	auto first_error = RequireError([&]() { handle->Sync(); }, error);
 	auto second_error = RequireError([&]() { handle->Close(); });
@@ -433,7 +432,7 @@ static void RunTransientGetRetryScenario(const string &client_implementation) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
 	string buffer(8, '\0');
-	handle->Read(QueryContext(*con.context), &buffer[0], buffer.size(), 0);
+	handle->Read(*con.context, &buffer[0], buffer.size(), 0);
 	REQUIRE(buffer == object_data.substr(0, buffer.size()));
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 
@@ -467,7 +466,7 @@ static void RunSharedReadBudgetScenario(const string &client, bool range, bool c
 		auto flags = range ? FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO : FileFlags::FILE_FLAGS_READ;
 		auto handle = fs.OpenFile(S3TestHelper::S3_PATH, flags);
 		string buffer(8, '\0');
-		handle->Read(QueryContext(*con.context), &buffer[0], buffer.size(), 7);
+		handle->Read(*con.context, &buffer[0], buffer.size(), 7);
 		REQUIRE(buffer == data.substr(7, buffer.size()));
 	};
 	if (failures > retries) {
@@ -646,7 +645,7 @@ static void RunMultipartInitializationThrottleScenario(const string &client_impl
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	handle->Close();
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -672,8 +671,8 @@ static void RunMultipartInitializationThrottleExhaustedScenario(const string &cl
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	auto first_error = RequireError(
-	    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+	auto first_error =
+	    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 	auto second_error = RequireError([&]() { handle->Close(); });
 	REQUIRE(second_error == first_error);
 	handle.reset();
@@ -699,7 +698,7 @@ static void RunMultipartInitFailureNotRetriedScenario(const string &client_imple
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	RequireError([&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+	RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -782,7 +781,7 @@ static void RunCompletionRefreshThenRetryScenario(const string &client_implement
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	handle->Close();
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -1151,10 +1150,10 @@ static void RunThrottledListSignalTest(const string &client_implementation, idx_
 	ConfigureListRetryTest(db, con, server, client_implementation, 2);
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(con.context->GetContext());
-	FileOpenerInfo info = {S3TestHelper::S3_PATH};
-	auto auth_params = S3AuthResolver::Resolve(opener, info);
-	auto session = S3RequestExecutor::CreateSession(opener, info.file, auth_params);
+	Context &context = con.context->GetContext();
+	FileLookupInfo info = {S3TestHelper::S3_PATH};
+	auto auth_params = S3AuthResolver::Resolve(context, info);
+	auto session = S3RequestExecutor::CreateSession(context, info.file, auth_params);
 	::AESStateSSLFactory encryption_util;
 	auto result = AWSListObjectV2::Request(encryption_util, *session, "s3://refresh-bucket/", "", S3ListMode::FLAT);
 

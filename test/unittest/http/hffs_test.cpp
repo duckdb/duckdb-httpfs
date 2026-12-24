@@ -5,6 +5,7 @@
 #include "http/httpfs_client.hpp"
 #include "s3/mock_s3_server.hpp"
 
+#include "duckdb.hpp"
 #include "duckdb/common/error_data.hpp"
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
@@ -116,7 +117,8 @@ TEST_CASE("Hugging Face HEAD transport failures retain their logical path withou
 		idx_t get_attempts = 0;
 	};
 	CountingHTTPUtil http_util;
-	auto params = http_util.InitializeParameters(nullptr, nullptr);
+	DuckDB db(nullptr);
+	auto params = http_util.InitializeParameters(db.instance->GetContext(), nullptr);
 	auto &httpfs_params = params->Cast<HTTPFSParams>();
 	httpfs_params.retries = 2;
 	httpfs_params.retry_wait_ms = 0;
@@ -130,7 +132,7 @@ TEST_CASE("Hugging Face HEAD transport failures retain their logical path withou
 	HuggingFaceFileSystem fs;
 	HFFileHandle handle(fs, std::move(url), file, FileFlags::FILE_FLAGS_READ, std::move(session));
 	REQUIRE_THROWS_MATCHES(
-	    handle.Initialize(file, nullptr), std::exception,
+	    handle.Initialize(file, db.instance->GetContext()), std::exception,
 	    ExceptionMatches(ExceptionType::IO,
 	                     Catch::Contains("error for HTTP HEAD to 'hf://datasets/test/repo/file.bin'")));
 	CHECK(http_util.head_attempts == 3);
@@ -142,7 +144,8 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 	config.failures.transient_get_failures = 1;
 	MockS3Server server(std::move(config));
 	HFListHTTPUtil http_util;
-	auto params = http_util.InitializeParameters(nullptr, nullptr);
+	DuckDB db(nullptr);
+	auto params = http_util.InitializeParameters(db.instance->GetContext(), nullptr);
 	auto &httpfs_params = params->Cast<HTTPFSParams>();
 	httpfs_params.retries = 0;
 	httpfs_params.user_agent = "hf-list-test";

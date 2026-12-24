@@ -65,7 +65,7 @@ TEST_CASE("GCS generation checks reject replacement between reads", "[httpfs][s3
 					REQUIRE(cached->Cast<HTTPFileHandle>().GetReadConfig().condition.value == "123");
 					REQUIRE(server.Observations().size() == 1);
 					string data(5, '?');
-					handle->Read(QueryContext(*con.context), &data[0], 5, 0);
+					handle->Read(*con.context, &data[0], 5, 0);
 					REQUIRE(data == "aaaaa");
 					server.SetObjectGeneration("456");
 					if (full_download) {
@@ -74,7 +74,7 @@ TEST_CASE("GCS generation checks reject replacement between reads", "[httpfs][s3
 						    http_handle, http_handle.GetReadConfig(), write_cache));
 					} else {
 						data = "?????";
-						REQUIRE_THROWS(handle->Read(QueryContext(*con.context), &data[0], 5, 5));
+						REQUIRE_THROWS(handle->Read(*con.context, &data[0], 5, 5));
 						REQUIRE(data == "?????");
 					}
 					REQUIRE(http_handle.GetReadConfig().condition.value == "123");
@@ -115,7 +115,7 @@ TEST_CASE("GCS automatic checks can be disabled without disabling explicit selec
 		    fs.OpenFile("gs://refresh-bucket/object.bin", FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		server.SetObjectGeneration("456");
 		string data(9, '?');
-		handle->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+		handle->Read(*con.context, &data[0], data.size(), 0);
 		REQUIRE(data == "new bytes");
 		REQUIRE(ReadObject(con, "gs://refresh-bucket/object.bin?gcs_generation=123") == "old bytes");
 		for (auto &observation : server.Observations()) {
@@ -170,7 +170,7 @@ TEST_CASE("GCS full downloads preserve metadata when reopened without extra HEAD
 				REQUIRE(reopened->Stats().version_tag == handle->Stats().version_tag);
 				REQUIRE(reopened->GetFileSize() == handle->GetFileSize());
 				string data(9, '?');
-				reopened->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+				reopened->Read(*con.context, &data[0], data.size(), 0);
 				REQUIRE(data == "old bytes");
 				REQUIRE(server.Observations().size() == request_count);
 				S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -232,7 +232,7 @@ TEST_CASE("GCS concurrent forced downloads publish bytes and metadata together",
 			REQUIRE(http.GetCacheValidUntil());
 			REQUIRE(*http.GetCacheValidUntil() == timestamp_t::ninfinity());
 			string data(9, '?');
-			http.Read(QueryContext(*con.context), &data[0], data.size(), 0);
+			http.Read(*con.context, &data[0], data.size(), 0);
 			REQUIRE(data == "old bytes");
 		}
 		const auto observations = server.Observations();
@@ -274,8 +274,8 @@ TEST_CASE("GCS explicit generations select historical objects on every read", "[
 						                                                    FileFlags::FILE_FLAGS_DIRECT_IO);
 						REQUIRE(handle->GetFileSize() == 17);
 						string data(10, '?');
-						handle->Read(QueryContext(*con.context), &data[0], 5, 0);
-						handle->Read(QueryContext(*con.context), &data[5], 5, 5);
+						handle->Read(*con.context, &data[0], 5, 0);
+						handle->Read(*con.context, &data[5], 5, 5);
 						REQUIRE(data == "historical");
 					}
 					auto observations = server.Observations();
@@ -346,7 +346,7 @@ CREATE OR REPLACE SECRET generation_test (
 				auto handle = fs.OpenFile("gcs://refresh-bucket/object.bin" + selector,
 				                          FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 				string data(10, '?');
-				handle->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+				handle->Read(*con.context, &data[0], data.size(), 0);
 				REQUIRE(data == "historical");
 				S3TestHelper::AssertSingleRefresh(test_id);
 				for (auto &observation : server.Observations()) {
@@ -432,7 +432,7 @@ TEST_CASE("GCS invalid GET generation metadata fails before publishing data", "[
 					                                                                       write_cache));
 				} else {
 					string data(9, '?');
-					REQUIRE_THROWS(handle->Read(QueryContext(*con.context), &data[0], data.size(), 0));
+					REQUIRE_THROWS(handle->Read(*con.context, &data[0], data.size(), 0));
 					REQUIRE(data == string(9, '?'));
 				}
 				server.SetObjectGeneration("456");
@@ -470,7 +470,7 @@ TEST_CASE("GCS generation metadata roundtrips through extended file information"
 	REQUIRE(restored->Stats().version_tag == initial->Stats().version_tag);
 	REQUIRE(server.Observations().size() == 1);
 	string data(9, '?');
-	restored->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+	restored->Read(*con.context, &data[0], data.size(), 0);
 	REQUIRE(data == "old bytes");
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 }
@@ -496,7 +496,7 @@ TEST_CASE("GCS cached metadata remains stable during full downloads", "[httpfs][
 		bool write_cache = false;
 		cached->file_system.Cast<HTTPFileSystem>().FullDownload(http, http.GetReadConfig(), write_cache);
 		string data(5, '?');
-		cached->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+		cached->Read(*con.context, &data[0], data.size(), 0);
 		REQUIRE(data == server.ObjectData().substr(0, data.size()));
 		REQUIRE(fs.GetVersionTag(*cached) == "gcs-generation:123");
 		REQUIRE(cached->Stats().version_tag == fs.GetVersionTag(*cached));
@@ -535,7 +535,7 @@ TEST_CASE("GCS cached full downloads cannot bypass another handle's generation c
 			const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
 			auto old_handle = fs.OpenFile("gcs://refresh-bucket/object.bin", flags);
 			string data(5, '?');
-			old_handle->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+			old_handle->Read(*con.context, &data[0], data.size(), 0);
 			REQUIRE(data == "aaaaa");
 			server.SetObjectGeneration("456");
 			auto new_handle = fs.OpenFile("gcs://refresh-bucket/object.bin", flags);
@@ -552,17 +552,17 @@ TEST_CASE("GCS cached full downloads cannot bypass another handle's generation c
 			};
 			data.assign(5, '?');
 			if (unsafe) {
-				old_handle->Read(QueryContext(*con.context), &data[0], data.size(), 5);
+				old_handle->Read(*con.context, &data[0], data.size(), 5);
 				REQUIRE(data == "bbbbb");
 				REQUIRE(reuse_download()->GetMetadata().object_version.GetValue() == "456");
 			} else {
-				REQUIRE_THROWS_WITH(old_handle->Read(QueryContext(*con.context), &data[0], data.size(), 5),
+				REQUIRE_THROWS_WITH(old_handle->Read(*con.context, &data[0], data.size(), 5),
 				                    Catch::Contains("do not match the version"));
 				REQUIRE(data == "?????");
 				REQUIRE_THROWS_WITH(reuse_download(), Catch::Contains("do not match the version"));
 			}
 			REQUIRE(fs.GetVersionTag(*old_handle) == "gcs-generation:123");
-			new_handle->Read(QueryContext(*con.context), &data[0], data.size(), 5);
+			new_handle->Read(*con.context, &data[0], data.size(), 5);
 			REQUIRE(data == "bbbbb");
 			REQUIRE(server.Observations().size() == request_count);
 			S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -619,7 +619,8 @@ TEST_CASE("GCS external data cache distinguishes generations with the same ETag 
 			S3TestHelper::RequireQueryOk(con, "BEGIN");
 			{
 				auto fs = CachingFileSystem::Get(*con.context);
-				auto handle = fs.OpenFile(OpenFileInfo("gcs://refresh-bucket/object.bin"), FileFlags::FILE_FLAGS_READ);
+				auto handle = fs.OpenFile(*con.context, OpenFileInfo("gcs://refresh-bucket/object.bin"),
+				                          FileFlags::FILE_FLAGS_READ);
 				string data(16, '?');
 				auto buffer = handle->Read(16, 0);
 				buffer.CopyTo(data_ptr_cast(&data[0]), data.size());

@@ -1,6 +1,7 @@
 #include "http/http_request_session.hpp"
 
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/main/config.hpp"
 #include "http/http_state.hpp"
 
@@ -47,18 +48,11 @@ HTTPRequestSession::HTTPRequestSession(HTTPTransportManager::Session transport_s
 	D_ASSERT(current_snapshot);
 }
 
-shared_ptr<HTTPRequestSession> HTTPRequestSession::Create(optional_ptr<FileOpener> opener,
-                                                          optional_ptr<FileOpenerInfo> info) {
-	auto database = FileOpener::TryGetDatabase(opener);
-	if (database) {
-		auto transport_session = DBConfig::GetConfig(*database).GetHTTPTransportManager().CreateSession(opener, info);
-		auto snapshot = make_shared_ptr<HTTPRequestSnapshot>(transport_session.Parameters().Cast<HTTPFSParams>());
-		return make_shared_ptr<HTTPRequestSession>(std::move(transport_session), std::move(snapshot));
-	}
-	auto &http_util = HTTPFSUtil::GetHTTPUtil(opener);
-	auto params = http_util.InitializeParameters(opener, info);
-	auto snapshot = make_shared_ptr<HTTPRequestSnapshot>(params->Cast<HTTPFSParams>());
-	return make_shared_ptr<HTTPRequestSession>(std::move(snapshot));
+shared_ptr<HTTPRequestSession> HTTPRequestSession::Create(Context &context, optional_ptr<FileLookupInfo> info) {
+	auto transport_session =
+	    DBConfig::GetConfig(context.GetDatabase()).GetHTTPTransportManager().CreateSession(context, info);
+	auto snapshot = make_shared_ptr<HTTPRequestSnapshot>(transport_session.Parameters().Cast<HTTPFSParams>());
+	return make_shared_ptr<HTTPRequestSession>(std::move(transport_session), std::move(snapshot));
 }
 
 CapturedHTTPRequestSnapshot HTTPRequestSession::Capture() const {

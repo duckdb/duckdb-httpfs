@@ -203,10 +203,10 @@ struct S3RequestExecutor {
 	                                 const RequestCallback &request);
 
 	static bool SetSessionRegion(HTTPRequestSession &session, const string &correct_region, string &previous_region);
-	static bool CredentialRefreshEnabled(optional_ptr<FileOpener> opener);
-	static S3RefreshableHTTPParams ReadRefreshableHTTPParams(HTTPFSUtil &http_util, optional_ptr<FileOpener> opener,
+	static bool CredentialRefreshEnabled(Context &context);
+	static S3RefreshableHTTPParams ReadRefreshableHTTPParams(HTTPFSUtil &http_util, Context &context,
 	                                                         const OpenFileInfo &file);
-	static shared_ptr<HTTPRequestSession> CreateSession(optional_ptr<FileOpener> opener, const OpenFileInfo &file,
+	static shared_ptr<HTTPRequestSession> CreateSession(Context &context, const OpenFileInfo &file,
 	                                                    const S3AuthParams &auth_params);
 	static unique_ptr<HTTPResponse> SendSessionRequest(HTTPRequestSession &session, S3RequestData &request_data,
 	                                                   BaseRequest &request);

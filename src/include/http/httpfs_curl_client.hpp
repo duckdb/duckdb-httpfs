@@ -8,8 +8,8 @@
 
 namespace duckdb {
 class HTTPLogger;
-class FileOpener;
-struct FileOpenerInfo;
+class Context;
+struct FileLookupInfo;
 class HTTPState;
 class HTTPFSCurlClient;
 

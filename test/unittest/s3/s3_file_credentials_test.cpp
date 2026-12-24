@@ -21,7 +21,6 @@
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -280,7 +279,7 @@ public:
 		                                        : make_shared_ptr<ExtendedOpenFileInfo>();
 		file.extended_info->options[ExtendedOpenFileInfo::SECRET_OPTION] = Value(attachment);
 	}
-	void Apply(const Attachment &attachment, FileOpenerInfo &info) {
+	void Apply(const Attachment &attachment, FileLookupInfo &info) {
 		Apply(attachment, info.file);
 	}
 	vector<Attachment> Attachments() {
@@ -924,9 +923,9 @@ TEST_CASE("Named S3 files retain metadata through credential refresh and region 
 				unique_ptr<FileHandle> handle;
 				shared_ptr<HTTPRequestSession> session;
 				if (standalone_session) {
-					ClientContextFileOpener opener(f.con.context->GetContext());
-					FileOpenerInfo info(file);
-					session = S3RequestExecutor::CreateSession(opener, file, S3AuthResolver::Resolve(opener, info));
+					Context &context = f.con.context->GetContext();
+					FileLookupInfo info(file);
+					session = S3RequestExecutor::CreateSession(context, file, S3AuthResolver::Resolve(context, info));
 				} else {
 					handle = fs.OpenFile(file, flags);
 					session = handle->Cast<S3FileHandle>().request_session;
@@ -962,7 +961,7 @@ TEST_CASE("Named S3 files retain metadata through credential refresh and region 
 
 				// Reusing the retained file must still select its secret and skip the metadata HEAD.
 				auto reopened = fs.OpenFile(snapshot.file, flags);
-				reopened->Read(QueryContext(*f.con.context), &buffer[0], buffer.size(), 0);
+				reopened->Read(*f.con.context, &buffer[0], buffer.size(), 0);
 				REQUIRE(buffer == bytes.substr(0, 1024));
 				auto observations = f.server.Observations();
 				INFO(MockS3DescribeObservations(observations));
@@ -1003,7 +1002,7 @@ TEST_CASE("Reads of two files refused at once refresh the table's credentials on
 		readers.emplace_back([&, i]() {
 			try {
 				string buffer(1024, '\0');
-				handles[i]->Read(QueryContext(*f.con.context), &buffer[0], buffer.size(), 0);
+				handles[i]->Read(*f.con.context, &buffer[0], buffer.size(), 0);
 			} catch (std::exception &ex) {
 				errors[i] = ex.what();
 			}
@@ -1192,11 +1191,11 @@ TEST_CASE("Settings fill keys a named secret leaves unset",
 	GovernedHost::Get().SetOmittedKeys({"region", "url_style", "use_ssl", "endpoint", "session_token"});
 	f.con.BeginTransaction();
 	auto table_credentials = GovernedHost::Get().Attach(*f.con.context, "orders");
-	ClientContextFileOpener opener(f.con.context->GetContext());
-	FileOpenerInfo info;
+	Context &context = f.con.context->GetContext();
+	FileLookupInfo info;
 	info.file.path = OrdersFile(0);
 	GovernedHost::Get().Apply(table_credentials, info);
-	auto params = S3AuthResolver::Resolve(&opener, info);
+	auto params = S3AuthResolver::Resolve(context, info);
 	f.con.Rollback();
 
 	auto &url = params.GetURLParams();
@@ -1224,11 +1223,11 @@ TEST_CASE("Settings supply credential fields a named secret leaves unset",
 	GovernedHost::Get().SetOmittedKeys({"key_id", "secret", "session_token"});
 	f.con.BeginTransaction();
 	auto table_credentials = GovernedHost::Get().Attach(*f.con.context, "orders");
-	ClientContextFileOpener opener(f.con.context->GetContext());
-	FileOpenerInfo info;
+	Context &context = f.con.context->GetContext();
+	FileLookupInfo info;
 	info.file.path = OrdersFile(0);
 	GovernedHost::Get().Apply(table_credentials, info);
-	auto params = S3AuthResolver::Resolve(&opener, info);
+	auto params = S3AuthResolver::Resolve(context, info);
 	f.con.Rollback();
 	auto &credentials = params.GetCredentials();
 	REQUIRE(credentials.access_key_id == SETTING_KEY);
@@ -1266,11 +1265,11 @@ namespace {
 S3AuthParams ResolveWithHandle(Fixture &f, const string &table, const string &scope, const string &path) {
 	f.con.BeginTransaction();
 	auto table_credentials = GovernedHost::Get().AttachWithScope(*f.con.context, table, scope);
-	ClientContextFileOpener opener(f.con.context->GetContext());
-	FileOpenerInfo info;
+	Context &context = f.con.context->GetContext();
+	FileLookupInfo info;
 	info.file.path = path;
 	GovernedHost::Get().Apply(table_credentials, info);
-	auto params = S3AuthResolver::Resolve(&opener, info);
+	auto params = S3AuthResolver::Resolve(context, info);
 	f.con.Rollback();
 	return params;
 }
@@ -1285,29 +1284,6 @@ TEST_CASE("gcs_user_project fills the user project a named secret leaves unset",
 	REQUIRE(params.GetProvider().GetType() == S3ProviderType::GCS);
 	REQUIRE(params.GetRequestOptions().user_project == "settings-project");
 	REQUIRE(params.GetCredentials().access_key_id == ORDERS_KEY);
-}
-
-TEST_CASE("A request with credentials and no file opener fails",
-          "[httpfs][s3][file_credentials][file_credentials_attack]") {
-	Fixture f;
-	f.con.BeginTransaction();
-	auto table_credentials = GovernedHost::Get().Attach(*f.con.context, "orders");
-	FileOpenerInfo info;
-	info.file.path = OrdersFile(0);
-	GovernedHost::Get().Apply(table_credentials, info);
-	string error;
-	try {
-		S3AuthResolver::Resolve(nullptr, info);
-	} catch (InvalidConfigurationException &ex) {
-		error = ex.what();
-	}
-	INFO(error);
-	REQUIRE(StringUtil::Contains(error, "without a file opener"));
-	// the same call without them resolves, with no credentials
-	FileOpenerInfo plain;
-	plain.file.path = OrdersFile(0);
-	REQUIRE(S3AuthResolver::Resolve(nullptr, plain).GetCredentials().access_key_id.empty());
-	f.con.Rollback();
 }
 
 //===--------------------------------------------------------------------===//
@@ -1407,12 +1383,12 @@ TEST_CASE("The table's credentials serve only the transaction that loaded the ta
 	// Another connection, explicitly given the same secret name.
 	other.BeginTransaction();
 	{
-		ClientContextFileOpener opener(other.context->GetContext());
+		Context &context = other.context->GetContext();
 		REQUIRE_FALSE(GetNamedSecret(*other.context, table_credentials));
-		FileOpenerInfo info;
+		FileLookupInfo info;
 		info.file.path = OrdersFile(0);
 		GovernedHost::Get().Apply(table_credentials, info);
-		REQUIRE_THROWS(S3AuthResolver::Resolve(&opener, info));
+		REQUIRE_THROWS(S3AuthResolver::Resolve(context, info));
 		OpenFileInfo file(OrdersFile(0));
 		GovernedHost::Get().Apply(table_credentials, file);
 		REQUIRE_THROWS(FileSystem::GetFileSystem(*other.context).OpenFile(file, FileFlags::FILE_FLAGS_READ));

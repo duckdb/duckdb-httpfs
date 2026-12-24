@@ -198,13 +198,8 @@ shared_ptr<HTTPState> HTTPState::TryGetState(ClientContext &context) {
 }
 
 shared_ptr<HTTPState> HTTPState::TryGetState(Context &context) {
-	return context.GetRegisteredState().GetOrCreate<HTTPState>("http_state");
-}
-
-shared_ptr<HTTPState> HTTPState::TryGetState(optional_ptr<FileOpener> opener) {
-	auto context = FileOpener::TryGetContext(opener);
-	if (context && context->IsClient()) {
-		return TryGetState(*context);
+	if (context.IsClient()) {
+		return context.GetRegisteredState().GetOrCreate<HTTPState>("http_state");
 	}
 	return nullptr;
 }

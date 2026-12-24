@@ -79,7 +79,7 @@ public:
 
 public:
 	//! Two-phase construction allows subclasses to customize setup
-	virtual void Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener);
+	virtual void Initialize(const OpenFileInfo &file, Context &context);
 	const HTTPReadConfig &GetReadConfig() const;
 	const HTTPObjectVersion &GetObjectVersion() const;
 
@@ -100,7 +100,7 @@ protected:
 	virtual HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const;
 	//! Discover file metadata, retaining the request outcome if a full download is needed.
 	HTTPRequestResult LoadFileInfo();
-	void InitializeLogger(FileOpener &opener);
+	void InitializeLogger(Context &context);
 
 	virtual void InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_entry) DUCKDB_EXCLUDES(cache_policy_lock);
 	virtual HTTPMetadataCacheEntry GetCacheEntry() const;
@@ -114,7 +114,7 @@ private:
 	                                         timestamp_t &response_time);
 	HTTPMetadataCacheEntry ReadFileInfo(const HTTPResponse &response, timestamp_t request_time,
 	                                    timestamp_t response_time);
-	void InitializeRequestState(const OpenFileInfo &file, optional_ptr<FileOpener> opener);
+	void InitializeRequestState(const OpenFileInfo &file, Context &context);
 	bool TryInitializeRead(HTTPFileSystem &file_system, optional_ptr<HTTPMetadataCache> cache,
 	                       bool &should_write_cache);
 	void InitializeFileInfo(HTTPFileSystem &file_system, optional_ptr<HTTPMetadataCache> cache,
@@ -173,7 +173,7 @@ public:
 	                                                    timestamp_t response_time);
 
 	//! FileSystem overrides.
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener) override;
+	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
 
 	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
@@ -185,14 +185,14 @@ public:
 	string GetVersionTag(FileHandle &handle) override;
 	optional<timestamp_t> GetCacheValidUntil(FileHandle &handle) override;
 	FileMetadata Stats(FileHandle &handle) override;
-	bool FileExists(const string &filename, optional_ptr<FileOpener> opener) override;
+	bool FileExists(Context &context, const string &filename) override;
 	void Seek(FileHandle &handle, idx_t location) override;
 	idx_t SeekPosition(FileHandle &handle) override;
 	bool CanHandleFile(const string &fpath) override;
 	bool CanSeek() override;
 	bool OnDiskFile(FileHandle &handle) override;
 	bool TryGetNetworkThroughput(FileHandle &handle, NetworkThroughputEstimate &result) override;
-	bool IsPipe(const string &filename, optional_ptr<FileOpener> opener) override;
+	bool IsPipe(Context &context, const string &filename) override;
 	string GetName() const override;
 	string PathSeparator(const string &path) override;
 
@@ -220,11 +220,9 @@ protected:
 	using HTTPSendCallback = std::function<unique_ptr<HTTPResponse>(BaseRequest &)>;
 
 	//! FileSystem extension points used by HTTP handle setup.
-	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener) override;
+	unique_ptr<FileHandle> OpenFileExtended(Context &context, const OpenFileInfo &file, FileOpenFlags flags) override;
 	bool SupportsOpenFileExtended() const override;
-	virtual unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-	                                                optional_ptr<FileOpener> opener);
+	virtual unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags, Context &context);
 
 	//! Internal read helpers.
 	bool TryRangeRequest(FileHandle &handle, const string &url, const HTTPHeaders &header_map,

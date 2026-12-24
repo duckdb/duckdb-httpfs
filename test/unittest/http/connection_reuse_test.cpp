@@ -302,8 +302,10 @@ static void RunTransportReuseDomainBoundScenario() {
 
 static void RunRawParametersScenario() {
 	HTTPFSUtil http_util;
+	DuckDB db(nullptr);
+	Context &context = db.instance->GetContext();
 	for (idx_t domain = 0; domain < 300; domain++) {
-		auto params = HTTPFSUtil::InitializeRawParameters(http_util, nullptr, nullptr);
+		auto params = HTTPFSUtil::InitializeRawParameters(http_util, context, nullptr);
 		params->http_proxy = "unused-proxy" + to_string(domain) + ".test";
 		REQUIRE(params->GetTransportReuseDomain() == 0);
 	}

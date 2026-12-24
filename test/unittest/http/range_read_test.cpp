@@ -6,7 +6,7 @@
 #include "http/httpfs.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -201,13 +201,13 @@ static void RunSuccessfulShortResponse(const string &scheme) {
 		url.endpoint = "http://" + server.Endpoint();
 		url.repository = "test/repo";
 		url.path = "/file.bin";
-		ClientContextFileOpener opener(con.context->GetContext());
-		FileOpenerInfo info = {display_url};
-		auto session = HTTPRequestSession::Create(&opener, &info);
+		auto &context = con.context->GetContext();
+		FileLookupInfo info = {display_url};
+		auto session = HTTPRequestSession::Create(context, &info);
 		HuggingFaceFileSystem fs;
 		HFFileHandle handle(fs, std::move(url), info.file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO,
 		                    std::move(session));
-		handle.Initialize(info.file, &opener);
+		handle.Initialize(info.file, context);
 		outcome = HTTPTestHelper::TryReadHandle(con, handle, READ_OFFSET, READ_LENGTH);
 	} else {
 		display_url = scheme == "s3" ? server.S3Path() : server.HTTPPath();
@@ -712,7 +712,7 @@ TEST_CASE("HTTP GET request errors take precedence over precondition failures", 
 			handle->file_system.Cast<HTTPFileSystem>().FullDownload(hfh, hfh.GetReadConfig(), write_cache);
 		} else {
 			char buffer;
-			handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+			handle->Read(*con.context, &buffer, 1, 0);
 		}
 	};
 	auto type = request_error ? ExceptionType::IO : ExceptionType::HTTP;
@@ -783,11 +783,11 @@ TEST_CASE("HTTP cached downloads retain an existing handle's ETag condition", "[
 		bool write_cache = false;
 		new_handle->file_system.Cast<HTTPFileSystem>().FullDownload(new_http, new_http.GetReadConfig(), write_cache);
 		string data(5, '?');
-		REQUIRE_THROWS_WITH(old_handle->Read(QueryContext(*con.context), &data[0], data.size(), 0),
+		REQUIRE_THROWS_WITH(old_handle->Read(*con.context, &data[0], data.size(), 0),
 		                    Catch::Contains("do not match the version"));
 		REQUIRE(data == "?????");
 		REQUIRE(old_handle->Cast<HTTPFileHandle>().etag == "\"older-etag\"");
-		new_handle->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+		new_handle->Read(*con.context, &data[0], data.size(), 0);
 		REQUIRE(data == server.ObjectData().substr(0, data.size()));
 		HTTPTestHelper::RequireQueryOk(con, "COMMIT");
 	}

@@ -1,7 +1,9 @@
 #include "hffs.hpp"
 
 #include "duckdb/common/exception/http_exception.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
@@ -214,7 +216,7 @@ void HuggingFaceFileSystem::ParseListResult(const string &input, vector<string> 
 // - hf://datasets/lhoestq/demo1/**/train/*.parquet
 // - hf://buckets/my-user/my-bucket/train-00000-of-00002.parquet
 // - hf://buckets/my-user/my-bucket/train-*.parquet
-vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener *opener) {
+vector<OpenFileInfo> HuggingFaceFileSystem::Glob(Context &context, const string &path) {
 	// Ensure the glob pattern is a valid HF url
 	auto parsed_glob_url = HFUrlParse(path);
 	auto first_wildcard_pos = parsed_glob_url.path.find_first_of("*[\\");
@@ -234,12 +236,12 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener 
 		shared_path = shared_path.substr(0, last_path_slash);
 	}
 
-	FileOpenerInfo info;
+	FileLookupInfo info;
 	info.file.path = path;
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	auto request_session = HTTPRequestSession::Create(context, info);
 	auto captured = request_session->Capture();
 	auto http_params = captured.snapshot->Params();
-	SetParams(http_params, path, opener);
+	SetParams(http_params, path, context);
 	request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(http_params));
 	ParsedHFUrl curr_hf_path = parsed_glob_url;
 	curr_hf_path.path = shared_path;
@@ -286,35 +288,32 @@ HTTPRequestTarget HuggingFaceFileSystem::ResolveRequestTarget(FileHandle &handle
 }
 
 unique_ptr<HTTPFileHandle> HuggingFaceFileSystem::CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-                                                               optional_ptr<FileOpener> opener) {
+                                                               Context &context) {
 	D_ASSERT(flags.Compression() == FileCompressionType::UNCOMPRESSED);
 
 	auto parsed_url = HFUrlParse(file.path);
 
-	FileOpenerInfo info;
+	FileLookupInfo info;
 	info.file.path = file.path;
 
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	auto request_session = HTTPRequestSession::Create(context, info);
 	auto captured = request_session->Capture();
 	auto params = captured.snapshot->Params();
-	SetParams(params, file.path, opener);
+	SetParams(params, file.path, context);
 	request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(params));
 
 	return make_uniq<HFFileHandle>(*this, std::move(parsed_url), file, flags, std::move(request_session));
 }
 
-void HuggingFaceFileSystem::SetParams(HTTPFSParams &params, const string &path, optional_ptr<FileOpener> opener) {
+void HuggingFaceFileSystem::SetParams(HTTPFSParams &params, const string &path, Context &context) {
 	// the file access settings apply to the hf path, not to the HTTP url it is sent to
 	params.access_path = path;
-	auto secret_manager = FileOpener::TryGetSecretManager(opener);
-	auto transaction = FileOpener::TryGetCatalogTransaction(opener);
-	if (secret_manager && transaction) {
-		auto secret_match = secret_manager->LookupSecret(*transaction, path, "huggingface");
-
-		if (secret_match.HasMatch()) {
-			const auto &kv_secret = secret_match.secret_entry->secret->Cast<KeyValueSecret>();
-			params.bearer_token = kv_secret.TryGetValue("token", true).ToString();
-		}
+	auto &secret_manager = context.GetDatabase().GetSecretManager();
+	auto transaction = context.GetSystemCatalogTransaction();
+	auto secret_match = secret_manager.LookupSecret(transaction, path, "huggingface");
+	if (secret_match.HasMatch()) {
+		const auto &kv_secret = secret_match.secret_entry->secret->Cast<KeyValueSecret>();
+		params.bearer_token = kv_secret.TryGetValue("token", true).ToString();
 	}
 }
 

@@ -86,8 +86,7 @@ struct S3UploadLifecycleTest {
 		auto payload = MultipartPayload();
 		ErrorData primary_error;
 		auto first_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); },
-		    primary_error);
+		    [&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); }, primary_error);
 		RequireStableError(*handle, first_error);
 		auto abort_error = RequireError([&]() { handle->AbortWrite(); });
 		REQUIRE(abort_error == first_error);
@@ -123,7 +122,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto first_error = RequireError([&]() { handle->Sync(); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, "InternalError"));
@@ -159,7 +158,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto first_error = RequireError([&]() { handle->Sync(); });
 		RequireStableError(*handle, first_error);
 		auto abort_error = RequireError([&]() { handle->AbortWrite(); });
@@ -207,8 +206,8 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		auto first_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+		auto first_error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, error_fragment));
 		REQUIRE(StringUtil::Contains(first_error, "upload may have been created"));
@@ -238,7 +237,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload = "small encrypted object";
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->Close();
 		handle->AbortWrite();
 		handle->Close();
@@ -272,7 +271,7 @@ struct S3UploadLifecycleTest {
 		{
 			auto handle = OpenWriter(con);
 			auto payload = MultipartPayload();
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+			handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		}
 		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -301,8 +300,8 @@ struct S3UploadLifecycleTest {
 		handle->AbortWrite();
 		handle->AbortWrite();
 		string payload = "not published";
-		auto write_error = RequireError(
-		    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+		auto write_error =
+		    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 		auto close_error = RequireError([&]() { handle->Close(); });
 		REQUIRE(StringUtil::Contains(write_error, "Cannot write to an aborted S3 upload"));
 		REQUIRE(StringUtil::Contains(close_error, "Cannot finalize an aborted S3 upload"));
@@ -331,7 +330,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		string payload = "buffered replacement";
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->AbortWrite();
 		handle->AbortWrite();
 		handle.reset();
@@ -360,7 +359,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->AbortWrite();
 		handle->AbortWrite();
 		handle.reset();
@@ -395,7 +394,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		auto abort_error = RequireError([&]() { handle->AbortWrite(); });
 		REQUIRE(StringUtil::Contains(abort_error, "Failed to abort S3 multipart upload"));
 		handle->AbortWrite();
@@ -431,7 +430,7 @@ struct S3UploadLifecycleTest {
 
 		std::thread writer([&]() {
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+				handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 			} catch (std::exception &ex) {
 				write_error = ex.what();
 			}
@@ -477,7 +476,7 @@ struct S3UploadLifecycleTest {
 		auto payload = MultipartPayload();
 		try {
 			auto handle = OpenWriter(con);
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+			handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 			throw IOException("Trigger stack unwinding");
 		} catch (IOException &) {
 		}
@@ -504,11 +503,10 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		string extra = "x";
-		auto first_error = RequireError([&]() {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(extra.data()), extra.size(), payload.size() - 1);
-		});
+		auto first_error = RequireError(
+		    [&]() { handle->Write(*con.context, data_ptr_cast(extra.data()), extra.size(), payload.size() - 1); });
 		RequireStableError(*handle, first_error);
 		REQUIRE(StringUtil::Contains(first_error, "S3 writes must be sequential"));
 		handle.reset();
@@ -543,7 +541,7 @@ struct S3UploadLifecycleTest {
 
 		std::thread first([&]() {
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size(), 0);
+				handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size(), 0);
 			} catch (std::exception &ex) {
 				first_error = ex.what();
 			}
@@ -553,7 +551,7 @@ struct S3UploadLifecycleTest {
 		std::thread second([&]() {
 			second_started.store(true);
 			try {
-				handle->Write(QueryContext(*con.context), data_ptr_cast(duplicate.data()), duplicate.size(), 0);
+				handle->Write(*con.context, data_ptr_cast(duplicate.data()), duplicate.size(), 0);
 			} catch (std::exception &ex) {
 				second_error = ex.what();
 			}
@@ -603,7 +601,7 @@ struct S3UploadLifecycleTest {
 		S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto handle = OpenWriter(con);
 		auto payload = MultipartPayload();
-		handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		handle->Close();
 		handle.reset();
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -753,7 +751,7 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 	string first_error;
 	auto write = [&]() {
 		try {
-			handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+			handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		} catch (const std::exception &ex) {
 			first_error = ex.what();
 			CHECK(ErrorData(ex).ExtraInfo() == extra_info);
@@ -831,7 +829,7 @@ TEST_CASE("S3 multipart processing errors preserve their cause without aborting"
 	ErrorData error;
 	auto first_error = S3UploadLifecycleTest::RequireError(
 	    [&]() {
-		    handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+		    handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 		    handle->Sync();
 	    },
 	    error);
@@ -902,7 +900,7 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 	con.BeginTransaction();
 	auto handle = S3UploadLifecycleTest::OpenWriter(con);
 	auto payload = S3UploadLifecycleTest::MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	ErrorData error;
 	S3UploadLifecycleTest::RequireError([&]() { handle->AbortWrite(); }, error);
 	CHECK(error.Type() == expected_type);

@@ -9,7 +9,6 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 
 namespace duckdb {
 

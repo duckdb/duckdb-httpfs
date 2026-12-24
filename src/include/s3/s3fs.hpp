@@ -1,7 +1,8 @@
 #pragma once
 
 #include "duckdb/common/chrono.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/main/config.hpp"
@@ -65,7 +66,7 @@ public:
 
 public:
 	void Close() override;
-	void Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener) override;
+	void Initialize(const OpenFileInfo &file, Context &context) override;
 	void FinalizeUpload();
 	void AbortUpload();
 
@@ -103,16 +104,16 @@ public:
 	string GetVersionTag(FileHandle &handle) override;
 	bool CanHandleFile(const string &fpath) override;
 	bool OnDiskFile(FileHandle &handle) override;
-	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
-	void RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener = nullptr) override;
-	void RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	void RemoveFile(Context &context, const string &filename) override;
+	void RemoveFiles(Context &context, const vector<string> &filenames) override;
+	void RemoveDirectory(Context &context, const string &directory) override;
 	void FileSync(FileHandle &handle) override;
 	void AbortFileWrite(FileHandle &handle) override;
 	FileWriteMode GetWriteMode(FileHandle &) override;
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 
 	//! S3 is object storage so directories effectively always exist
-	bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	bool DirectoryExists(Context &context, const string &directory) override;
 
 	//! HTTP request overrides.
 	HTTPRequestResult HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
@@ -140,19 +141,18 @@ protected:
 	//! FileSystem extension points for S3 reads, open/list/glob.
 	void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                             const HTTPReadConfig &read_config, const HTTPResponse &response) override;
-	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener) override;
+	bool ListFilesExtended(Context &context, const string &directory,
+	                       const std::function<void(OpenFileInfo &info)> &callback) override;
 	bool SupportsListFilesExtended() const override;
-	unique_ptr<MultiFileList> GlobFilesExtended(const string &path, const FileGlobInput &input,
-	                                            optional_ptr<FileOpener> opener) override;
+	unique_ptr<MultiFileList> GlobFilesExtended(Context &context, const string &path,
+	                                            const FileGlobInput &input) override;
 	bool SupportsGlobExtended() const override;
-	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener) override;
+	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags, Context &context) override;
 
 private:
-	void RemoveFiles(const vector<string> &paths, optional_ptr<FileOpener> opener, const S3AuthResolveOptions &options);
+	void RemoveFiles(const vector<string> &paths, Context &context, const S3AuthResolveOptions &options);
 	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener, const S3AuthResolveOptions &options);
+	                       Context &context, const S3AuthResolveOptions &options);
 	S3RequestResult RunS3BulkDeleteRequest(HTTPRequestSession &session, const string &secret_lookup_url,
 	                                       const string &body, idx_t key_count, string &result);
 

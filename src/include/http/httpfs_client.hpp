@@ -26,8 +26,8 @@ public:
 	static constexpr LogLevel LEVEL = LogLevel::LOG_INFO;
 };
 class HTTPLogger;
-class FileOpener;
-struct FileOpenerInfo;
+class Context;
+struct FileLookupInfo;
 class HTTPState;
 class HTTPFSUtil;
 class HTTPException;
@@ -100,11 +100,10 @@ public:
 	explicit HTTPFSUtil(optional_ptr<DatabaseInstance> db = nullptr);
 
 public:
-	unique_ptr<HTTPParams> InitializeParameters(optional_ptr<FileOpener> opener,
-	                                            optional_ptr<FileOpenerInfo> info) override;
+	unique_ptr<HTTPParams> InitializeParameters(Context &context, optional_ptr<FileLookupInfo> info) override;
 	//! Read HTTPFS settings without publishing a transport reuse domain.
-	static unique_ptr<HTTPFSParams> InitializeRawParameters(HTTPFSUtil &http_util, optional_ptr<FileOpener> opener,
-	                                                        optional_ptr<FileOpenerInfo> info);
+	static unique_ptr<HTTPFSParams> InitializeRawParameters(HTTPFSUtil &http_util, Context &context,
+	                                                        optional_ptr<FileLookupInfo> info);
 	unique_ptr<HTTPClient> InitializeClient(HTTPParams &http_params, const string &proto_host_port) override;
 	void LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) override;
 	//! S3's 400 RequestTimeout is retryable; core only knows the generic statuses.
@@ -113,7 +112,7 @@ public:
 	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;
 
-	static HTTPUtil &GetHTTPUtil(optional_ptr<FileOpener> opener);
+	static HTTPUtil &GetHTTPUtil(Context &context);
 	static const char *GetRequestMethod(RequestType request_type);
 	//! Preserve serialized exceptions and report plain request errors as IO errors.
 	static void ThrowIfRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url);
