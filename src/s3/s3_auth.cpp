@@ -80,7 +80,7 @@ bool S3AuthURLParams::operator==(const S3AuthURLParams &other) const {
 }
 
 bool S3AuthRequestOptions::operator==(const S3AuthRequestOptions &other) const {
-	return kms_key_id == other.kms_key_id && sse_customer_key == other.sse_customer_key &&
+	return kms_key_id == other.kms_key_id && sse_customer_key == other.sse_customer_key && acl == other.acl &&
 	       requester_pays == other.requester_pays && user_project == other.user_project;
 }
 
@@ -162,6 +162,7 @@ S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const s
 	if (secret_reader.TryGetSecretKey("sse_c_key", sse_c_key)) {
 		request_options.sse_customer_key = S3SSECustomerKey::Create(sse_c_key);
 	}
+	secret_reader.TryGetSecretKey("acl", request_options.acl);
 	secret_reader.TryGetSecretKeysOrSetting("url_compatibility_mode", "s3_url_compatibility_mode",
 	                                        "s3_url_compatibility_mode", config.compatibility_mode);
 	secret_reader.TryGetSecretKeyOrSetting("requester_pays", "s3_requester_pays", request_options.requester_pays);

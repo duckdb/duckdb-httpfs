@@ -86,25 +86,25 @@ const string &S3RequestQuery::CanonicalQuery() const {
 const S3RequestOperationInfo &S3RequestUtil::GetOperationInfo(S3RequestOperation operation) {
 	static const array<S3RequestOperationInfo, 10> OPERATION_INFO = {
 	    S3RequestOperationInfo {RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, "checking", true,
-	                            S3ThrottleRetry::BY_STATUS, false, false, true},
+	                            S3ThrottleRetry::BY_STATUS, false, false, true, false},
 	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::OBJECT, "reading", true,
-	                            S3ThrottleRetry::BY_STATUS, false, false, true},
+	                            S3ThrottleRetry::BY_STATUS, false, false, true, false},
 	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true,
-	                            S3ThrottleRetry::BY_STATUS, false, true, true},
+	                            S3ThrottleRetry::BY_STATUS, false, true, true, true},
 	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "deleting", true,
-	                            S3ThrottleRetry::BY_STATUS, false, false, false},
+	                            S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::BUCKET, "listing", true,
-	                            S3ThrottleRetry::BY_STATUS, false, false, false},
+	                            S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::BUCKET, "bulk-deleting from", false,
-	                            S3ThrottleRetry::BY_STATUS, false, false, false},
+	                            S3ThrottleRetry::BY_STATUS, false, false, false, false},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "initializing multipart upload for",
-	                            false, S3ThrottleRetry::BY_ERROR_CODE, false, true, true},
+	                            false, S3ThrottleRetry::BY_ERROR_CODE, false, true, true, true},
 	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "uploading to", true,
-	                            S3ThrottleRetry::BY_STATUS, false, false, true},
+	                            S3ThrottleRetry::BY_STATUS, false, false, true, false},
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "completing multipart upload for",
-	                            false, S3ThrottleRetry::BY_STATUS, true, false, true},
+	                            false, S3ThrottleRetry::BY_STATUS, true, false, true, false},
 	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "aborting multipart upload for",
-	                            true, S3ThrottleRetry::BY_STATUS, false, false, false}};
+	                            true, S3ThrottleRetry::BY_STATUS, false, false, false, false}};
 	auto index = static_cast<idx_t>(operation);
 	if (index >= OPERATION_INFO.size()) {
 		throw InternalException("Unknown S3 request operation");
@@ -152,6 +152,7 @@ private:
 		    {"x-amz-content-sha256", "x-amz-content-sha256"},
 		    {"x-amz-security-token", "x-amz-security-token"},
 		    {"x-amz-request-payer", "x-amz-request-payer"},
+		    {"x-amz-acl", "x-amz-acl"},
 		    {"x-amz-server-side-encryption", "x-amz-server-side-encryption"},
 		    {"x-amz-server-side-encryption-aws-kms-key-id", "x-amz-server-side-encryption-aws-kms-key-id"},
 		    {"x-amz-server-side-encryption-customer-algorithm", "x-amz-server-side-encryption-customer-algorithm"},
@@ -183,6 +184,8 @@ public:
 	                  S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
 	      use_sse_customer(auth_params.GetRequestOptions().sse_customer_key.has_value() &&
 	                       S3RequestUtil::GetOperationInfo(operation_p).uses_sse_customer_headers),
+	      use_acl(!auth_params.GetRequestOptions().acl.empty() &&
+	              S3RequestUtil::GetOperationInfo(operation_p).uses_acl_header),
 	      headers(headers_p) {
 	}
 
@@ -229,6 +232,9 @@ private:
 			headers.Set("x-amz-server-side-encryption-customer-algorithm", "AES256");
 			headers.Set("x-amz-server-side-encryption-customer-key", sse_customer_key.GetKey());
 			headers.Set("x-amz-server-side-encryption-customer-key-md5", sse_customer_key.GetKeyMD5());
+		}
+		if (use_acl) {
+			headers["x-amz-acl"] = request_options.acl;
 		}
 		if (request_options.requester_pays && auth_params.GetProvider().GetType() != S3ProviderType::GCS) {
 			headers.Set("x-amz-request-payer", "requester");
@@ -332,6 +338,7 @@ private:
 	const string content_md5;
 	const bool use_sse_kms;
 	const bool use_sse_customer;
+	const bool use_acl;
 	HTTPHeaders &headers;
 };
 
