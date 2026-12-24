@@ -299,8 +299,7 @@ void HTTPFSUtil::ThrowIfRequestError(const HTTPResponse &response, RequestType r
 	if (!response.HasRequestError()) {
 		return;
 	}
-	auto &request_error = response.GetRequestError();
-	throw IOException("%s error for HTTP %s to '%s'", request_error.ToString(), GetRequestMethod(request_type),
+	throw IOException("%s error for HTTP %s to '%s'", response.GetDiagnostic(), GetRequestMethod(request_type),
 	                  display_url);
 }
 
@@ -315,9 +314,8 @@ HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, Reque
 		                     "response arrived)%s",
 		                     GetRequestMethod(request_type), operation, display_url, details);
 	}
-	const auto reason = response.reason.empty() ? GetStatusMessage(response.status) : response.reason;
 	return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
-	                     display_url, response.status, reason, details);
+	                     display_url, response.status, response.GetDiagnostic(), details);
 }
 
 HTTPException HTTPFileSystem::GetHTTPError(const HTTPRequestResult &result, RequestType request_type) {

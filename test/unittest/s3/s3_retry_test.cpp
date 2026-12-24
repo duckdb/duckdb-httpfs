@@ -1868,9 +1868,10 @@ TEST_CASE("S3 parallel glob reports request-error text without extra listing ret
 			throw;
 		}
 	};
+	const auto expected_message =
+	    "UNKNOWN: " + provider->request_error + " (retry limit reached) error for HTTP GET to '";
 	REQUIRE_THROWS_MATCHES(list(), std::exception,
-	                       ExceptionMatches(ExceptionType::IO, Catch::StartsWith("UNKNOWN: " + provider->request_error +
-	                                                                             " error for HTTP GET to '")));
+	                       ExceptionMatches(ExceptionType::IO, Catch::StartsWith(expected_message)));
 	// One initial send and two core retries, with no additional listing-level reissue.
 	CHECK(provider->prefix_attempts.load() == 3);
 	con.Rollback();

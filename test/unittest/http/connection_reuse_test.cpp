@@ -428,6 +428,7 @@ TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers
 	CHECK(response->HasRequestError() == failed_transfer);
 	CHECK(response->status == (retried ? HTTPStatusCode::OK_200 : HTTPStatusCode::BadRequest_400));
 	CHECK(response->Success() == retried);
+	CHECK(response->retry_note.empty());
 	CHECK(response_calls == (retried ? 2 : 1));
 	CHECK(content == (retried ? object_data : string()));
 	CHECK(server.Observations().size() == (retried ? 2 : 1));
@@ -463,12 +464,16 @@ TEST_CASE("HTTP GET delivers range headers before content and buffers requests w
 	HTTPHeaders headers;
 	headers.Set("Range", "bytes=0-3");
 	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> delivered_response;
+	string diagnostic;
 	string content;
 	GetRequestInfo request(
 	    server.HTTPPath(), headers, params,
 	    [&](const HTTPResponse &response) {
 		    response_calls++;
 		    CHECK(response.status == HTTPStatusCode::PartialContent_206);
+		    delivered_response = &response;
+		    diagnostic = response.GetDiagnostic();
 		    CHECK(response.GetHeaderValue("Content-Range") == "bytes 0-3/" + to_string(server.ObjectData().size()));
 		    CHECK(content.empty());
 		    CHECK(response.body.empty());
@@ -485,6 +490,10 @@ TEST_CASE("HTTP GET delivers range headers before content and buffers requests w
 	CHECK(response_calls == 1);
 	CHECK(content == server.ObjectData().substr(0, 4));
 	CHECK(response->body.empty());
+	CHECK(delivered_response.get() == response.get());
+	CHECK(diagnostic == "Partial Content");
+	CHECK(response->GetDiagnostic() == diagnostic);
+	CHECK(response->retry_note.empty());
 
 	GetRequestInfo buffered(server.HTTPPath(), HTTPHeaders(), params, nullptr, nullptr);
 	response = http_util.Request(buffered, client);

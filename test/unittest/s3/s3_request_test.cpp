@@ -2172,6 +2172,9 @@ TEST_CASE("S3 rejects configured header conflicts before request dispatch", "[ht
 
 TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[httpfs][s3][error]") {
 	HTTPResponse response(HTTPStatusCode::Forbidden_403);
+	response.retry_note =
+	    GENERATE("", " (retry limit reached)",
+	             " (retry quota for 'https://endpoint.invalid' exhausted: requests to this host keep failing)");
 	response.reason = "Forbidden by test";
 	response.body = "<Error><Code>InvalidAccessKeyId</Code><Message>bad credentials</Message>"
 	                "<AWSAccessKeyId>test-key</AWSAccessKeyId></Error>";
@@ -2186,11 +2189,12 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 
 	CHECK(error.Type() == ExceptionType::HTTP);
 	CHECK(error.ExtraInfo().at("status_code") == "403");
-	CHECK(error.ExtraInfo().at("reason") == response.reason);
+	CHECK(response.reason == "Forbidden by test");
+	CHECK(error.ExtraInfo().at("reason") == response.reason + response.retry_note);
 	CHECK(error.ExtraInfo().at("response_body") == response.body);
 	CHECK(error.ExtraInfo().at("header_x-test-request-id") == "request-42");
 	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error reading 's3://bucket/key'"));
-	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden by test)"));
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden by test" + response.retry_note + ")"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "InvalidAccessKeyId: bad credentials"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Invalid Access Key: \"test-key\""));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Authentication Failure"));
@@ -2198,8 +2202,9 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 
 	response.reason.clear();
 	error = ErrorData(S3RequestUtil::GetError(auth_params, response, RequestType::GET_REQUEST, "reading", display_url));
-	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden)"));
-	CHECK(error.ExtraInfo().at("reason").empty());
+	CHECK(response.reason.empty());
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden" + response.retry_note + ")"));
+	CHECK(error.ExtraInfo().at("reason") == "Forbidden" + response.retry_note);
 }
 
 TEST_CASE("S3 HTTP diagnostics stay within their provider", "[httpfs][s3][provider][error]") {
@@ -2434,6 +2439,24 @@ TEST_CASE("S3 request retry refusal survives the outer loop finishing", "[httpfs
 	CHECK(result.response->retry_stop_reason ==
 	      (empty_quota ? HTTPRetryStopReason::HOST_QUOTA : HTTPRetryStopReason::RETRY_LIMIT));
 	CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::NONE);
+	const auto &request_error = result.response->GetRequestError();
+	CHECK(request_error.GetType() ==
+	      (client == "curl" ? HTTPRequestErrorType::TRANSPORT : HTTPRequestErrorType::UNKNOWN));
+	CHECK_FALSE(request_error.GetMessage().empty());
+	const string category = client == "curl" ? "TRANSPORT" : "UNKNOWN";
+	const string quota_note =
+	    " (retry quota for 'http://" + server.Endpoint() + "' exhausted: requests to this host keep failing)";
+	const string limit_note = " (retry limit reached)";
+	CHECK_FALSE(StringUtil::Contains(request_error.GetMessage(), "retry quota"));
+	CHECK_FALSE(StringUtil::Contains(request_error.GetMessage(), "retry limit"));
+	CHECK(result.response->retry_note == (empty_quota ? quota_note : limit_note));
+	CHECK(result.response->GetDiagnostic() ==
+	      category + ": " + request_error.GetMessage() + result.response->retry_note);
+	REQUIRE_THROWS_MATCHES(
+	    HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::GET_REQUEST, result.context.display_url),
+	    std::exception,
+	    ExceptionMatches(ExceptionType::IO,
+	                     Catch::Equals(result.response->GetDiagnostic() + " error for HTTP GET to 's3://bucket/key'")));
 	CHECK(outer_attempts == 1);
 	auto observations = server.Observations();
 	CHECK(observations.size() == (empty_quota ? 1 : 3));
@@ -2490,6 +2513,7 @@ TEST_CASE("S3 malformed response cleanup does not require retry admission", "[ht
 			CHECK_FALSE(result.response->HasRequestError());
 			CHECK(result.response->Success() == !transient_response);
 			CHECK(result.response->retry_stop_reason == HTTPRetryStopReason::NONE);
+			CHECK(result.response->retry_note.empty());
 			CHECK(result.context.retry_stop_reason ==
 			      (empty_quota && retries > 0 ? HTTPRetryStopReason::HOST_QUOTA : HTTPRetryStopReason::RETRY_LIMIT));
 

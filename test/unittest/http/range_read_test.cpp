@@ -588,12 +588,25 @@ TEST_CASE("HTTP request errors preserve diagnostics and request context", "[http
 	}
 	SECTION("plain request errors take precedence over a successful status") {
 		response.url = "https://endpoint.invalid/object?private-parameter";
+		response.reason = "OK";
+		response.retry_note = GENERATE("", " (retry limit reached)");
 		response.request_error = {HTTPRequestErrorType::UNKNOWN, "connection closed"};
 		REQUIRE_THROWS_MATCHES(
 		    HTTPFSUtil::ThrowIfRequestError(response, RequestType::DELETE_REQUEST, display_url), std::exception,
-		    ExceptionMatches(
-		        ExceptionType::IO,
-		        Catch::Equals("UNKNOWN: connection closed error for HTTP DELETE to 's3://bucket/object'")));
+		    ExceptionMatches(ExceptionType::IO, Catch::Equals("UNKNOWN: connection closed" + response.retry_note +
+		                                                      " error for HTTP DELETE to 's3://bucket/object'")));
+		CHECK(response.reason == "OK");
+		CHECK(response.GetRequestError().GetMessage() == "connection closed");
+	}
+	SECTION("empty request diagnostics retain their error category") {
+		response.reason = "OK";
+		response.retry_note = GENERATE("", " (retry limit reached)");
+		response.request_error = {HTTPRequestErrorType::TRANSPORT, ""};
+		REQUIRE_THROWS_MATCHES(
+		    HTTPFSUtil::ThrowIfRequestError(response, RequestType::GET_REQUEST, display_url), std::exception,
+		    ExceptionMatches(ExceptionType::IO, Catch::Equals("TRANSPORT" + response.retry_note +
+		                                                      " error for HTTP GET to 's3://bucket/object'")));
+		CHECK(response.GetRequestError().GetMessage().empty());
 	}
 	SECTION("exception-shaped request errors are reported as plain text") {
 		const auto type = GENERATE(ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT);
