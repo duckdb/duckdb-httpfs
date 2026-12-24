@@ -617,21 +617,22 @@ TEST_CASE("HTTP request errors preserve diagnostics and request context", "[http
 }
 
 TEST_CASE("HTTP GET failures retain their responses and leave output buffers untouched", "[httpfs][errors][retry]") {
+	const string client = GENERATE("curl", "httplib");
 	const bool full_download = GENERATE(false, true);
-	CAPTURE(full_download);
+	CAPTURE(client, full_download);
 	MockS3ServerConfig config;
 	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
 	config.auth.stale_authorization = "Bearer rejected";
 	config.auth.stale_status = 503;
-	config.auth.stale_error_code = string(HTTPFSParams::MAX_BUFFERED_ERROR_BODY, 'x');
+	config.auth.stale_error_code = string(65536, 'x');
 	config.auth.response_headers = {
 	    {"X-Request-Id", "first"}, {"X-Request-Id", "second"}, {"ETag", "\"not-the-object\""}};
 	auto expected_body = "<Error><Code>" + config.auth.stale_error_code;
-	expected_body.resize(HTTPFSParams::MAX_BUFFERED_ERROR_BODY);
+	expected_body.resize(65536);
 	MockS3Server server(std::move(config));
 	DuckDB db(nullptr);
 	Connection con(db);
-	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::Configure(db, con, 0, client);
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);

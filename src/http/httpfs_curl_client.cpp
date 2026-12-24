@@ -336,9 +336,11 @@ private:
 	};
 
 	class GetTransferState {
+	private:
+		enum class DeliveryState : uint8_t { AWAITING_HEADERS, BODY, STOPPED };
+
 	public:
-		GetTransferState(HTTPFSCurlClient &client_p, GetRequestInfo &request_p)
-		    : client(client_p), request(request_p), stream_content(bool(request.content_handler)) {
+		GetTransferState(HTTPFSCurlClient &client_p, GetRequestInfo &request_p) : client(client_p), request(request_p) {
 			try {
 				client.curl->SetOption(CURLOPT_HEADERFUNCTION, HeaderCallback);
 				client.curl->SetOption(CURLOPT_HEADERDATA, this);
@@ -366,31 +368,24 @@ private:
 	public:
 		unique_ptr<HTTPResponse> Finish(CURLcode result) {
 			client.request_info->response_code = client.curl->GetResponseCode();
-			const bool include_body = !stream_content || client.request_info->response_code >= 400;
-			unique_ptr<HTTPResponse> response;
-			try {
-				if (error) {
-					std::rethrow_exception(error);
-				}
-				if (stopped) {
-					result = CURLE_OK;
-				}
-
-				if (result == CURLE_OK && !response_handler_called) {
-					response_handler_called = true;
-					response = client.TransformResponseCurl(result, include_body);
-					// a response that never arrived carries a request error and is not handed to the handler
-					if (request.response_handler && !response->HasRequestError()) {
-						request.response_handler(*response);
-					}
-				}
-			} catch (...) {
-				RecordMetrics();
-				throw;
-			}
 			RecordMetrics();
-			if (!response) {
-				response = client.TransformResponseCurl(result, include_body);
+			if (parsing_error) {
+				std::rethrow_exception(parsing_error);
+			}
+			if (delivery_state == DeliveryState::STOPPED && result == CURLE_WRITE_ERROR) {
+				result = CURLE_OK;
+			}
+			if (result == CURLE_OK && delivery_state == DeliveryState::AWAITING_HEADERS &&
+			    client.request_info->response_code != 0) {
+				// Preserve the existing final notification for responses excluded by the redirect filter.
+				delivery_state = request.OnResponseHeaders(client.TransformResponseCurl(CURLE_OK, false))
+				                     ? DeliveryState::BODY
+				                     : DeliveryState::STOPPED;
+			}
+			auto response = request.FinalizeResponse(client.GetRequestError(result));
+			if (delivery_state == DeliveryState::AWAITING_HEADERS) {
+				// Preserve a received status even if the transfer failed before completing its headers.
+				response->status = HTTPUtil::ToStatusCode(client.request_info->response_code);
 			}
 			return response;
 		}
@@ -398,20 +393,18 @@ private:
 	private:
 		static size_t HeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
 			auto &state = *static_cast<GetTransferState *>(userp);
-			const auto total_size = RequestHeaderCallback(
-			    contents, size, nmemb, static_cast<void *>(&state.client.request_info->header_collection));
-			if (total_size == 0 || !state.IsEndOfHeaders(contents, total_size)) {
-				return total_size;
-			}
 			try {
-				if (!state.response_started && !state.StartResponse()) {
-					return state.stopped ? 0 : total_size;
+				const auto total_size = RequestHeaderCallback(
+				    contents, size, nmemb, static_cast<void *>(&state.client.request_info->header_collection));
+				if (total_size != 0 && state.IsEndOfHeaders(contents, total_size) &&
+				    state.delivery_state == DeliveryState::AWAITING_HEADERS) {
+					state.StartResponse();
 				}
+				return state.delivery_state == DeliveryState::STOPPED ? 0 : total_size;
 			} catch (...) {
-				state.error = std::current_exception();
+				state.parsing_error = std::current_exception();
 				return 0;
 			}
-			return total_size;
 		}
 
 		static size_t WriteCallback(void *contents, size_t size, size_t nmemb, void *userp) {
@@ -420,7 +413,7 @@ private:
 			try {
 				return state.Write(contents, total_size);
 			} catch (...) {
-				state.error = std::current_exception();
+				state.parsing_error = std::current_exception();
 				return 0;
 			}
 		}
@@ -431,46 +424,28 @@ private:
 		}
 
 		size_t Write(void *contents, idx_t size) {
-			if (!response_started && !StartResponse()) {
-				return stopped ? 0 : size;
+			if (delivery_state == DeliveryState::AWAITING_HEADERS) {
+				StartResponse();
 			}
-			if (!stream_content) {
-				client.request_info->body.append(char_ptr_cast(contents), size);
-			} else if (client.request_info->response_code >= 400) {
-				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
-				// not apply to it
-				auto &body = client.request_info->body;
-				if (body.size() < HTTPFSParams::MAX_BUFFERED_ERROR_BODY) {
-					body.append(char_ptr_cast(contents),
-					            MinValue<idx_t>(size, HTTPFSParams::MAX_BUFFERED_ERROR_BODY - body.size()));
-				}
-			} else if (!request.content_handler(const_data_ptr_cast(contents), size)) {
-				stopped = true;
-				return 0;
+			if (delivery_state != DeliveryState::BODY) {
+				return delivery_state == DeliveryState::STOPPED ? 0 : size;
 			}
 			bytes_received += size;
-			return size;
+			if (!request.OnResponseContent(const_data_ptr_cast(contents), size)) {
+				delivery_state = DeliveryState::STOPPED;
+			}
+			return delivery_state == DeliveryState::STOPPED ? 0 : size;
 		}
 
-		bool StartResponse() {
+		void StartResponse() {
 			auto response_code = client.curl->GetResponseCode();
 			client.request_info->response_code = response_code;
 			if (response_code < 200 || (response_code >= 300 && response_code < 400)) {
-				return false;
+				return;
 			}
-			response_started = true;
-			if (!stream_content || response_code >= 400) {
-				return true;
-			}
-			response_handler_called = true;
-			if (request.response_handler) {
-				auto response = client.TransformResponseCurl(CURLE_OK, false);
-				if (!request.response_handler(*response)) {
-					stopped = true;
-					return false;
-				}
-			}
-			return true;
+			delivery_state = request.OnResponseHeaders(client.TransformResponseCurl(CURLE_OK, false))
+			                     ? DeliveryState::BODY
+			                     : DeliveryState::STOPPED;
 		}
 
 		void RecordMetrics() {
@@ -490,12 +465,10 @@ private:
 	private:
 		HTTPFSCurlClient &client;
 		GetRequestInfo &request;
-		const bool stream_content;
-		std::exception_ptr error;
+		//! Retain metadata parsing failures until curl unwinds, core owns consumer exceptions.
+		std::exception_ptr parsing_error;
 		idx_t bytes_received = 0;
-		bool response_started = false;
-		bool response_handler_called = false;
-		bool stopped = false;
+		DeliveryState delivery_state = DeliveryState::AWAITING_HEADERS;
 	};
 
 public:
@@ -1016,26 +989,32 @@ private:
 		}
 	}
 
-	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
-		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
-		auto response = make_uniq<HTTPResponse>(status_code);
+	HTTPRequestError GetRequestError(CURLcode res) {
 		if (res != CURLcode::CURLE_OK) {
 			long os_errno = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
 			curl_easy_getinfo(*curl, CURLINFO_OS_ERRNO, &os_errno);
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			response->request_error = {
-			    ClassifyRequestError(res),
-			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))};
-			return response;
+			return {ClassifyRequestError(res),
+			        HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))};
 		}
 		if (request_info->response_code == 0) {
 			// curl reported success without a status line: the connection ended before a response arrived
-			response->url = request_info->url;
-			response->request_error = {
-			    HTTPRequestErrorType::TRANSPORT,
-			    HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived")};
+			return {HTTPRequestErrorType::TRANSPORT,
+			        HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived")};
+		}
+		return {};
+	}
+
+	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
+		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
+		auto response = make_uniq<HTTPResponse>(status_code);
+		response->request_error = GetRequestError(res);
+		if (response->HasRequestError()) {
+			if (res == CURLE_OK) {
+				response->url = request_info->url;
+			}
 			return response;
 		}
 		if (include_body) {

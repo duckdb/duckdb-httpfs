@@ -411,12 +411,13 @@ TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers
 		    response_calls++;
 		    callback_status = response.status;
 		    callback_body = response.body;
-		    return true;
+		    CHECK(callback_body.empty());
+		    return response.Success() ? HTTPResponseAction::CONTINUE : HTTPResponseAction::BUFFER_BOUNDED;
 	    },
 	    [&](const_data_ptr_t data, idx_t size) {
 		    content_calls++;
 		    content.append(const_char_ptr_cast(data), size);
-		    return true;
+		    return HTTPResponseAction::CONTINUE;
 	    });
 	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto response = http_util.Request(request);
@@ -426,20 +427,17 @@ TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers
 	CHECK(response->HasRequestError() == failed_transfer);
 	CHECK(response->status == (retried ? HTTPStatusCode::OK_200 : HTTPStatusCode::BadRequest_400));
 	CHECK(response->Success() == retried);
-	CHECK(response_calls == (failed_transfer ? 0 : 1));
+	CHECK(response_calls == (retried ? 2 : 1));
 	CHECK(content == (retried ? object_data : string()));
 	CHECK(server.Observations().size() == (retried ? 2 : 1));
 	if (failed_transfer) {
 		CHECK_FALSE(response->GetRequestError().GetMessage().empty());
-		if (!use_curl) {
-			CHECK(response->HasHeader("Content-Length"));
-			CHECK(response->body == "<");
-		}
+		CHECK(response->HasHeader("Content-Length"));
+		CHECK(response->body == "<");
 	} else {
 		CHECK(callback_status == response->status);
 		if (!retried) {
-			CHECK(StringUtil::Contains(callback_body, "InvalidRequest"));
-			CHECK(response->body == callback_body);
+			CHECK(StringUtil::Contains(response->body, "InvalidRequest"));
 		}
 	}
 	if (!retried) {
@@ -447,38 +445,243 @@ TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers
 	}
 }
 
-TEST_CASE("HTTP GET response handlers can stop before reading the body", "[httpfs][get-completion]") {
+TEST_CASE("HTTP GET delivers range headers before content and buffers requests without callbacks",
+          "[httpfs][get-completion]") {
 	const auto use_curl = GENERATE(false, true);
 	HTTPFSUtil httplib_util;
 	HTTPFSCurlUtil curl_util;
 	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
 	CAPTURE(http_util.GetName());
-	MockS3Server server {MockS3ServerConfig()};
+	MockS3ServerConfig config;
+	config.object.data += string(65536, 'x');
+	MockS3Server server(std::move(config));
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	HTTPHeaders headers;
+	headers.Set("Range", "bytes=0-3");
+	idx_t response_calls = 0;
+	string content;
+	GetRequestInfo request(
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &response) {
+		    response_calls++;
+		    CHECK(response.status == HTTPStatusCode::PartialContent_206);
+		    CHECK(response.GetHeaderValue("Content-Range") == "bytes 0-3/" + to_string(server.ObjectData().size()));
+		    CHECK(content.empty());
+		    CHECK(response.body.empty());
+		    return HTTPResponseAction::CONTINUE;
+	    },
+	    [&](const_data_ptr_t data, idx_t size) {
+		    CHECK(response_calls == 1);
+		    content.append(const_char_ptr_cast(data), size);
+		    return HTTPResponseAction::CONTINUE;
+	    });
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response_calls == 1);
+	CHECK(content == server.ObjectData().substr(0, 4));
+	CHECK(response->body.empty());
+
+	GetRequestInfo buffered(server.HTTPPath(), HTTPHeaders(), params, nullptr, nullptr);
+	response = http_util.Request(buffered, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->body == server.ObjectData());
+	CHECK(response_calls == 1);
+
+	GetRequestInfo response_only(server.HTTPPath(), HTTPHeaders(), params, [&](const HTTPResponse &response) {
+		response_calls++;
+		CHECK(response.body.empty());
+		return HTTPResponseAction::CONTINUE;
+	});
+	response = http_util.Request(response_only, client);
+	REQUIRE(response->Success());
+	CHECK(response->body == server.ObjectData());
+	CHECK(response_calls == 2);
+}
+
+TEST_CASE("HTTP GET consumer stops and exceptions do not retry and allow client reuse", "[httpfs][get-completion]") {
+	const auto use_curl = GENERATE(false, true);
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
+	bool stop_in_body = false;
+	bool throw_in_callback = false;
+	SECTION("Header STOP") {
+	}
+	SECTION("Content STOP") {
+		stop_in_body = true;
+	}
+	SECTION("Header exception") {
+		throw_in_callback = true;
+	}
+	SECTION("Content exception") {
+		stop_in_body = true;
+		throw_in_callback = true;
+	}
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer rejected";
+	config.auth.stale_status = 503;
+	MockS3Server server(std::move(config));
 	HTTPFSParams params(http_util);
 	params.retries = 1;
 	params.retry_wait_ms = 0;
 	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	auto stop = [&]() -> HTTPResponseAction {
+		if (throw_in_callback) {
+			throw IOException("consumer callback failed");
+		}
+		return HTTPResponseAction::STOP;
+	};
 	idx_t response_calls = 0;
 	idx_t content_calls = 0;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer rejected");
 	GetRequestInfo request(
-	    server.HTTPPath(), HTTPHeaders(), params,
-	    [&](const HTTPResponse &) {
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &response) {
 		    response_calls++;
-		    return false;
+		    CHECK(response.body.empty());
+		    return stop_in_body ? HTTPResponseAction::CONTINUE : stop();
 	    },
 	    [&](const_data_ptr_t, idx_t) {
 		    content_calls++;
-		    return true;
+		    return stop();
 	    });
 	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-	auto response = http_util.Request(request);
+	if (throw_in_callback) {
+		REQUIRE_THROWS_WITH(http_util.Request(request, client), Catch::Contains("consumer callback failed"));
+	} else {
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::ServiceUnavailable_503);
+		CHECK(response->body.empty());
+	}
+	CHECK(response_calls == 1);
+	CHECK(content_calls == (stop_in_body ? 1 : 0));
+	CHECK(server.Observations().size() == 1);
+	GetRequestInfo followup(server.HTTPPath(), HTTPHeaders(), params);
+	auto response = http_util.Request(followup, client);
+	REQUIRE(response->Success());
+	CHECK(response->body == server.ObjectData());
+	CHECK(server.Observations().size() == 2);
+}
+
+TEST_CASE("HTTP GET consumers choose whether error bodies stream or buffer", "[httpfs][get-completion]") {
+	const auto use_curl = GENERATE(false, true);
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
+	HTTPResponseAction header_action = HTTPResponseAction::CONTINUE;
+	HTTPResponseAction content_action = HTTPResponseAction::CONTINUE;
+	SECTION("CONTINUE streams error bodies") {
+	}
+	SECTION("Header BUFFER bypasses the content callback") {
+		header_action = HTTPResponseAction::BUFFER;
+	}
+	SECTION("Content BUFFER retains its current chunk and the rest") {
+		content_action = HTTPResponseAction::BUFFER;
+	}
+	SECTION("BUFFER_BOUNDED consumes the complete transfer") {
+		header_action = HTTPResponseAction::BUFFER_BOUNDED;
+	}
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer rejected";
+	config.auth.stale_status = 401;
+	config.auth.stale_error_code = string(65536 + 100, 'x');
+	const auto expected =
+	    "<Error><Code>" + config.auth.stale_error_code + "</Code><Message>stale credentials</Message></Error>";
+	MockS3Server server(std::move(config));
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer rejected");
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	string content;
+	GetRequestInfo request(
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &response) {
+		    response_calls++;
+		    CHECK(response.status == HTTPStatusCode::Unauthorized_401);
+		    CHECK(response.body.empty());
+		    return header_action;
+	    },
+	    [&](const_data_ptr_t data, idx_t size) {
+		    CHECK(response_calls == 1);
+		    content_calls++;
+		    if (content_action == HTTPResponseAction::CONTINUE) {
+			    content.append(const_char_ptr_cast(data), size);
+		    }
+		    return content_action;
+	    });
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request, client);
 	REQUIRE(response);
 	CHECK_FALSE(response->HasRequestError());
-	CHECK(response->Success());
-	CHECK(response->status == HTTPStatusCode::OK_200);
+	CHECK(response_calls == 1);
+	CHECK(request.bytes_received == expected.size());
+	CHECK(response->status == HTTPStatusCode::Unauthorized_401);
+	const bool buffered =
+	    header_action != HTTPResponseAction::CONTINUE || content_action != HTTPResponseAction::CONTINUE;
+	const auto retained = header_action == HTTPResponseAction::BUFFER_BOUNDED ? expected.substr(0, 65536) : expected;
+	CHECK(response->body == (buffered ? retained : string()));
+	CHECK(content == (buffered ? string() : expected));
+	if (header_action != HTTPResponseAction::CONTINUE) {
+		CHECK(content_calls == 0);
+	}
+	GetRequestInfo followup(server.HTTPPath(), HTTPHeaders(), params);
+	REQUIRE(http_util.Request(followup, client)->Success());
+	CHECK(server.Observations().size() == 2);
+}
+
+TEST_CASE("HTTP GET delivers final 204 headers once", "[httpfs][get-completion]") {
+	const auto use_curl = GENERATE(false, true);
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer no-content";
+	config.auth.stale_status = 204;
+	MockS3Server server(std::move(config));
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer no-content");
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	GetRequestInfo request(
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &response) {
+		    response_calls++;
+		    CHECK(response.status == HTTPStatusCode::NoContent_204);
+		    CHECK(response.body.empty());
+		    return HTTPResponseAction::CONTINUE;
+	    },
+	    [&](const_data_ptr_t, idx_t) {
+		    content_calls++;
+		    return HTTPResponseAction::CONTINUE;
+	    });
+	auto response = http_util.Request(request);
+	REQUIRE(response->Success());
+	CHECK(response->status == HTTPStatusCode::NoContent_204);
 	CHECK(response_calls == 1);
 	CHECK(content_calls == 0);
-	CHECK(server.Observations().size() == 1);
+	CHECK(response->body.empty());
 }
 
 TEST_CASE("Curl response headers accept exact empty fields", "[httpfs][curl][headers]") {

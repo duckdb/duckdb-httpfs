@@ -10,6 +10,9 @@ namespace duckdb {
 class HTTPFSClient : public HTTPClient {
 private:
 	class GetTransferState {
+	private:
+		enum class DeliveryState : uint8_t { AWAITING_HEADERS, BODY, STOPPED };
+
 	public:
 		GetTransferState(HTTPFSClient &client_p, GetRequestInfo &request_p)
 		    : client(client_p), request(request_p), request_monotonic_start(TimePoint::Tick()) {
@@ -17,16 +20,9 @@ private:
 
 	public:
 		bool HandleResponse(const duckdb_httplib_openssl::Response &response) {
-			auto http_response = client.TransformResponse(response);
-			if (static_cast<int>(http_response->status) >= 400) {
-				deferred_response = std::move(http_response);
-				return true;
-			}
-			if (request.response_handler && !request.response_handler(*http_response)) {
-				stopped_response = std::move(http_response);
-				return false;
-			}
-			return true;
+			delivery_state = request.OnResponseHeaders(client.TransformResponse(response)) ? DeliveryState::BODY
+			                                                                               : DeliveryState::STOPPED;
+			return delivery_state != DeliveryState::STOPPED;
 		}
 
 		bool HandleContent(const char *data, size_t data_length) {
@@ -36,34 +32,23 @@ private:
 			if (client.state) {
 				client.state->RecordBytesReceived(chunk_size);
 			}
-			if (deferred_response) {
-				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
-				// not apply to it
-				auto &body = deferred_response->body;
-				if (body.size() < HTTPFSParams::MAX_BUFFERED_ERROR_BODY) {
-					body.append(data, MinValue<idx_t>(chunk_size, HTTPFSParams::MAX_BUFFERED_ERROR_BODY - body.size()));
-				}
-				return true;
+			if (!request.OnResponseContent(const_data_ptr_cast(data), chunk_size)) {
+				delivery_state = DeliveryState::STOPPED;
 			}
-			return !request.content_handler || request.content_handler(const_data_ptr_cast(data), chunk_size);
+			return delivery_state != DeliveryState::STOPPED;
 		}
 
 		unique_ptr<HTTPResponse> Finish(duckdb_httplib_openssl::Result result) {
+			const auto os_errno = errno;
 			request.bytes_received = total_bytes;
-			if (stopped_response) {
-				return std::move(stopped_response);
+			HTTPRequestError error;
+			if (result.error() != duckdb_httplib_openssl::Error::Success &&
+			    !(delivery_state == DeliveryState::STOPPED &&
+			      result.error() == duckdb_httplib_openssl::Error::Canceled)) {
+				error = {client.ClassifyRequestError(result.error()),
+				         HTTPFSUtil::DescribeRequestError(to_string(result.error()), os_errno)};
 			}
-			// Error headers can arrive before the body transfer fails.
-			if (result.error() != duckdb_httplib_openssl::Error::Success) {
-				return client.TransformResult(result, std::move(deferred_response));
-			}
-			if (deferred_response) {
-				if (request.response_handler) {
-					request.response_handler(*deferred_response);
-				}
-				return std::move(deferred_response);
-			}
-			return client.TransformResult(result);
+			return request.FinalizeResponse(std::move(error));
 		}
 
 	private:
@@ -83,8 +68,7 @@ private:
 		const TimePoint request_monotonic_start;
 		idx_t total_bytes = 0;
 		bool first_chunk = true;
-		unique_ptr<HTTPResponse> deferred_response;
-		unique_ptr<HTTPResponse> stopped_response;
+		DeliveryState delivery_state = DeliveryState::AWAITING_HEADERS;
 	};
 
 public:
@@ -171,9 +155,6 @@ public:
 			state->RecordRequest(RequestType::GET_REQUEST);
 		}
 		auto headers = TransformHeaders(info.headers);
-		if (!info.response_handler && !info.content_handler) {
-			return TransformBufferedResult(client->Get(info.path, headers));
-		}
 		GetTransferState transfer(*this, info);
 		auto result = client->Get(
 		    info.path.c_str(), headers,

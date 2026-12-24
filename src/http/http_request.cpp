@@ -77,7 +77,7 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 	    target.http_url, request_headers, http_params,
 	    [&](const HTTPResponse &response) {
 		    if (static_cast<int>(response.status) >= 400) {
-			    return true;
+			    return HTTPResponseAction::BUFFER_BOUNDED;
 		    }
 		    if (static_cast<int>(response.status) < 300) {
 			    ValidateResponseVersion(hfh, target, read_config, response);
@@ -95,11 +95,11 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 		    if (content_length.IsValid() && content_length.GetIndex() > 0) {
 			    download.Reserve(content_length.GetIndex());
 		    }
-		    return true;
+		    return HTTPResponseAction::CONTINUE;
 	    },
 	    [&](const_data_ptr_t data, idx_t data_length) {
 		    download.Append(data, data_length);
-		    return true;
+		    return HTTPResponseAction::CONTINUE;
 	    });
 
 	// Return failed responses so callers can handle repairs and report errors.
@@ -118,25 +118,25 @@ public:
 	}
 
 public:
-	bool HandleResponse(const HTTPResponse &response) {
+	HTTPResponseAction HandleResponse(const HTTPResponse &response) {
 		if (static_cast<int>(response.status) >= 300) {
-			return true;
+			return HTTPResponseAction::BUFFER_BOUNDED;
 		}
 
 		out_offset = 0;
 		validate_response(response);
 		if (!ValidateContentLength(response)) {
-			return false;
+			return HTTPResponseAction::STOP;
 		}
 		if (response.status == HTTPStatusCode::PartialContent_206) {
 			range_request.MarkSupported();
 		}
-		return true;
+		return HTTPResponseAction::CONTINUE;
 	}
 
-	bool HandleContent(const_data_ptr_t data, idx_t data_length) {
+	HTTPResponseAction HandleContent(const_data_ptr_t data, idx_t data_length) {
 		if (!buffer_out) {
-			return true;
+			return HTTPResponseAction::CONTINUE;
 		}
 		if (out_offset > buffer_out_len || data_length > buffer_out_len - out_offset) {
 			throw HTTPException("Server sent back more data than expected, `SET force_download=true` might "
@@ -144,7 +144,7 @@ public:
 		}
 		memcpy(buffer_out + out_offset, data, data_length);
 		out_offset += data_length;
-		return true;
+		return HTTPResponseAction::CONTINUE;
 	}
 
 	HTTPResultBase Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
