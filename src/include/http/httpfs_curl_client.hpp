@@ -17,6 +17,10 @@ class HTTPFSCurlClient;
 //! leaving the maximum at curl's default. Exposed for unit testing.
 long GetCurlMinTLSVersion(); // NOLINT(google-runtime-int): curl option values are long
 
+//! Testing hook: forces the explicit PUT/PATCH redirect loop that is otherwise only used when
+//! libcurl lacks CURLFOLLOW_OBEYCODE (pre 8.13).
+void SetCurlForceExplicitBodyRedirectsForTesting(bool force);
+
 class CURLURLHandle {
 private:
 	explicit CURLURLHandle(CURLU *handle_p);
