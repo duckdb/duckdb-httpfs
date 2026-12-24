@@ -242,6 +242,10 @@ const array<const char *, 14> &S3SecretConfig::CredentialMaterialKeys() {
 	return CREDENTIAL_MATERIAL_KEYS;
 }
 
+bool S3UrlScheme::IsHttpUrl(const string &url) {
+	return StringUtil::CIStartsWith(url, "http://") || StringUtil::CIStartsWith(url, "https://");
+}
+
 optional<S3ProviderMatch> S3UrlScheme::TryMatch(const string &url) {
 	auto lower_url = StringUtil::Lower(url);
 	for (const auto &provider_match : ProviderMatches()) {
@@ -308,7 +312,47 @@ vector<string> S3SecretConfig::DefaultSecretScope(const string &secret_type) {
 	throw InternalException("Unknown secret type found in httpfs extension: '%s'", secret_type);
 }
 
+S3SignPolicy S3SecretConfig::ParseSignPolicy(const string &value) {
+	auto lower_value = StringUtil::Lower(value);
+	if (lower_value == "auto") {
+		return S3SignPolicy::AUTO;
+	}
+	if (lower_value == "never") {
+		return S3SignPolicy::NEVER;
+	}
+	if (lower_value == "always") {
+		return S3SignPolicy::ALWAYS;
+	}
+	throw InvalidInputException("Invalid value '%s' for secret option SIGN: expected 'auto', 'never' or 'always'",
+	                            value);
+}
+
+bool S3SecretConfig::SignsHttpUrls(DatabaseInstance &db, const string &url) {
+	if (!S3UrlScheme::IsHttpUrl(url)) {
+		return false;
+	}
+	// the same lookup the auth reader makes: the first secret type with any match for the url owns it, so the
+	// policy is read from the secret the auth path will select, never from a lower-precedence type
+	auto types = SecretTypes();
+	S3NamedSecretReader reader(db, types.data(), types.size(), url);
+	string sign;
+	return reader.TryGetSecretKey(SIGN, sign) && StringUtil::CIEquals(sign, "always");
+}
+
+S3ProviderType S3SecretConfig::ProviderTypeOf(const string &secret_type) {
+	if (StringUtil::CIEquals(secret_type, R2_SECRET_TYPE)) {
+		return S3ProviderType::R2;
+	}
+	if (StringUtil::CIEquals(secret_type, GCS_SECRET_TYPE)) {
+		return S3ProviderType::GCS;
+	}
+	return S3ProviderType::S3;
+}
+
 void S3SecretConfig::SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function) {
+	if (secret_type != AWS_SECRET_TYPE) {
+		function.named_parameters[SIGN] = LogicalType::VARCHAR;
+	}
 	if (secret_type == S3_SECRET_TYPE) {
 		function.named_parameters["sse_c_key"] = LogicalType::VARCHAR;
 	} else if (secret_type == R2_SECRET_TYPE) {
@@ -333,6 +377,12 @@ void S3SecretConfig::ApplySecretDefaults(const CreateSecretInput &input, KeyValu
 
 bool S3SecretConfig::TryApplySecretOption(const CreateSecretInput &input, const string &name, const Value &value,
                                           KeyValueSecret &secret) {
+	if (name == SIGN && input.type != AWS_SECRET_TYPE) {
+		auto policy = StringUtil::Lower(value.ToString());
+		ParseSignPolicy(policy);
+		secret.secret_map[Identifier(name)] = Value(std::move(policy));
+		return true;
+	}
 	if (name == "sse_c_key" && input.type == S3_SECRET_TYPE) {
 		auto sse_customer_key = S3SSECustomerKey::Create(value.ToString());
 		secret.secret_map["sse_c_key"] = sse_customer_key.GetKey();
@@ -362,6 +412,9 @@ S3Provider::S3Provider(S3ProviderMatch route_p, S3CompatibilityProfile profile_p
 }
 
 S3AuthType S3Provider::GetAuthType(const S3AuthParams &auth_params) const {
+	if (auth_params.GetSignPolicy() == S3SignPolicy::NEVER) {
+		return S3AuthType::ANONYMOUS;
+	}
 	auto &credentials = auth_params.GetCredentials();
 	if (GetType() == S3ProviderType::GCS && !credentials.oauth2_bearer_token.empty()) {
 		return S3AuthType::BEARER;
