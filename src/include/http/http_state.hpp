@@ -1,6 +1,7 @@
 #pragma once
 
 #include "http/http_metadata_cache.hpp"
+#include "http/http_request_metrics.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_opener.hpp"
@@ -257,9 +258,20 @@ public:
 	static shared_ptr<HTTPState> TryGetState(Context &context);
 	static shared_ptr<HTTPState> TryGetState(optional_ptr<FileOpener> opener);
 
+	//! Called by the ClientContext when a query begins, so that requests of earlier work do not reach its profile
+	void QueryBegin(ClientContext &context) override {
+		request_metrics.Reset();
+	}
+	//! Called by the ClientContext when a statement of the current query ends
+	void StatementEnd(ClientContext &context) override {
+		request_metrics.Flush(context);
+	}
 	//! Called by the ClientContext when the current query ends
 	void QueryEnd(ClientContext &context) override {
 		Reset();
+	}
+	HTTPRequestMetrics &GetRequestMetrics() {
+		return request_metrics;
 	}
 	void WriteProfilingInformation(std::ostream &ss) override;
 	bool RunCredentialRefresh(const std::function<bool()> &callback) DUCKDB_EXCLUDES(credential_refresh_mutex);
@@ -274,6 +286,8 @@ private:
 	atomic<idx_t> options_count {0};
 	atomic<idx_t> total_bytes_received {0};
 	atomic<idx_t> total_bytes_sent {0};
+	//! The size and time buckets of the GET requests, for the query profile
+	HTTPRequestMetrics request_metrics;
 
 private:
 	//! Serializes credential provider refreshes after auth failures.

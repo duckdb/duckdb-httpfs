@@ -1,5 +1,6 @@
 #include "httpfs_extension.hpp"
 #include "http/httpfs_client.hpp"
+#include "http/http_request_metrics.hpp"
 #include "http/http_settings.hpp"
 #include "create_secret_functions.hpp"
 #include "duckdb.hpp"
@@ -54,6 +55,7 @@ struct HTTPFSExtensionLoader {
 		ConfigureEncryption(config);
 
 		instance.GetLogManager().RegisterLogType(make_uniq<HTTPFSInfoLogType>());
+		HTTPRequestMetrics::Register(loader);
 		RegisterFileSystems(instance);
 	}
 };

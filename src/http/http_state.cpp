@@ -137,6 +137,7 @@ void HTTPState::Reset() {
 	options_count = 0;
 	total_bytes_received = 0;
 	total_bytes_sent = 0;
+	request_metrics.Reset();
 
 	// Reset per-path state
 	annotated_lock_guard<annotated_mutex> lock(file_states_mutex);
