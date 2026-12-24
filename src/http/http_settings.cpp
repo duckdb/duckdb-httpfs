@@ -1,4 +1,5 @@
 #include "http/http_settings.hpp"
+#include "duckdb/common/file_system.hpp"
 
 #include "http/httpfs_client.hpp"
 #include "duckdb/common/local_file_system.hpp"
