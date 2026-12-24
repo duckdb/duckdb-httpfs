@@ -33,8 +33,6 @@ jobs:
     needs:
       - prepare
     with:
-      duckdb_version: v2.1.0-alpha62886
-      duckdb_commit: 5b661ff8e667588a116d806a71af2db925c53e12
       groups: |
         main:
           config: extension_config.cmake
