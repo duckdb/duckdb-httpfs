@@ -2,9 +2,11 @@
 #include "test_exception_matcher.hpp"
 
 #include "hffs.hpp"
+#include "http/http_test_helper.hpp"
 #include "http/httpfs_client.hpp"
 #include "s3/mock_s3_server.hpp"
 
+#include "duckdb.hpp"
 #include "duckdb/common/error_data.hpp"
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
@@ -90,9 +92,10 @@ public:
 	HFListHTTPUtil() : HTTPFSCurlUtil(false) {
 	}
 
-	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override {
-		response_url = response.url;
-		return HTTPFSUtil::ShouldRetry(request, response);
+	unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+		auto response = HTTPFSCurlUtil::SendRequest(request, client);
+		response_url = response->url;
+		return response;
 	}
 
 	string response_url;
@@ -116,7 +119,8 @@ TEST_CASE("Hugging Face HEAD transport failures retain their logical path withou
 		idx_t get_attempts = 0;
 	};
 	CountingHTTPUtil http_util;
-	auto params = http_util.InitializeParameters(nullptr, nullptr);
+	DuckDB db(nullptr);
+	auto params = http_util.InitializeParameters(db.instance->GetContext(), nullptr);
 	auto &httpfs_params = params->Cast<HTTPFSParams>();
 	httpfs_params.retries = 2;
 	httpfs_params.retry_wait_ms = 0;
@@ -130,7 +134,7 @@ TEST_CASE("Hugging Face HEAD transport failures retain their logical path withou
 	HuggingFaceFileSystem fs;
 	HFFileHandle handle(fs, std::move(url), file, FileFlags::FILE_FLAGS_READ, std::move(session));
 	REQUIRE_THROWS_MATCHES(
-	    handle.Initialize(file, nullptr), std::exception,
+	    handle.Initialize(file, db.instance->GetContext()), std::exception,
 	    ExceptionMatches(ExceptionType::IO,
 	                     Catch::Contains("error for HTTP HEAD to 'hf://datasets/test/repo/file.bin'")));
 	CHECK(http_util.head_attempts == 3);
@@ -142,7 +146,8 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 	config.failures.transient_get_failures = 1;
 	MockS3Server server(std::move(config));
 	HFListHTTPUtil http_util;
-	auto params = http_util.InitializeParameters(nullptr, nullptr);
+	DuckDB db(nullptr);
+	auto params = http_util.InitializeParameters(db.instance->GetContext(), nullptr);
 	auto &httpfs_params = params->Cast<HTTPFSParams>();
 	httpfs_params.retries = 0;
 	httpfs_params.user_agent = "hf-list-test";
@@ -161,7 +166,7 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 		CHECK(error.ExtraInfo().at("status_code") == "400");
 		CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error listing"));
 	}
-	// Retry judgment must see the received response, not one reconstructed from an exception.
+	// Observe the received response, not one reconstructed from an exception.
 	CHECK(http_util.response_url == server.HTTPPath());
 	auto observations = server.Observations();
 	REQUIRE(observations.size() == 1);
@@ -169,14 +174,50 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 	CHECK(MockS3HeaderValues(observations[0], "X-HF-Test") == vector<string> {"present"});
 }
 
-TEST_CASE("Hugging Face list request errors preserve exception types", "[httpfs][hffs][error]") {
+TEST_CASE("HTTP and Hugging Face do not retry S3 RequestTimeout bodies", "[httpfs][hffs][retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.failures.transient_get_failures = 1;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 1, client);
+
+	SECTION("HTTP object read") {
+		HTTPTestHelper::RequireQueryOk(con, "SET force_download=true");
+		auto result = con.Query("SELECT content FROM read_text('" + server.HTTPPath() + "')");
+		REQUIRE(result->HasError());
+		CHECK(result->GetErrorType() == ExceptionType::HTTP);
+		CHECK(result->GetErrorObject().ExtraInfo().at("status_code") == "400");
+	}
+	SECTION("Hugging Face listing") {
+		con.BeginTransaction();
+		auto session = HTTPRequestSession::Create(con.context->GetContext(), nullptr);
+		ParsedHFUrl url;
+		url.endpoint = "http://" + server.Endpoint();
+		auto next_page_url = server.HTTPPath();
+		REQUIRE_THROWS_MATCHES(TestHuggingFaceFileSystem::ListHFRequest(url, *session, next_page_url), std::exception,
+		                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("HTTP GET error listing")));
+		con.Rollback();
+	}
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 400) == 1);
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 200) == 0);
+}
+
+TEST_CASE("Hugging Face list reports exception-shaped request errors as text", "[httpfs][hffs][error]") {
 	class FailingHTTPUtil : public HTTPFSCurlUtil {
 	public:
 		unique_ptr<HTTPResponse> SendRequest(BaseRequest &, unique_ptr<HTTPClient> &) override {
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			response->request_error = InvalidInputException("listing failed").what();
+			response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 			return response;
 		}
+
+		string request_error = InvalidInputException("listing failed").what();
 	};
 	FailingHTTPUtil http_util;
 	HTTPFSParams params(http_util);
@@ -186,8 +227,10 @@ TEST_CASE("Hugging Face list request errors preserve exception types", "[httpfs]
 	url.endpoint = "http://127.0.0.1:1";
 	auto next_page_url = url.endpoint + "/listing";
 
+	const auto expected_message =
+	    "UNKNOWN: " + http_util.request_error + " error for HTTP GET to '" + next_page_url + "'";
 	REQUIRE_THROWS_MATCHES(TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url), std::exception,
-	                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Equals("listing failed")));
+	                       ExceptionMatches(ExceptionType::IO, Catch::Equals(expected_message)));
 }
 
 TEST_CASE("Hugging Face list retries discard partial listing data and pagination", "[httpfs][hffs][retry]") {

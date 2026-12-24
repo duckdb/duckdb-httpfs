@@ -1,6 +1,5 @@
 #include "http/httpfs.hpp"
 
-#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -38,7 +37,7 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunHeadRequest(const HTTPRequestTarget 
 	auto request_headers = RemoveRangeHeader(header_map);
 	http_params.extra_headers.erase("Range");
 	HeadRequestInfo head_request(target.http_url, request_headers, http_params);
-	head_request.try_request = true;
+	head_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	return send_request(head_request);
 }
 
@@ -50,13 +49,10 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunDeleteRequest(const HTTPRequestTarge
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::RunPostRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
-                                                        HTTPFSParams &http_params, string &buffer_out,
-                                                        const_data_ptr_t buffer_in, idx_t buffer_in_len,
-                                                        const HTTPSendCallback &send_request) {
+                                                        HTTPFSParams &http_params, const_data_ptr_t buffer_in,
+                                                        idx_t buffer_in_len, const HTTPSendCallback &send_request) {
 	PostRequestInfo post_request(target.http_url, header_map, http_params, buffer_in, buffer_in_len);
-	auto result = send_request(post_request);
-	buffer_out = std::move(post_request.buffer_out);
-	return result;
+	return send_request(post_request);
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::RunPutRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
@@ -78,7 +74,7 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 	    target.http_url, request_headers, http_params,
 	    [&](const HTTPResponse &response) {
 		    if (static_cast<int>(response.status) >= 400) {
-			    return true;
+			    return HTTPResponseAction::BUFFER_BOUNDED;
 		    }
 		    if (static_cast<int>(response.status) < 300) {
 			    ValidateResponseVersion(hfh, target, read_config, response);
@@ -96,15 +92,15 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 		    if (content_length.IsValid() && content_length.GetIndex() > 0) {
 			    download.Reserve(content_length.GetIndex());
 		    }
-		    return true;
+		    return HTTPResponseAction::CONTINUE;
 	    },
 	    [&](const_data_ptr_t data, idx_t data_length) {
 		    download.Append(data, data_length);
-		    return true;
+		    return HTTPResponseAction::CONTINUE;
 	    });
 
 	// Return failed responses so callers can handle repairs and report errors.
-	get_request.try_request = true;
+	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	return send_request(get_request);
 }
 
@@ -119,25 +115,25 @@ public:
 	}
 
 public:
-	bool HandleResponse(const HTTPResponse &response) {
+	HTTPResponseAction HandleResponse(const HTTPResponse &response) {
 		if (static_cast<int>(response.status) >= 300) {
-			return true;
+			return HTTPResponseAction::BUFFER_BOUNDED;
 		}
 
 		out_offset = 0;
 		validate_response(response);
 		if (!ValidateContentLength(response)) {
-			return false;
+			return HTTPResponseAction::STOP;
 		}
 		if (response.status == HTTPStatusCode::PartialContent_206) {
 			range_request.MarkSupported();
 		}
-		return true;
+		return HTTPResponseAction::CONTINUE;
 	}
 
-	bool HandleContent(const_data_ptr_t data, idx_t data_length) {
+	HTTPResponseAction HandleContent(const_data_ptr_t data, idx_t data_length) {
 		if (!buffer_out) {
-			return true;
+			return HTTPResponseAction::CONTINUE;
 		}
 		if (out_offset > buffer_out_len || data_length > buffer_out_len - out_offset) {
 			throw HTTPException("Server sent back more data than expected, `SET force_download=true` might "
@@ -145,7 +141,7 @@ public:
 		}
 		memcpy(buffer_out + out_offset, data, data_length);
 		out_offset += data_length;
-		return true;
+		return HTTPResponseAction::CONTINUE;
 	}
 
 	HTTPResultBase Finalize(unique_ptr<HTTPResponse> response_p, const GetRequestInfo &request) {
@@ -251,7 +247,7 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	    [&](const HTTPResponse &response) { return context.HandleResponse(response); },
 	    [&](const_data_ptr_t data, idx_t data_length) { return context.HandleContent(data, data_length); });
 
-	get_request.try_request = true;
+	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	return context.Finalize(send_request(get_request), get_request);
 }
 
@@ -292,6 +288,8 @@ const char *HTTPFSUtil::GetRequestMethod(RequestType request_type) {
 		return "POST";
 	case RequestType::OPTIONS_REQUEST:
 		return "OPTIONS";
+	case RequestType::PATCH_REQUEST:
+		return "PATCH";
 	}
 	throw InternalException("Unsupported HTTP request type");
 }
@@ -301,13 +299,8 @@ void HTTPFSUtil::ThrowIfRequestError(const HTTPResponse &response, RequestType r
 	if (!response.HasRequestError()) {
 		return;
 	}
-	auto &request_error = response.GetRequestError();
-	// Core may return a serialized exception instead of a transport error.
-	const ErrorData error(request_error);
-	if (error.Type() != ExceptionType::INVALID) {
-		error.Throw();
-	}
-	throw IOException("%s error for HTTP %s to '%s'", request_error, GetRequestMethod(request_type), display_url);
+	throw IOException("%s error for HTTP %s to '%s'", response.GetDiagnostic(), GetRequestMethod(request_type),
+	                  display_url);
 }
 
 HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
@@ -321,9 +314,8 @@ HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, Reque
 		                     "response arrived)%s",
 		                     GetRequestMethod(request_type), operation, display_url, details);
 	}
-	const auto reason = response.reason.empty() ? GetStatusMessage(response.status) : response.reason;
 	return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
-	                     display_url, response.status, reason, details);
+	                     display_url, response.status, response.GetDiagnostic(), details);
 }
 
 HTTPException HTTPFileSystem::GetHTTPError(const HTTPRequestResult &result, RequestType request_type) {

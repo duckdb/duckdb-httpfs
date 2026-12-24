@@ -8,14 +8,18 @@
 
 namespace duckdb {
 class HTTPLogger;
-class FileOpener;
-struct FileOpenerInfo;
+class Context;
+struct FileLookupInfo;
 class HTTPState;
 class HTTPFSCurlClient;
 
 //! Returns the CURLOPT_SSLVERSION value that pins the minimum TLS version to 1.2,
 //! leaving the maximum at curl's default. Exposed for unit testing.
 long GetCurlMinTLSVersion(); // NOLINT(google-runtime-int): curl option values are long
+
+//! Testing hook: forces the explicit PUT/PATCH redirect loop that is otherwise only used when
+//! libcurl lacks CURLFOLLOW_OBEYCODE (pre 8.13).
+void SetCurlForceExplicitBodyRedirectsForTesting(bool force);
 
 class CURLURLHandle {
 private:

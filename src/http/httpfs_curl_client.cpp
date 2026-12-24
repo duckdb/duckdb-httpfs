@@ -22,10 +22,29 @@ static size_t RequestWriteCallback(void *contents, size_t size, size_t nmemb, vo
 	return total_size;
 }
 
+struct CURLResponseHeaders {
+	HTTPHeaders headers;
+	HTTPHeaders trailers;
+
+public:
+	void AddHeader(string name, string value) {
+		auto &fields = past_initial_header_block ? trailers : headers;
+		fields.Append(std::move(name), std::move(value));
+	}
+
+	void EndInitialHeaders() {
+		past_initial_header_block = true;
+	}
+
+private:
+	//! The closing blank line of the initial header block has been received.
+	bool past_initial_header_block = false;
+};
+
 static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
 	auto total_size = size * nmemb;
 	string header(char_ptr_cast(contents), total_size);
-	auto &header_collection = *static_cast<vector<HTTPHeaders> *>(userp);
+	auto &header_collection = *static_cast<vector<CURLResponseHeaders> *>(userp);
 
 	// Trim trailing \r\n
 	if (!header.empty() && header.back() == '\n') {
@@ -35,11 +54,17 @@ static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, v
 		}
 	}
 
-	// If header starts with HTTP/... curl has followed a redirect and we have a new Header,
-	// so we push back a new header_collection and store headers from the redirect there.
+	// Each status line starts a separate response, including redirects and informational responses.
 	if (header.rfind("HTTP/", 0) == 0) {
 		header_collection.emplace_back();
-		header_collection.back().InsertIfAbsent("__RESPONSE_STATUS__", header);
+		header_collection.back().AddHeader("__RESPONSE_STATUS__", std::move(header));
+		return total_size;
+	}
+	if (header.empty()) {
+		if (!header_collection.empty()) {
+			header_collection.back().EndInitialHeaders();
+		}
+		return total_size;
 	}
 
 	idx_t colon_pos = header.find(':');
@@ -53,7 +78,7 @@ static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, v
 		if (!value.empty() && value.front() == ' ') {
 			value.erase(0, 1);
 		}
-		header_collection.back().Append(std::move(name), std::move(value));
+		header_collection.back().AddHeader(std::move(name), std::move(value));
 	}
 	// TODO: log headers that don't follow the header format
 
@@ -173,8 +198,59 @@ struct RequestInfo {
 	string url = "";
 	string body = "";
 	uint16_t response_code = 0;
-	vector<HTTPHeaders> header_collection;
+	vector<CURLResponseHeaders> header_collection;
 };
+
+static bool curl_force_explicit_body_redirects = false;
+
+void SetCurlForceExplicitBodyRedirectsForTesting(bool force) {
+	curl_force_explicit_body_redirects = force;
+}
+
+// Whether libcurl itself can implement the PUT/PATCH redirect policy: CURLFOLLOW_OBEYCODE (8.13)
+// makes a 303 drop a custom verb and become a true GET instead of replaying the verb without a body.
+static bool CurlObeysRedirectCodes() {
+#ifdef CURLFOLLOW_OBEYCODE
+	static const bool obeys_redirect_codes = [] {
+		auto version = curl_version_info(CURLVERSION_NOW);
+		return version && version->version_num >= CURL_VERSION_BITS(8, 13, 0);
+	}();
+	return obeys_redirect_codes && !curl_force_explicit_body_redirects;
+#else
+	return false;
+#endif
+}
+
+// Body headers removed when the explicit redirect loop turns a 303 into a GET.
+// Native curl following replays caller headers without per-hop filtering.
+static bool IsBodyHeader(const string &name) {
+	return StringUtil::CIEquals(name, "Content-Length") || StringUtil::CIEquals(name, "Content-Type") ||
+	       StringUtil::CIEquals(name, "Content-MD5") || StringUtil::CIEquals(name, "x-amz-content-sha256") ||
+	       StringUtil::CIStartsWith(name, "x-amz-checksum-");
+}
+
+// Headers that carry credentials; a redirect to another origin must not receive them.
+static bool IsCredentialHeader(const string &name) {
+	return StringUtil::CIEquals(name, "Authorization") || StringUtil::CIEquals(name, "Proxy-Authorization") ||
+	       StringUtil::CIEquals(name, "Cookie");
+}
+
+static string GetURLPart(CURLURLHandle &url, CURLUPart part, unsigned int flags = 0) {
+	char *value = nullptr;
+	if (curl_url_get(url.Get(), part, &value, flags) != CURLUE_OK || !value) {
+		return string();
+	}
+	string result(value);
+	curl_free(value);
+	return result;
+}
+
+// The scheme, host and port name the origin a credential may be sent to.
+static bool SameOrigin(CURLURLHandle &lhs, CURLURLHandle &rhs) {
+	return StringUtil::CIEquals(GetURLPart(lhs, CURLUPART_SCHEME), GetURLPart(rhs, CURLUPART_SCHEME)) &&
+	       StringUtil::CIEquals(GetURLPart(lhs, CURLUPART_HOST), GetURLPart(rhs, CURLUPART_HOST)) &&
+	       GetURLPart(lhs, CURLUPART_PORT, CURLU_DEFAULT_PORT) == GetURLPart(rhs, CURLUPART_PORT, CURLU_DEFAULT_PORT);
+}
 
 struct CURLGlobalState {
 	annotated_mutex lock;
@@ -285,9 +361,11 @@ private:
 	};
 
 	class GetTransferState {
+	private:
+		enum class DeliveryState : uint8_t { AWAITING_HEADERS, BODY, STOPPED };
+
 	public:
-		GetTransferState(HTTPFSCurlClient &client_p, GetRequestInfo &request_p)
-		    : client(client_p), request(request_p), stream_content(bool(request.content_handler)) {
+		GetTransferState(HTTPFSCurlClient &client_p, GetRequestInfo &request_p) : client(client_p), request(request_p) {
 			try {
 				client.curl->SetOption(CURLOPT_HEADERFUNCTION, HeaderCallback);
 				client.curl->SetOption(CURLOPT_HEADERDATA, this);
@@ -315,31 +393,32 @@ private:
 	public:
 		unique_ptr<HTTPResponse> Finish(CURLcode result) {
 			client.request_info->response_code = client.curl->GetResponseCode();
-			const bool include_body = !stream_content || client.request_info->response_code >= 400;
-			unique_ptr<HTTPResponse> response;
-			try {
-				if (error) {
-					std::rethrow_exception(error);
-				}
-				if (stopped) {
-					result = CURLE_OK;
-				}
-
-				if (result == CURLE_OK && !response_handler_called) {
-					response_handler_called = true;
-					response = client.TransformResponseCurl(result, include_body);
-					// a response that never arrived carries a request error and is not handed to the handler
-					if (request.response_handler && !response->HasRequestError()) {
-						request.response_handler(*response);
-					}
-				}
-			} catch (...) {
-				RecordMetrics();
-				throw;
-			}
 			RecordMetrics();
-			if (!response) {
-				response = client.TransformResponseCurl(result, include_body);
+			if (parsing_error) {
+				std::rethrow_exception(parsing_error);
+			}
+			if (result == CURLE_OK && delivery_state == DeliveryState::AWAITING_HEADERS &&
+			    client.request_info->response_code != 0) {
+				// Preserve the existing final notification for responses excluded by the redirect filter.
+				if (!client.request_info->header_collection.empty()) {
+					selected_response = client.request_info->header_collection.size() - 1;
+				}
+				delivery_state = request.OnResponseHeaders(client.TransformResponseCurl(CURLE_OK, false))
+				                     ? DeliveryState::BODY
+				                     : DeliveryState::STOPPED;
+			}
+			// Normalize intentional STOP for core without treating an aborted native transfer as complete.
+			const auto error_result =
+			    delivery_state == DeliveryState::STOPPED && result == CURLE_WRITE_ERROR ? CURLE_OK : result;
+			auto response = request.FinalizeResponse(client.GetRequestError(error_result));
+			// A followed intermediate response must not contribute trailers to the returned response.
+			if (result == CURLE_OK && selected_response.IsValid() &&
+			    selected_response.GetIndex() + 1 == client.request_info->header_collection.size()) {
+				client.AppendResponseTrailers(*response, selected_response.GetIndex());
+			}
+			if (delivery_state == DeliveryState::AWAITING_HEADERS) {
+				// Preserve a received status even if the transfer failed before completing its headers.
+				response->status = HTTPUtil::ToStatusCode(client.request_info->response_code);
 			}
 			return response;
 		}
@@ -347,20 +426,18 @@ private:
 	private:
 		static size_t HeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
 			auto &state = *static_cast<GetTransferState *>(userp);
-			const auto total_size = RequestHeaderCallback(
-			    contents, size, nmemb, static_cast<void *>(&state.client.request_info->header_collection));
-			if (total_size == 0 || !state.IsEndOfHeaders(contents, total_size)) {
-				return total_size;
-			}
 			try {
-				if (!state.response_started && !state.StartResponse()) {
-					return state.stopped ? 0 : total_size;
+				const auto total_size = RequestHeaderCallback(
+				    contents, size, nmemb, static_cast<void *>(&state.client.request_info->header_collection));
+				if (total_size != 0 && state.IsEndOfHeaders(contents, total_size) &&
+				    state.delivery_state == DeliveryState::AWAITING_HEADERS) {
+					state.StartResponse();
 				}
+				return state.delivery_state == DeliveryState::STOPPED ? 0 : total_size;
 			} catch (...) {
-				state.error = std::current_exception();
+				state.parsing_error = std::current_exception();
 				return 0;
 			}
-			return total_size;
 		}
 
 		static size_t WriteCallback(void *contents, size_t size, size_t nmemb, void *userp) {
@@ -369,7 +446,7 @@ private:
 			try {
 				return state.Write(contents, total_size);
 			} catch (...) {
-				state.error = std::current_exception();
+				state.parsing_error = std::current_exception();
 				return 0;
 			}
 		}
@@ -380,46 +457,31 @@ private:
 		}
 
 		size_t Write(void *contents, idx_t size) {
-			if (!response_started && !StartResponse()) {
-				return stopped ? 0 : size;
+			if (delivery_state == DeliveryState::AWAITING_HEADERS) {
+				StartResponse();
 			}
-			if (!stream_content) {
-				client.request_info->body.append(char_ptr_cast(contents), size);
-			} else if (client.request_info->response_code >= 400) {
-				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
-				// not apply to it
-				auto &body = client.request_info->body;
-				if (body.size() < HTTPFSParams::MAX_BUFFERED_ERROR_BODY) {
-					body.append(char_ptr_cast(contents),
-					            MinValue<idx_t>(size, HTTPFSParams::MAX_BUFFERED_ERROR_BODY - body.size()));
-				}
-			} else if (!request.content_handler(const_data_ptr_cast(contents), size)) {
-				stopped = true;
-				return 0;
+			if (delivery_state != DeliveryState::BODY) {
+				return delivery_state == DeliveryState::STOPPED ? 0 : size;
 			}
 			bytes_received += size;
-			return size;
+			if (!request.OnResponseContent(const_data_ptr_cast(contents), size)) {
+				delivery_state = DeliveryState::STOPPED;
+			}
+			return delivery_state == DeliveryState::STOPPED ? 0 : size;
 		}
 
-		bool StartResponse() {
+		void StartResponse() {
 			auto response_code = client.curl->GetResponseCode();
 			client.request_info->response_code = response_code;
 			if (response_code < 200 || (response_code >= 300 && response_code < 400)) {
-				return false;
+				return;
 			}
-			response_started = true;
-			if (!stream_content || response_code >= 400) {
-				return true;
+			if (!client.request_info->header_collection.empty()) {
+				selected_response = client.request_info->header_collection.size() - 1;
 			}
-			response_handler_called = true;
-			if (request.response_handler) {
-				auto response = client.TransformResponseCurl(CURLE_OK, false);
-				if (!request.response_handler(*response)) {
-					stopped = true;
-					return false;
-				}
-			}
-			return true;
+			delivery_state = request.OnResponseHeaders(client.TransformResponseCurl(CURLE_OK, false))
+			                     ? DeliveryState::BODY
+			                     : DeliveryState::STOPPED;
 		}
 
 		void RecordMetrics() {
@@ -439,12 +501,12 @@ private:
 	private:
 		HTTPFSCurlClient &client;
 		GetRequestInfo &request;
-		const bool stream_content;
-		std::exception_ptr error;
+		//! Retain metadata parsing failures until curl unwinds, core owns consumer exceptions.
+		std::exception_ptr parsing_error;
 		idx_t bytes_received = 0;
-		bool response_started = false;
-		bool response_handler_called = false;
-		bool stopped = false;
+		//! The header block delivered to core, not a later block from a followed response.
+		optional_idx selected_response;
+		DeliveryState delivery_state = DeliveryState::AWAITING_HEADERS;
 	};
 
 public:
@@ -510,49 +572,11 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
-		ResetRequestInfo();
-		if (state) {
-			state->RecordRequest(RequestType::PUT_REQUEST);
-			state->RecordBytesSent(info.buffer_in_len);
-		}
-
-		auto curl_headers = TransformHeadersCurl(info.headers);
-		if (!info.headers.HasHeader("Content-Type")) {
-			curl_headers.Add("Content-Type: " + info.content_type);
-		}
-		// transform parameters
-		request_info->url = info.url;
-
-		CURLcode res;
-		{
-			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
-
-			curl->SetOption(CURLOPT_URL, nullptr);
-			curl->SetOption(CURLOPT_CURLU, url.Get());
-
-			// Perform PUT
-			curl->SetOption(CURLOPT_CUSTOMREQUEST, "PUT");
-			// Include PUT body
-			curl->SetOption(CURLOPT_POSTFIELDS, const_char_ptr_cast(info.buffer_in));
-			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, NumericCast<curl_off_t>(info.buffer_in_len));
-
-			// Apply headers
-			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
-
-			res = curl->Execute();
-			curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
-			curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
-			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
-		}
-
-		request_info->response_code = curl->GetResponseCode();
-
-		return TransformBufferedResponseCurl(res);
+		return SendBodyRequest("PUT", info, info.buffer_in, info.buffer_in_len, info.content_type);
 	}
 
 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
 		ResetRequestInfo();
 		if (state) {
@@ -589,6 +613,7 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
 		ResetRequestInfo();
 		if (state) {
@@ -623,6 +648,7 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Options(OptionsRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		ResetRequestInfo();
 		if (state) {
 			state->RecordRequest(RequestType::OPTIONS_REQUEST);
@@ -650,7 +676,13 @@ public:
 		return TransformBufferedResponseCurl(res);
 	}
 
+	unique_ptr<HTTPResponse> Patch(PatchRequestInfo &info) override {
+		// PatchRequestInfo borrows its body: buffer_in must stay alive until this synchronous request returns.
+		return SendBodyRequest("PATCH", info, info.buffer_in, info.buffer_in_len, info.content_type);
+	}
+
 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
+		RejectUnsupportedResponseCallbacks(info);
 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
 		ResetRequestInfo();
 		if (state) {
@@ -673,6 +705,7 @@ public:
 
 			curl->SetOption(CURLOPT_URL, nullptr);
 			curl->SetOption(CURLOPT_CURLU, url.Get());
+			RequestOptionsGuard request_options(*this);
 			if (info.send_post_as_get_request) {
 				curl->SetOption(CURLOPT_CUSTOMREQUEST, "GET");
 			} else {
@@ -687,14 +720,9 @@ public:
 
 			// Execute POST request
 			res = curl->Execute();
-			curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
-			curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
-			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
-			curl->SetOption(CURLOPT_POST, 0L);
 		}
 
 		request_info->response_code = curl->GetResponseCode();
-		info.buffer_out = request_info->body;
 
 		return TransformBufferedResponseCurl(res);
 	}
@@ -709,6 +737,7 @@ public:
 				curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
 				curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
 				curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
+				curl->SetOption(CURLOPT_POSTREDIR, 0L);
 				// Clearing POSTFIELDS selects POST, so restore a bodyless default before reuse.
 				curl->SetOption(CURLOPT_HTTPGET, 1L);
 				curl->SetOption(CURLOPT_HEADERFUNCTION, nullptr);
@@ -732,6 +761,227 @@ public:
 	}
 
 private:
+	static void RejectUnsupportedResponseCallbacks(const BaseRequest &info) {
+		if (info.response_headers_handler || info.response_content_handler) {
+			throw NotImplementedException("HTTPFS response callbacks are not supported for %s requests",
+			                              HTTPFSUtil::GetRequestMethod(info.type));
+		}
+	}
+
+	// Applies the PUT/PATCH redirect policy for the duration of one request: 301/302/307/308
+	// preserve the verb and the body, a 303 is followed with a bodyless GET. Restores the handle's
+	// pooled defaults on destruction so the policy never leaks into other requests.
+	class BodyRedirectGuard {
+	public:
+		BodyRedirectGuard(HTTPFSCurlClient &client_p, bool follow_p) : client(client_p), follow(follow_p) {
+			native = follow && CurlObeysRedirectCodes();
+			try {
+#ifdef CURLFOLLOW_OBEYCODE
+				if (native) {
+					// Without these bits a 301/302 drops the body (307/308 always keep it); 303 stays
+					// excluded so OBEYCODE replaces the custom verb with a true bodyless GET.
+					client.curl->SetOption(CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302);
+					client.curl->SetOption(CURLOPT_FOLLOWLOCATION, CURLFOLLOW_OBEYCODE);
+				}
+#endif
+				if (!native && follow) {
+					// ExecuteBodyRequest follows redirects explicitly instead.
+					client.curl->SetOption(CURLOPT_FOLLOWLOCATION, 0L);
+				}
+			} catch (...) {
+				client.curl.reset();
+				throw;
+			}
+		}
+		~BodyRedirectGuard() {
+			if (!client.curl) {
+				return;
+			}
+			try {
+				client.curl->SetOption(CURLOPT_POSTREDIR, 0L);
+				client.curl->SetOption(CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L);
+			} catch (...) {
+				// Cleanup must not throw; a handle with lingering options cannot be pooled.
+				client.curl.reset();
+			}
+		}
+
+		bool IsNative() const {
+			return native;
+		}
+
+	private:
+		HTTPFSCurlClient &client;
+		bool follow;
+		bool native = false;
+	};
+
+	// Clears the verb, body and header options a body-sending request pins on the pooled handle.
+	// Runs on the unwind path too: a request that throws (e.g. on a malformed redirect Location)
+	// must not hand back a handle that still points at the caller's buffer or replays its verb.
+	class RequestOptionsGuard {
+	public:
+		explicit RequestOptionsGuard(HTTPFSCurlClient &client_p) : client(client_p) {
+		}
+		~RequestOptionsGuard() {
+			if (!client.curl) {
+				return;
+			}
+			try {
+				client.curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
+				client.curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
+				client.curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
+				client.curl->SetOption(CURLOPT_HTTPHEADER, nullptr);
+				client.curl->SetOption(CURLOPT_POST, 0L);
+				// Clearing POSTFIELDS selects POST, so restore a bodyless default before reuse.
+				client.curl->SetOption(CURLOPT_HTTPGET, 1L);
+			} catch (...) {
+				// Cleanup must not throw; a handle with lingering options cannot be pooled.
+				client.curl.reset();
+			}
+		}
+
+	private:
+		HTTPFSCurlClient &client;
+	};
+
+	// Shared PUT/PATCH mechanics; the verb-specific entry points stay explicit.
+	unique_ptr<HTTPResponse> SendBodyRequest(const char *verb, BaseRequest &info, const_data_ptr_t buffer_in,
+	                                         idx_t buffer_in_len, const string &content_type) {
+		RejectUnsupportedResponseCallbacks(info);
+		auto &params = info.params.Cast<HTTPFSParams>();
+		AddUserAgentIfAvailable(params, info.headers);
+		ResetRequestInfo();
+		if (state) {
+			state->RecordRequest(info.type);
+			state->RecordBytesSent(buffer_in_len);
+		}
+
+		auto curl_headers = TransformHeadersCurl(info.headers);
+		if (!info.headers.HasHeader("Content-Type")) {
+			curl_headers.Add("Content-Type: " + content_type);
+		}
+		request_info->url = info.url;
+
+		CURLcode res;
+		{
+			CURLURLHandle url(curl_base_url);
+			SetRequestURL(url, info.url, info.path);
+
+			curl->SetOption(CURLOPT_URL, nullptr);
+			curl->SetOption(CURLOPT_CURLU, url.Get());
+			RequestOptionsGuard request_options(*this);
+			curl->SetOption(CURLOPT_CUSTOMREQUEST, verb);
+			// The body is borrowed from the caller until the request returns.
+			curl->SetOption(CURLOPT_POSTFIELDS, const_char_ptr_cast(buffer_in));
+			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, NumericCast<curl_off_t>(buffer_in_len));
+			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
+
+			BodyRedirectGuard redirect_policy(*this, params.follow_location);
+			if (redirect_policy.IsNative()) {
+				res = curl->Execute();
+			} else {
+				res = ExecuteBodyRequest(info, params.follow_location, url, content_type);
+			}
+		}
+
+		request_info->response_code = curl->GetResponseCode();
+		return TransformBufferedResponseCurl(res);
+	}
+
+	// Explicit redirect loop for PUT/PATCH when libcurl cannot enforce the policy itself (pre-8.13):
+	// 301/302/307/308 replay the verb and body at the redirect target, a 303 becomes a GET without
+	// the body or the headers describing it. A hop to another origin loses the credentials — the
+	// Authorization, Proxy-Authorization and Cookie headers and the handle's bearer configuration —
+	// for all remaining hops, matching libcurl's native following and cpp-httplib.
+	CURLcode ExecuteBodyRequest(const BaseRequest &info, bool follow, CURLURLHandle &origin_url,
+	                            const string &content_type) {
+		// Matches cpp-httplib's redirect limit so both backends give up at the same depth.
+		static constexpr idx_t MAX_BODY_REQUEST_REDIRECTS = 20;
+		unique_ptr<CURLURLHandle> hop_url;
+		unique_ptr<CURLRequestHeaders> hop_headers;
+		bool as_get = false;
+		bool cross_origin = false;
+		CURLcode res;
+		for (idx_t hop = 0;; hop++) {
+			res = curl->Execute();
+			if (res != CURLE_OK || !follow || hop >= MAX_BODY_REQUEST_REDIRECTS) {
+				break;
+			}
+			const auto response_code = curl->GetResponseCode();
+			const bool switch_to_get = response_code == 303;
+			if (!switch_to_get && response_code != 301 && response_code != 302 && response_code != 307 &&
+			    response_code != 308) {
+				break;
+			}
+			char *redirect_url = nullptr;
+			if (curl_easy_getinfo(*curl, CURLINFO_REDIRECT_URL, &redirect_url) != CURLE_OK || !redirect_url) {
+				break;
+			}
+			auto next_url = make_uniq<CURLURLHandle>();
+			auto result =
+			    curl_url_set(next_url->Get(), CURLUPART_URL, redirect_url, CURLU_PATH_AS_IS | CURLU_ALLOW_SPACE);
+			if (result != CURLUE_OK) {
+				throw IOException("Failed to construct curl redirect URL: %s", curl_url_strerror(result));
+			}
+			// once dropped, a later hop (even back to the origin) cannot bring the credentials back
+			const bool next_cross_origin = cross_origin || !SameOrigin(origin_url, *next_url);
+			const bool next_as_get = as_get || switch_to_get;
+			if (next_cross_origin && !cross_origin) {
+				// bearer auth is handle state, not a replayed header: silence it for the remaining hops
+				curl->SetOption(CURLOPT_XOAUTH2_BEARER, nullptr);
+				curl->SetOption(CURLOPT_HTTPAUTH, CURLAUTH_NONE);
+			}
+			if (next_as_get && !as_get) {
+				curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
+				curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
+				curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
+				// Clearing POSTFIELDS selects POST, so pick GET explicitly.
+				curl->SetOption(CURLOPT_HTTPGET, 1L);
+			}
+			if (next_as_get != as_get || next_cross_origin != cross_origin) {
+				auto next_headers = make_uniq<CURLRequestHeaders>();
+				for (auto &entry : info.headers) {
+					if (next_as_get && IsBodyHeader(entry.first)) {
+						continue;
+					}
+					if (next_cross_origin && IsCredentialHeader(entry.first)) {
+						continue;
+					}
+					next_headers->Add(entry.first, entry.second);
+				}
+				if (!next_as_get && !info.headers.HasHeader("Content-Type")) {
+					next_headers->Add("Content-Type: " + content_type);
+				}
+				curl->SetOption(CURLOPT_HTTPHEADER, next_headers->Get());
+				hop_headers = std::move(next_headers);
+			}
+			as_get = next_as_get;
+			cross_origin = next_cross_origin;
+			// install the next hop before the move below frees the previous hop's handle, which the
+			// option still references until then
+			curl->SetOption(CURLOPT_CURLU, next_url->Get());
+			hop_url = std::move(next_url);
+			// a redirect hop's body must not leak into the final response
+			request_info->body.clear();
+		}
+		if (cross_origin) {
+			RestoreCredentialOptions(info);
+		}
+		return res;
+	}
+
+	// A cross-origin hop cleared the handle's bearer configuration; restore the pooled default so
+	// later requests on this client are authenticated again.
+	void RestoreCredentialOptions(const BaseRequest &info) {
+		auto &params = info.params.Cast<HTTPFSParams>();
+		if (params.bearer_token.empty()) {
+			return;
+		}
+		curl->SetOption(CURLOPT_XOAUTH2_BEARER, params.bearer_token.c_str());
+		curl->SetOption(CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
+	}
+
 	static void SetRequestURL(CURLURLHandle &url, const string &request_url, const string &request_path) {
 		// A leading '//' is a network-path reference to the URL API, so set the complete URL in that case.
 		const auto &url_part = StringUtil::StartsWith(request_path, "//") ? request_url : request_path;
@@ -761,24 +1011,59 @@ private:
 		request_info->response_code = 0;
 	}
 
-	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
-		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
-		auto response = make_uniq<HTTPResponse>(status_code);
+	static HTTPRequestErrorType ClassifyRequestError(CURLcode error) {
+		switch (error) {
+		case CURLE_OK:
+			return HTTPRequestErrorType::NONE;
+		case CURLE_OPERATION_TIMEDOUT:
+			return HTTPRequestErrorType::TIMEOUT;
+		case CURLE_COULDNT_RESOLVE_PROXY:
+		case CURLE_COULDNT_RESOLVE_HOST:
+		case CURLE_COULDNT_CONNECT:
+			return HTTPRequestErrorType::CONNECT;
+		case CURLE_SSL_CONNECT_ERROR:
+		case CURLE_PEER_FAILED_VERIFICATION:
+		case CURLE_SSL_ISSUER_ERROR:
+		case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+		case CURLE_SSL_INVALIDCERTSTATUS:
+		case CURLE_SSL_CLIENTCERT:
+			return HTTPRequestErrorType::TLS;
+		case CURLE_SEND_ERROR:
+		case CURLE_RECV_ERROR:
+		case CURLE_GOT_NOTHING:
+		case CURLE_PARTIAL_FILE:
+			return HTTPRequestErrorType::TRANSPORT;
+		default:
+			return HTTPRequestErrorType::UNKNOWN;
+		}
+	}
+
+	HTTPRequestError GetRequestError(CURLcode res) {
 		if (res != CURLcode::CURLE_OK) {
 			long os_errno = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
 			curl_easy_getinfo(*curl, CURLINFO_OS_ERRNO, &os_errno);
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			response->request_error =
-			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
-			return response;
+			return {ClassifyRequestError(res),
+			        HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))};
 		}
 		if (request_info->response_code == 0) {
 			// curl reported success without a status line: the connection ended before a response arrived
-			response->url = request_info->url;
-			response->request_error =
-			    HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived");
+			return {HTTPRequestErrorType::TRANSPORT,
+			        HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived")};
+		}
+		return {};
+	}
+
+	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
+		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
+		auto response = make_uniq<HTTPResponse>(status_code);
+		response->request_error = GetRequestError(res);
+		if (response->HasRequestError()) {
+			if (res == CURLE_OK) {
+				response->url = request_info->url;
+			}
 			return response;
 		}
 		if (include_body) {
@@ -787,7 +1072,7 @@ private:
 		response->url = request_info->url;
 		response->reason = HTTPUtil::GetStatusMessage(status_code);
 		if (!request_info->header_collection.empty()) {
-			response->headers = request_info->header_collection.back();
+			response->headers = request_info->header_collection.back().headers;
 			// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
 			response->headers.RemoveAll("__RESPONSE_STATUS__");
 		}
@@ -795,8 +1080,20 @@ private:
 		return response;
 	}
 
+	void AppendResponseTrailers(HTTPResponse &response, idx_t response_index) {
+		// Keep trailers combined with headers for existing consumers.
+		for (const auto &header : request_info->header_collection[response_index].trailers) {
+			if (!StringUtil::CIEquals(header.first, "__RESPONSE_STATUS__")) {
+				response.headers.Append(header.first, header.second);
+			}
+		}
+	}
+
 	unique_ptr<HTTPResponse> TransformBufferedResponseCurl(CURLcode res) {
 		auto response = TransformResponseCurl(res);
+		if (!response->HasRequestError() && !request_info->header_collection.empty()) {
+			AppendResponseTrailers(*response, request_info->header_collection.size() - 1);
+		}
 		if (state) {
 			state->RecordBytesReceived(request_info->body.size());
 		}

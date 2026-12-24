@@ -3,7 +3,8 @@
 #include "s3/s3_endpoint.hpp"
 #include "s3/s3_provider.hpp"
 
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
@@ -113,7 +114,7 @@ struct S3AuthConfig {
 
 class S3KeyValueReader {
 public:
-	S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpenerInfo> info, const char **secret_types,
+	S3KeyValueReader(Context &context_p, optional_ptr<FileLookupInfo> info, const char **secret_types,
 	                 idx_t secret_types_len);
 	explicit S3KeyValueReader(const KeyValueSecretReader &reader);
 
@@ -195,15 +196,14 @@ struct S3AuthResolveOptions {
 	//! Absent: resolve compatibility mode from the per-path configuration.
 	optional<bool> compatibility_mode;
 
-	static S3AuthResolveOptions ForOperation(optional_ptr<FileOpener> opener);
+	static S3AuthResolveOptions ForOperation(Context &context);
 	static S3AuthResolveOptions ForRefresh(const S3AuthURLParams &previous_url);
 	void ApplyTo(S3AuthConfig &config) const;
 };
 
 struct S3AuthResolver {
-	static S3AuthParams Resolve(optional_ptr<FileOpener> opener, FileOpenerInfo &info);
-	static S3AuthParams Resolve(optional_ptr<FileOpener> opener, FileOpenerInfo &info,
-	                            const S3AuthResolveOptions &options);
+	static S3AuthParams Resolve(Context &context, FileLookupInfo &info);
+	static S3AuthParams Resolve(Context &context, FileLookupInfo &info, const S3AuthResolveOptions &options);
 	static S3AuthParams Resolve(S3KeyValueReader &secret_reader, const string &file_path,
 	                            const S3AuthResolveOptions &options = {});
 	static S3AuthParams Resolve(S3AuthConfig config, const string &file_path);

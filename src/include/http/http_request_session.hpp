@@ -77,7 +77,7 @@ public:
 	                   shared_ptr<const HTTPRequestSnapshot> snapshot_p);
 
 public:
-	static shared_ptr<HTTPRequestSession> Create(optional_ptr<FileOpener> opener, optional_ptr<FileOpenerInfo> info);
+	static shared_ptr<HTTPRequestSession> Create(Context &context, optional_ptr<FileLookupInfo> info);
 
 public:
 	CapturedHTTPRequestSnapshot Capture() const DUCKDB_EXCLUDES(lock);

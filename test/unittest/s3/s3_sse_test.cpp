@@ -11,7 +11,6 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "test_helpers.hpp"
@@ -97,7 +96,7 @@ static string ReadOneByte(Connection &con, const string &path, bool force_downlo
 	}
 	auto handle = fs.OpenFile(path, flags);
 	string result(1, '\0');
-	handle->Read(QueryContext(*con.context), &result[0], result.size(), 0);
+	handle->Read(*con.context, &result[0], result.size(), 0);
 	return result;
 }
 
@@ -105,7 +104,7 @@ static void WriteObject(Connection &con, const string &path, idx_t size) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
 	string payload(size, 'x');
-	handle->Write(QueryContext(*con.context), &payload[0], payload.size());
+	handle->Write(*con.context, &payload[0], payload.size());
 	handle->Close();
 }
 
@@ -220,7 +219,7 @@ static void RunSSECustomerMatrix(const string &client_implementation) {
 		auto handle =
 		    fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
 		string payload(10ULL * 1024ULL * 1024ULL + 1, 'a');
-		handle->Write(QueryContext(*con.context), &payload[0], payload.size());
+		handle->Write(*con.context, &payload[0], payload.size());
 		handle->AbortWrite();
 	}
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -275,6 +274,16 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['%s'] = 'redacted'
 )",
 	                                           SSE_C_KEY_HEADER)) > 0);
+
+	S3TestHelper::RequireQueryOk(con, "SET redact_http_logs=false");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	REQUIRE(ReadOneByte(con, S3TestHelper::S3_PATH, false) == server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(QueryCount(con, StringUtil::Format(R"(
+SELECT count(*) FROM duckdb_logs_parsed('HTTP')
+WHERE request.headers['%s'] = '%s'
+)",
+	                                           SSE_C_KEY_HEADER, SSE_C_KEY)) > 0);
 }
 
 static void RunSSECustomerAlias(const string &client_implementation) {
@@ -626,8 +635,8 @@ WHERE name = 'persistent_sse' AND contains(secret_string, '%s') AND contains(sec
 		auto secret_entry = secret_manager.GetSecretByName(transaction, "persistent_sse");
 		REQUIRE(secret_entry);
 		auto &secret = secret_entry->secret->Cast<KeyValueSecret>();
-		ClientContextFileOpener opener(con.context->GetContext());
-		S3KeyValueReader reader {KeyValueSecretReader(secret, opener)};
+		Context &context = con.context->GetContext();
+		S3KeyValueReader reader {KeyValueSecretReader(secret, context)};
 		auto auth_params = S3AuthResolver::Resolve(reader, "s3://persistent/object.bin");
 		REQUIRE(auth_params.GetRequestOptions().sse_customer_key);
 		REQUIRE(KeyMatches(*auth_params.GetRequestOptions().sse_customer_key, SSE_C_KEY, SSE_C_KEY_MD5));

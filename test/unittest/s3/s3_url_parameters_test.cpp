@@ -7,7 +7,6 @@
 #include "crypto.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/execution/operator/helper/physical_set.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
 
@@ -24,8 +23,8 @@ static constexpr const char *SET_NULL = "SET s3_enable_deprecated_url_parameters
 static constexpr const char *MIGRATION_HINT = "opt in with SET s3_enable_deprecated_url_parameters = true";
 
 static bool Enabled(Connection &con) {
-	ClientContextFileOpener opener(con.context->GetContext());
-	return S3Settings::URLParametersEnabled(&opener);
+	Context &context = con.context->GetContext();
+	return S3Settings::URLParametersEnabled(context);
 }
 
 static string ReadBlob(Connection &con, const string &path) {
@@ -42,25 +41,6 @@ static void Configure(Connection &con, const MockS3Server &server, const string 
 	                                  "SESSION_TOKEN 'token', ENDPOINT '" +
 	                                      server.Endpoint() + "', URL_STYLE 'path', USE_SSL false)");
 }
-
-class ChangePolicyDuringRequest : public ClientContextFileOpener {
-public:
-	ChangePolicyDuringRequest(ClientContext &context, Connection &other, string statement)
-	    : ClientContextFileOpener(context.GetContext()), other(other), statement(std::move(statement)) {
-	}
-
-	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result, FileOpenerInfo &info) override {
-		if (!changed && key == "http_timeout") {
-			changed = true;
-			S3TestHelper::RequireQueryOk(other, statement);
-		}
-		return ClientContextFileOpener::TryGetCurrentSetting(key, result, info);
-	}
-
-	bool changed = false;
-	Connection &other;
-	string statement;
-};
 
 class PauseAfterPolicySet : public ExtensionOptionInfo {
 public:
@@ -248,7 +228,7 @@ TEST_CASE("S3 refresh keeps the URL policy captured before settings change", "[h
 		auto handle = fs.OpenFile(server.S3Path() + "?s3_version_id=v1",
 		                          FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		string data(5, '\0');
-		handle->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+		handle->Read(*con.context, &data[0], data.size(), 0);
 		REQUIRE(data == server.ObjectData().substr(0, data.size()));
 		REQUIRE_FALSE(Enabled(other));
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -287,7 +267,7 @@ TEST_CASE("HTTPFS caches S3 question-mark paths under a stable URL policy", "[ht
 				for (idx_t iteration = 0; iteration < 2; iteration++) {
 					auto reader = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
 					string data(reader->GetFileSize(), '\0');
-					reader->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+					reader->Read(*con.context, &data[0], data.size(), 0);
 					REQUIRE(data == server.ObjectData());
 				}
 				const auto observations = server.Observations();
@@ -376,7 +356,7 @@ TEST_CASE("Core caches S3 question-mark paths under a stable URL policy", "[http
 				};
 				for (idx_t iteration = 0; iteration < 2; iteration++) {
 					S3TestHelper::RequireQueryOk(con, "BEGIN");
-					auto handle = fs.OpenFile(OpenFileInfo(path), FileFlags::FILE_FLAGS_READ);
+					auto handle = fs.OpenFile(*con.context, OpenFileInfo(path), FileFlags::FILE_FLAGS_READ);
 					REQUIRE(read(*handle) == server.ObjectData().substr(0, 12));
 					REQUIRE(read(*handle) == server.ObjectData().substr(0, 12));
 					handle.reset();
@@ -529,79 +509,6 @@ TEST_CASE("S3 directory removal reconstructs full object paths", "[httpfs][s3][u
 		}
 	}
 	REQUIRE(deleted);
-}
-
-TEST_CASE("Bulk S3 deletion keeps the URL policy for every entry", "[httpfs][s3][url-parameters]") {
-	MockS3Server server {MockS3ServerConfig()};
-	DuckDB db(nullptr);
-	Connection con(db), other(db);
-	S3TestHelper::LoadExtension(db);
-	Configure(con, server, "curl");
-	S3TestHelper::RequireQueryOk(
-	    con, "CREATE SECRET literal_reader (TYPE S3, KEY_ID 'id', SECRET 'secret', ENDPOINT '" + server.Endpoint() +
-	             "', URL_STYLE 'path', USE_SSL false, URL_COMPATIBILITY_MODE true, "
-	             "SCOPE 's3://refresh-bucket/third')");
-	S3TestHelper::RequireQueryOk(con, ENABLE);
-	S3TestHelper::RequireQueryOk(con, "BEGIN");
-	S3FileSystem fs(BufferManager::GetBufferManager(*db.instance));
-	ChangePolicyDuringRequest opener(*con.context, other, DISABLE);
-	fs.RemoveFiles({"s3://refresh-bucket/first?s3_requester_pays=true",
-	                "s3://refresh-bucket/second?s3_requester_pays=true",
-	                "s3://refresh-bucket/third?s3_requester_pays=true"},
-	               &opener);
-	REQUIRE(opener.changed);
-	REQUIRE_FALSE(Enabled(other));
-	const string expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-	                        "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-	                        "<Object><Key>first</Key></Object><Object><Key>second</Key></Object>"
-	                        "<Quiet>true</Quiet></Delete>";
-	const string literal_expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-	                                "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-	                                "<Object><Key>third?s3_requester_pays=true</Key></Object>"
-	                                "<Quiet>true</Quiet></Delete>";
-	idx_t parsed_requests = 0, literal_requests = 0;
-	for (const auto &request : server.Observations()) {
-		if (request.method == "POST") {
-			if (request.body_digest == MockS3DigestBody(expected)) {
-				parsed_requests++;
-			} else {
-				REQUIRE(request.body_digest == MockS3DigestBody(literal_expected));
-				literal_requests++;
-			}
-		}
-	}
-	REQUIRE(parsed_requests == 1);
-	REQUIRE(literal_requests == 1);
-	S3TestHelper::RequireQueryOk(con, "COMMIT");
-}
-
-TEST_CASE("S3 directory removal keeps its policy between listing and deleting", "[httpfs][s3][url-parameters]") {
-	MockS3ServerConfig config;
-	config.object.key = "dir/literal?s3_requester_pays=true";
-	MockS3Server server(config);
-	DuckDB db(nullptr);
-	Connection con(db), other(db);
-	S3TestHelper::LoadExtension(db);
-	Configure(con, server, "curl");
-	S3TestHelper::RequireQueryOk(con, "BEGIN");
-	S3FileSystem fs(BufferManager::GetBufferManager(*db.instance));
-	ChangePolicyDuringRequest opener(*con.context, other, ENABLE);
-	fs.RemoveDirectory("s3://refresh-bucket/dir", &opener);
-	REQUIRE(opener.changed);
-	REQUIRE(Enabled(other));
-	const string expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-	                        "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-	                        "<Object><Key>dir/literal?s3_requester_pays=true</Key></Object>"
-	                        "<Quiet>true</Quiet></Delete>";
-	idx_t requests = 0;
-	for (const auto &request : server.Observations()) {
-		if (request.method == "POST") {
-			REQUIRE(request.body_digest == MockS3DigestBody(expected));
-			requests++;
-		}
-	}
-	REQUIRE(requests == 1);
-	S3TestHelper::RequireQueryOk(con, "COMMIT");
 }
 
 } // namespace duckdb

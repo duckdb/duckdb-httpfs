@@ -8,12 +8,12 @@
 namespace duckdb {
 
 struct DBConfig;
-class FileOpener;
+class Context;
 
 struct S3UploadConfig {
 public:
 	static S3UploadConfig Create(uint64_t max_file_size, uint64_t max_parts, const S3MultipartUploadPolicy &policy);
-	static S3UploadConfig ReadFrom(optional_ptr<FileOpener> opener, const S3MultipartUploadPolicy &policy);
+	static S3UploadConfig ReadFrom(Context &context, const S3MultipartUploadPolicy &policy);
 
 	idx_t TargetPartSize(idx_t reserved_parts) const;
 	idx_t DirectPartSize(idx_t reserved_parts, idx_t remaining) const;
@@ -38,7 +38,7 @@ struct S3Settings {
 
 	static void Register(DBConfig &config);
 	static void Initialize(DBConfig &config);
-	static bool URLParametersEnabled(optional_ptr<FileOpener> opener);
+	static bool URLParametersEnabled(Context &context);
 	//! Migration advice for errors where the disabled legacy URL behavior is relevant.
 	static string LegacyURLBehaviorHint();
 };

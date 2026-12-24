@@ -346,7 +346,7 @@ void S3TestHelper::WriteMultipartPayload(Connection &con) {
 	auto handle =
 	    fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
 	string payload(10 * 1024 * 1024 + 1, 'x');
-	handle->Write(QueryContext(*con.context), &payload[0], payload.size());
+	handle->Write(*con.context, &payload[0], payload.size());
 	handle->Close();
 }
 
@@ -357,7 +357,7 @@ void S3TestHelper::WriteSinglePutPayload(Connection &con) {
 	auto handle =
 	    fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
 	string payload = "single-shot payload";
-	handle->Write(QueryContext(*con.context), &payload[0], payload.size());
+	handle->Write(*con.context, &payload[0], payload.size());
 	handle->Close();
 }
 

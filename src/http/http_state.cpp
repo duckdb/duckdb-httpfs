@@ -5,8 +5,8 @@
 namespace duckdb {
 
 bool HTTPStateCounters::IsEmpty() const {
-	return head_count == 0 && get_count == 0 && put_count == 0 && post_count == 0 && delete_count == 0 &&
-	       options_count == 0 && total_bytes_received == 0 && total_bytes_sent == 0;
+	return head_count == 0 && get_count == 0 && put_count == 0 && post_count == 0 && patch_count == 0 &&
+	       delete_count == 0 && options_count == 0 && total_bytes_received == 0 && total_bytes_sent == 0;
 }
 
 unique_ptr<CachedFileHandle> CachedFile::TryGetHandle() {
@@ -133,6 +133,7 @@ void HTTPState::Reset() {
 	get_count = 0;
 	put_count = 0;
 	post_count = 0;
+	patch_count = 0;
 	delete_count = 0;
 	options_count = 0;
 	total_bytes_received = 0;
@@ -156,6 +157,9 @@ void HTTPState::RecordRequest(RequestType request_type) {
 		break;
 	case RequestType::POST_REQUEST:
 		post_count++;
+		break;
+	case RequestType::PATCH_REQUEST:
+		patch_count++;
 		break;
 	case RequestType::DELETE_REQUEST:
 		delete_count++;
@@ -182,6 +186,7 @@ HTTPStateCounters HTTPState::GetCounters() const {
 	result.get_count = get_count.load();
 	result.put_count = put_count.load();
 	result.post_count = post_count.load();
+	result.patch_count = patch_count.load();
 	result.delete_count = delete_count.load();
 	result.options_count = options_count.load();
 	result.total_bytes_received = total_bytes_received.load();
@@ -198,13 +203,8 @@ shared_ptr<HTTPState> HTTPState::TryGetState(ClientContext &context) {
 }
 
 shared_ptr<HTTPState> HTTPState::TryGetState(Context &context) {
-	return context.GetRegisteredState().GetOrCreate<HTTPState>("http_state");
-}
-
-shared_ptr<HTTPState> HTTPState::TryGetState(optional_ptr<FileOpener> opener) {
-	auto context = FileOpener::TryGetContext(opener);
-	if (context && context->IsClient()) {
-		return TryGetState(*context);
+	if (context.IsClient()) {
+		return context.GetRegisteredState().GetOrCreate<HTTPState>("http_state");
 	}
 	return nullptr;
 }
@@ -217,6 +217,7 @@ void HTTPState::WriteProfilingInformation(std::ostream &ss) {
 	string get = "#GET: " + to_string(counters.get_count);
 	string put = "#PUT: " + to_string(counters.put_count);
 	string post = "#POST: " + to_string(counters.post_count);
+	string patch = "#PATCH: " + to_string(counters.patch_count);
 	string del = "#DELETE: " + to_string(counters.delete_count);
 	string options = "#OPTIONS: " + to_string(counters.options_count);
 
@@ -231,6 +232,7 @@ void HTTPState::WriteProfilingInformation(std::ostream &ss) {
 	ss << "││" + QueryProfiler::DrawPadded(get, TOTAL_BOX_WIDTH - 4) + "││\n";
 	ss << "││" + QueryProfiler::DrawPadded(put, TOTAL_BOX_WIDTH - 4) + "││\n";
 	ss << "││" + QueryProfiler::DrawPadded(post, TOTAL_BOX_WIDTH - 4) + "││\n";
+	ss << "││" + QueryProfiler::DrawPadded(patch, TOTAL_BOX_WIDTH - 4) + "││\n";
 	ss << "││" + QueryProfiler::DrawPadded(del, TOTAL_BOX_WIDTH - 4) + "││\n";
 	ss << "││" + QueryProfiler::DrawPadded(options, TOTAL_BOX_WIDTH - 4) + "││\n";
 	ss << "│└───────────────────────────────────┘│\n";
