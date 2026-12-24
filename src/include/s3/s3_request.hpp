@@ -122,6 +122,10 @@ struct S3RequestContext {
 	string display_url;
 	//! Retries admitted for HTTP 429 or 503 responses.
 	idx_t throttled_retries = 0;
+	//! Outer S3 loop's stop reason, separate from the request loop's reason on HTTPResponse.
+	HTTPRetryStopReason retry_stop_reason = HTTPRetryStopReason::NONE;
+	//! Host whose quota was bound to the final request.
+	string proto_host_port;
 
 	const S3AuthParams &GetAuthParams() const {
 		D_ASSERT(captured.snapshot);
@@ -166,6 +170,8 @@ public:
 private:
 	//! Borrowed from the executor for this operation, including all reconstructed requests.
 	HTTPRetryBudget &retry_budget;
+	//! Captured from the request, not the diagnostic URL.
+	string proto_host_port;
 };
 
 struct S3RequestUtil {

@@ -440,6 +440,8 @@ static void RunConditionalFullDownload(const string &client_implementation) {
 static void RunConditionSurvivesRetry(const string &client_implementation, bool s3) {
 	MockS3ServerConfig config;
 	config.failures.transient_get_failures = 1;
+	// Retry the incomplete transfer without relying on S3-specific error parsing.
+	config.failures.truncate_failure_transfer = true;
 	config.metadata.version_id = "version-retry";
 	config.metadata.version_on_head = s3;
 	MockS3Server server(std::move(config));

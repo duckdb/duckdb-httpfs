@@ -106,8 +106,6 @@ public:
 	                                                        optional_ptr<FileLookupInfo> info);
 	unique_ptr<HTTPClient> InitializeClient(HTTPParams &http_params, const string &proto_host_port) override;
 	void LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) override;
-	//! S3's 400 RequestTimeout is retryable; core only knows the generic statuses.
-	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override;
 	//! Log each retried attempt of a request at the HTTPFS info log level.
 	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;

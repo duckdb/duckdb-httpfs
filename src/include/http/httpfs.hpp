@@ -49,6 +49,10 @@ struct HTTPRequestResult : public HTTPResultBase {
 	CapturedHTTPRequestSnapshot captured;
 	//! Provider-selected path for diagnostics.
 	string display_url;
+	//! Consumer loop's stop reason, separate from HTTPResponse's request loop outcome.
+	HTTPRetryStopReason retry_stop_reason = HTTPRetryStopReason::NONE;
+	//! Host whose quota was bound to the final request.
+	string proto_host_port;
 };
 
 class RangeRequestNotSupportedException {

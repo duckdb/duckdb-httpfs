@@ -2,6 +2,7 @@
 #include "test_exception_matcher.hpp"
 
 #include "hffs.hpp"
+#include "http/http_test_helper.hpp"
 #include "http/httpfs_client.hpp"
 #include "s3/mock_s3_server.hpp"
 
@@ -91,9 +92,10 @@ public:
 	HFListHTTPUtil() : HTTPFSCurlUtil(false) {
 	}
 
-	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override {
-		response_url = response.url;
-		return HTTPFSUtil::ShouldRetry(request, response);
+	unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
+		auto response = HTTPFSCurlUtil::SendRequest(request, client);
+		response_url = response->url;
+		return response;
 	}
 
 	string response_url;
@@ -164,12 +166,46 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 		CHECK(error.ExtraInfo().at("status_code") == "400");
 		CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error listing"));
 	}
-	// Retry judgment must see the received response, not one reconstructed from an exception.
+	// Observe the received response, not one reconstructed from an exception.
 	CHECK(http_util.response_url == server.HTTPPath());
 	auto observations = server.Observations();
 	REQUIRE(observations.size() == 1);
 	CHECK(MockS3HeaderValues(observations[0], "User-Agent") == vector<string> {"hf-list-test"});
 	CHECK(MockS3HeaderValues(observations[0], "X-HF-Test") == vector<string> {"present"});
+}
+
+TEST_CASE("HTTP and Hugging Face do not retry S3 RequestTimeout bodies", "[httpfs][hffs][retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.failures.transient_get_failures = 1;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 1, client);
+
+	SECTION("HTTP object read") {
+		HTTPTestHelper::RequireQueryOk(con, "SET force_download=true");
+		auto result = con.Query("SELECT content FROM read_text('" + server.HTTPPath() + "')");
+		REQUIRE(result->HasError());
+		CHECK(result->GetErrorType() == ExceptionType::HTTP);
+		CHECK(result->GetErrorObject().ExtraInfo().at("status_code") == "400");
+	}
+	SECTION("Hugging Face listing") {
+		con.BeginTransaction();
+		auto session = HTTPRequestSession::Create(con.context->GetContext(), nullptr);
+		ParsedHFUrl url;
+		url.endpoint = "http://" + server.Endpoint();
+		auto next_page_url = server.HTTPPath();
+		REQUIRE_THROWS_MATCHES(TestHuggingFaceFileSystem::ListHFRequest(url, *session, next_page_url), std::exception,
+		                       ExceptionMatches(ExceptionType::HTTP, Catch::Contains("HTTP GET error listing")));
+		con.Rollback();
+	}
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 400) == 1);
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 200) == 0);
 }
 
 TEST_CASE("Hugging Face list reports exception-shaped request errors as text", "[httpfs][hffs][error]") {

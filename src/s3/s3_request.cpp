@@ -7,6 +7,7 @@
 #include "create_secret_functions.hpp"
 #include "http/http_state.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/hash_functions.hpp"
 #include "duckdb/common/helper.hpp"
@@ -713,7 +714,7 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
                                        const ReceivedResponseCallback &response_callback) {
 	HTTPRetryBudget retry_budget(session.Capture().snapshot->Params());
 	S3RequestResult result {};
-	retry_budget.Run([&]() {
+	const auto stop_reason = retry_budget.Run([&]() {
 		auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
 		auto attempt = request(request_data);
 		auto &response = attempt.response;
@@ -733,9 +734,11 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 		// Keep the last attempt's outcome if the budget refuses another send.
 		result = {std::move(attempt), S3RequestContext {request_data.operation, std::move(request_data.captured),
 		                                                std::move(request_data.target.display_url)}};
+		result.context.proto_host_port = std::move(request_data.proto_host_port);
 		return decision;
 	});
 	result.context.throttled_retries = retry_budget.ThrottledRetries();
+	result.context.retry_stop_reason = stop_reason;
 	return result;
 }
 
@@ -859,6 +862,7 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendSessionRequest(HTTPRequestSessio
                                                                BaseRequest &request) {
 	D_ASSERT(&request.params == request_data.http_params.get());
 	request.retry_budget = request_data.retry_budget;
+	request_data.proto_host_port = request.proto_host_port;
 	// Return failures for S3 recovery and caller-side reporting.
 	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto response = session.Request(request);
@@ -881,8 +885,17 @@ HTTPException S3RequestUtil::GetRequestError(const S3RequestData &request_data, 
 
 HTTPException S3RequestUtil::GetRequestError(const S3RequestContext &request_context, const HTTPResponse &response) {
 	auto &operation_info = GetOperationInfo(request_context.operation);
-	return S3RequestUtil::GetError(request_context.GetAuthParams(), response, operation_info.request_type,
-	                               operation_info.description, request_context.display_url);
+	auto error = S3RequestUtil::GetError(request_context.GetAuthParams(), response, operation_info.request_type,
+	                                     operation_info.description, request_context.display_url);
+	// Core already annotates inner quota refusals. Only add a note for an outer-only refusal.
+	if (request_context.retry_stop_reason == HTTPRetryStopReason::HOST_QUOTA &&
+	    response.retry_stop_reason != HTTPRetryStopReason::HOST_QUOTA) {
+		const ErrorData error_data(error);
+		auto note = StringUtil::Format(" (retry quota for '%s' exhausted: requests to this host keep failing)",
+		                               request_context.proto_host_port);
+		return HTTPException(error_data.ExtraInfo(), error_data.RawMessage() + note);
+	}
+	return error;
 }
 
 S3RequestSnapshot::S3RequestSnapshot(const HTTPFSParams &http_params, const S3AuthParams &auth_params_p,
@@ -993,7 +1006,8 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReq
 
 static HTTPRequestResult ToHTTPRequestResult(S3RequestResult result) {
 	HTTPResultBase &attempt = result;
-	return {std::move(attempt), std::move(result.context.captured), std::move(result.context.display_url)};
+	return {std::move(attempt), std::move(result.context.captured), std::move(result.context.display_url),
+	        result.context.retry_stop_reason, std::move(result.context.proto_host_port)};
 }
 
 HTTPRequestResult S3FileSystem::HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
@@ -1017,6 +1031,8 @@ HTTPException S3FileSystem::GetHTTPError(const HTTPRequestResult &result, Reques
 	auto operation =
 	    request_type == RequestType::HEAD_REQUEST ? S3RequestOperation::HEAD_OBJECT : S3RequestOperation::GET_OBJECT;
 	S3RequestContext context {operation, result.captured, result.display_url};
+	context.retry_stop_reason = result.retry_stop_reason;
+	context.proto_host_port = result.proto_host_port;
 	return S3RequestUtil::GetRequestError(context, *result.response);
 }
 
