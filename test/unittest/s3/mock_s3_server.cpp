@@ -1363,6 +1363,16 @@ public:
 			}
 			auto omitted_bytes = MinValue<idx_t>(config.range.truncated_bytes, response.body.size());
 			response.body.resize(response.body.size() - omitted_bytes);
+			// Use chunked framing so httplib does not restore Content-Length.
+			auto body = std::move(response.body);
+			response.set_chunked_content_provider(
+			    "application/octet-stream", [body](size_t offset, httplib::DataSink &sink) {
+				    if (offset < body.size() && !sink.write(body.data() + offset, body.size() - offset)) {
+					    return false;
+				    }
+				    sink.done();
+				    return true;
+			    });
 			auto content_length = response.headers.equal_range("Content-Length");
 			response.headers.erase(content_length.first, content_length.second);
 			auto marker = response.headers.equal_range("X-Mock-Successful-Short-Response");
