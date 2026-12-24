@@ -53,13 +53,14 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	HTTPHeaders headers;
 	headers.InsertIfAbsent("Range", "bytes=0-3");
 	GetRequestInfo failed_request(server.HTTPPath(), headers, params, nullptr, nullptr);
-	failed_request.try_request = true;
+	failed_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto failed_response = session.Request(failed_request);
 	REQUIRE(failed_response);
 	REQUIRE(failed_response->HasRequestError());
 	CHECK(failed_response->GetRequestError().GetType() == HTTPRequestErrorType::TRANSPORT);
 
 	HeadRequestInfo completed_error_request(server.HTTPPath(), HTTPHeaders(), params);
+	completed_error_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto completed_error_response = session.Request(completed_error_request);
 	REQUIRE(completed_error_response);
 	REQUIRE_FALSE(completed_error_response->HasRequestError());
@@ -71,6 +72,7 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	REQUIRE(hits->Collection().GetValue(0, 0).GetValue<idx_t>() == 0);
 
 	HeadRequestInfo reused_error_request(server.HTTPPath(), HTTPHeaders(), params);
+	reused_error_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto reused_error_response = session.Request(reused_error_request);
 	REQUIRE(reused_error_response);
 	REQUIRE_FALSE(reused_error_response->HasRequestError());
@@ -416,7 +418,7 @@ TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers
 		    content.append(const_char_ptr_cast(data), size);
 		    return true;
 	    });
-	request.try_request = true;
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto response = http_util.Request(request);
 	REQUIRE(response);
 	const bool retried = truncate && retries > 0;
@@ -468,7 +470,7 @@ TEST_CASE("HTTP GET response handlers can stop before reading the body", "[httpf
 		    content_calls++;
 		    return true;
 	    });
-	request.try_request = true;
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto response = http_util.Request(request);
 	REQUIRE(response);
 	CHECK_FALSE(response->HasRequestError());

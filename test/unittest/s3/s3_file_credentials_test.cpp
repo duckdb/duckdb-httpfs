@@ -948,7 +948,7 @@ TEST_CASE("Named S3 files retain metadata through credential refresh and region 
 						        buffer.append(const_char_ptr_cast(data), size);
 						        return true;
 					        });
-					    request.try_request = true;
+					    request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 					    return HTTPResultBase {S3RequestExecutor::SendSessionRequest(*session, request_data, request)};
 				    });
 				REQUIRE(result.response->status == HTTPStatusCode::PartialContent_206);

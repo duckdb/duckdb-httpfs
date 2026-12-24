@@ -860,7 +860,7 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendSessionRequest(HTTPRequestSessio
 	D_ASSERT(&request.params == request_data.http_params.get());
 	request.retry_budget = request_data.retry_budget;
 	// Return failures for S3 recovery and caller-side reporting.
-	request.try_request = true;
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto response = session.Request(request);
 	if (response && S3RequestUtil::IsRequestTimeout(*response)) {
 		InvalidateSessionConnections(session);

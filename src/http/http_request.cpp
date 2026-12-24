@@ -37,7 +37,7 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunHeadRequest(const HTTPRequestTarget 
 	auto request_headers = RemoveRangeHeader(header_map);
 	http_params.extra_headers.erase("Range");
 	HeadRequestInfo head_request(target.http_url, request_headers, http_params);
-	head_request.try_request = true;
+	head_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	return send_request(head_request);
 }
 
@@ -103,7 +103,7 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 	    });
 
 	// Return failed responses so callers can handle repairs and report errors.
-	get_request.try_request = true;
+	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	return send_request(get_request);
 }
 
@@ -250,7 +250,7 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	    [&](const HTTPResponse &response) { return context.HandleResponse(response); },
 	    [&](const_data_ptr_t data, idx_t data_length) { return context.HandleContent(data, data_length); });
 
-	get_request.try_request = true;
+	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	return context.Finalize(send_request(get_request), get_request);
 }
 

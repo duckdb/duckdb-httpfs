@@ -59,7 +59,7 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	const HTTPRequestTarget target {url.endpoint + fragment_next_page_url, next_page_url};
 	GetRequestInfo get_request(target.http_url, session_request.headers, http_params, nullptr, nullptr);
 	// Return failed responses so the checks below can report a listing error.
-	get_request.try_request = true;
+	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto res = session.Request(get_request);
 	HTTPFSUtil::ThrowIfRequestError(*res, RequestType::GET_REQUEST, target.display_url);
 	if (res->status != HTTPStatusCode::OK_200) {
