@@ -72,7 +72,7 @@ struct S3SecretConfig {
 	static constexpr const char *AWS_SECRET_TYPE = "aws";
 
 	static const array<const char *, 4> &SecretTypes();
-	static const array<const char *, 14> &CredentialMaterialKeys();
+	static const array<const char *, 15> &CredentialMaterialKeys();
 
 	static vector<string> DefaultSecretScope(const string &secret_type);
 	static void SetSecretNamedParameters(const string &secret_type, CreateSecretFunction &function);

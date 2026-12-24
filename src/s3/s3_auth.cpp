@@ -80,8 +80,15 @@ bool S3AuthURLParams::operator==(const S3AuthURLParams &other) const {
 }
 
 bool S3AuthRequestOptions::operator==(const S3AuthRequestOptions &other) const {
-	return kms_key_id == other.kms_key_id && sse_customer_key == other.sse_customer_key &&
+	return kms_key_id == other.kms_key_id && sse_customer_key == other.sse_customer_key && sse_s3 == other.sse_s3 &&
 	       requester_pays == other.requester_pays && user_project == other.user_project;
+}
+
+string S3AuthRequestOptions::ParseSSE(const string &value) {
+	if (!StringUtil::CIEquals(value, "AES256")) {
+		throw InvalidInputException("SSE must be 'AES256', got '%s' (use KMS_KEY_ID for SSE-KMS)", value);
+	}
+	return "AES256";
 }
 
 S3AuthResolveOptions S3AuthResolveOptions::ForOperation(optional_ptr<FileOpener> opener) {
@@ -158,6 +165,11 @@ S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const s
 	secret_reader.TryGetSecretKeyOrSetting("s3_use_global_endpoint", "s3_use_global_endpoint",
 	                                       config.use_global_endpoint);
 	secret_reader.TryGetSecretKeyOrSetting("kms_key_id", "s3_kms_key_id", request_options.kms_key_id);
+	string sse;
+	if (secret_reader.TryGetSecretKey("sse", sse)) {
+		S3AuthRequestOptions::ParseSSE(sse);
+		request_options.sse_s3 = true;
+	}
 	string sse_c_key;
 	if (secret_reader.TryGetSecretKey("sse_c_key", sse_c_key)) {
 		request_options.sse_customer_key = S3SSECustomerKey::Create(sse_c_key);
@@ -291,6 +303,14 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 	              config.use_global_endpoint};
 	result.request_options = std::move(request_options);
 	result.refresh_identity = {config.use_ssl};
+	if (result.request_options.sse_s3) {
+		if (!result.request_options.kms_key_id.empty()) {
+			throw InvalidInputException("SSE and KMS_KEY_ID cannot be configured together");
+		}
+		if (result.request_options.sse_customer_key) {
+			throw InvalidInputException("SSE and SSE_C_KEY cannot be configured together");
+		}
+	}
 	if (result.request_options.sse_customer_key) {
 		if (!result.request_options.kms_key_id.empty()) {
 			throw InvalidInputException("SSE_C_KEY and KMS_KEY_ID cannot be configured together");
