@@ -463,9 +463,6 @@ S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil 
                                                                      const OpenFileInfo &file) {
 	FileLookupInfo info(file);
 	auto params = HTTPFSUtil::InitializeRawParameters(http_util, context, info);
-	// Validate current file settings without replacing the captured options.
-	HTTPFileOptions file_options;
-	file_options.Initialize(context);
 	return S3RefreshableHTTPParams(*params);
 }
 

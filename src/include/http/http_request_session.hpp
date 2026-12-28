@@ -28,7 +28,7 @@ struct HTTPSessionRequest {
 };
 
 struct HTTPRequestSnapshot {
-	explicit HTTPRequestSnapshot(const HTTPFSParams &params, const HTTPFileOptions &file_options_p = {},
+	explicit HTTPRequestSnapshot(const HTTPFSParams &params, const HTTPFileOptions &file_options_p,
 	                             HTTPRequestSnapshotType type_p = HTTPRequestSnapshotType::HTTP);
 	virtual ~HTTPRequestSnapshot();
 

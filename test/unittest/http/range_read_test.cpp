@@ -16,11 +16,14 @@
 
 namespace duckdb {
 
-TEST_CASE("HTTP file options select a named secret over path and bearer secrets", "[httpfs][file_credentials]") {
+TEST_CASE("HTTP secret selection preserves captured file options", "[httpfs][file_credentials][request-session]") {
 	MockS3Server server {MockS3ServerConfig()};
 	DuckDB db(nullptr);
 	Connection con(db);
 	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=4242");
+	HTTPTestHelper::RequireQueryOk(con, "SET auto_fallback_to_full_download=false");
+	HTTPTestHelper::RequireQueryOk(con, "SET unsafe_disable_etag_checks=true");
 	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET by_path (TYPE http, SCOPE '" + server.HTTPPath() +
 	                                        "', BEARER_TOKEN 'path-token')");
 	HTTPTestHelper::RequireQueryOk(
@@ -38,17 +41,30 @@ TEST_CASE("HTTP file options select a named secret over path and bearer secrets"
 	manager.RegisterSecret(CatalogTransaction::GetSystemCatalogTransaction(*con.context), std::move(legacy_secret),
 	                       OnCreateConflict::ERROR_ON_CONFLICT, SecretPersistType::TRANSACTION);
 	OpenFileInfo file(server.HTTPPath());
-	file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
-	file.extended_info->options[ExtendedOpenFileInfo::SECRET_OPTION] = Value("selected");
+	string expected_token;
+	SECTION("A named secret takes precedence over path and bearer secrets") {
+		file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+		file.extended_info->options[ExtendedOpenFileInfo::SECRET_OPTION] = Value("selected");
+		expected_token = "selected-token";
+	}
+	SECTION("A legacy bearer secret replaces the path-scoped token") {
+		expected_token = "legacy-token";
+	}
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	REQUIRE(handle);
+	auto snapshot = handle->Cast<HTTPFileHandle>().request_session->Capture().snapshot;
+	CHECK(snapshot->Params().bearer_token == expected_token);
+	CHECK(snapshot->FileOptions().force_download_threshold == 4242);
+	CHECK_FALSE(snapshot->FileOptions().auto_fallback_to_full_download);
+	CHECK(snapshot->FileOptions().unsafe_disable_etag_checks);
 	auto outcome = HTTPTestHelper::TryReadHandle(con, *handle, 0, 1);
 	INFO(outcome.error);
 	REQUIRE_FALSE(outcome.failed);
 	auto observations = server.Observations();
 	REQUIRE_FALSE(observations.empty());
 	for (auto &observation : observations) {
-		REQUIRE(MockS3HeaderValues(observation, "Authorization") == vector<string> {"Bearer selected-token"});
+		REQUIRE(MockS3HeaderValues(observation, "Authorization") == vector<string> {"Bearer " + expected_token});
 	}
 }
 

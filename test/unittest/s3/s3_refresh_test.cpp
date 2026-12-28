@@ -840,7 +840,7 @@ TEST_CASE("S3 credential refresh preserves captured file options", "[httpfs][s3]
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 }
 
-TEST_CASE("S3 credential refresh rejects NULL file options", "[httpfs][s3][refresh][request-session]") {
+TEST_CASE("S3 credential refresh does not reread file options", "[httpfs][s3][refresh][request-session]") {
 	MockS3ServerConfig config;
 	config.auth.refresh_target = MockS3RefreshTarget::RANGE_GET;
 	MockS3Server server(std::move(config));
@@ -858,18 +858,21 @@ TEST_CASE("S3 credential refresh rejects NULL file options", "[httpfs][s3][refre
 
 	S3TestHelper::RequireQueryOk(con, "SET force_download=NULL");
 	char buffer = '\0';
-	CHECK_THROWS_WITH(handle->Read(*con.context, &buffer, 1, 0),
-	                  Catch::Contains("Calling GetValueInternal on a value that is NULL"));
-	CHECK(session->Capture().snapshot == captured.snapshot);
-	CHECK_FALSE(captured.snapshot->FileOptions().force_download);
-	CHECK(captured.snapshot->FileOptions().force_download_threshold == 0);
+	handle->Read(*con.context, &buffer, 1, 0);
+	REQUIRE(buffer == 'a');
+	auto refreshed = session->Capture();
+	REQUIRE(refreshed.snapshot != captured.snapshot);
+	for (const auto &snapshot : {captured.snapshot, refreshed.snapshot}) {
+		CHECK_FALSE(snapshot->FileOptions().force_download);
+		CHECK(snapshot->FileOptions().force_download_threshold == 0);
+	}
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
 	CHECK(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403, "bytes=0-0"));
-	CHECK_FALSE(S3TestHelper::HasRequestWithKey(observations, S3TestHelper::FRESH_KEY_ID));
-	S3TestHelper::AssertNoRefresh(test_id);
-	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+	CHECK(MockS3HasObservation(observations, "GET", S3TestHelper::FRESH_KEY_ID, 206, "bytes=0-0"));
+	S3TestHelper::AssertSingleRefresh(test_id);
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
 }
 
 TEST_CASE("S3 credential publication is independent from client invalidation", "[httpfs][s3][refresh]") {
