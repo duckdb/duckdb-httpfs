@@ -91,7 +91,8 @@ TEST_CASE("HTTP request results retain their request snapshot", "[httpfs][reques
 
 	auto params = captured.snapshot->Params();
 	params.user_agent = "new-session-agent";
-	auto publication = hfh.request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(params));
+	auto publication = hfh.request_session->TryPublish(
+	    captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(params, captured.snapshot->FileOptions()));
 	REQUIRE(publication.published);
 	REQUIRE(result.captured.snapshot);
 	CHECK(result.captured.snapshot.get() == captured.snapshot.get());

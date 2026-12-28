@@ -22,7 +22,6 @@
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache_util.hpp"
 #include "http/http_state.hpp"
@@ -77,9 +76,6 @@ private:
 
 	void ReadSettings() {
 		context.TryGetCurrentSetting("http_timeout", result->timeout);
-		context.TryGetCurrentSetting("force_download", result->force_download);
-		context.TryGetCurrentSetting("force_download_threshold", result->force_download_threshold);
-		context.TryGetCurrentSetting("auto_fallback_to_full_download", result->auto_fallback_to_full_download);
 		context.TryGetCurrentSetting("http_retries", result->retries);
 		context.TryGetCurrentSetting("http_retry_wait_ms", result->retry_wait_ms);
 		context.TryGetCurrentSetting("http_retry_backoff", result->retry_backoff);
@@ -88,16 +84,6 @@ private:
 		                             result->enable_curl_server_cert_verification);
 		context.TryGetCurrentSetting("enable_server_cert_verification", result->enable_server_cert_verification);
 		context.TryGetCurrentSetting("ca_cert_file", result->ca_cert_file);
-		context.TryGetCurrentSetting("hf_max_per_page", result->hf_max_per_page);
-		context.TryGetCurrentSetting("unsafe_disable_etag_checks", result->unsafe_disable_etag_checks);
-		context.TryGetCurrentSetting("s3_version_id_pinning", result->s3_version_id_pinning);
-		Value external_cache_enabled;
-		if (context.IsClient() &&
-		    context.TryGetCurrentUserSetting(EnableExternalFileCacheSetting::SettingIndex, external_cache_enabled) &&
-		    external_cache_enabled.GetValue<bool>()) {
-			result->override_response_cache_policy = true;
-		}
-
 		// The base set of headers for every request - a matching secret merges over these per key
 		Value extra_http_headers;
 		if (TryGetSetting("extra_http_headers", extra_http_headers)) {
@@ -254,13 +240,13 @@ HTTPFileHandle::HTTPFileHandle(BaseFileSystem &fs, const OpenFileInfo &file, Fil
 
 HTTPReadConfig HTTPFileHandle::BuildReadConfig() const {
 	auto captured = request_session->Capture();
-	auto &params = captured.snapshot->Params();
+	auto &file_options = captured.snapshot->FileOptions();
 
 	HTTPReadConfig result;
 	result.etag = etag;
-	result.validate_etag = !params.unsafe_disable_etag_checks;
+	result.validate_etag = !file_options.unsafe_disable_etag_checks;
 	result.auto_fallback_to_full_download =
-	    auto_fallback_to_full_file_download && params.auto_fallback_to_full_download;
+	    auto_fallback_to_full_file_download && file_options.auto_fallback_to_full_download;
 	if (result.validate_etag && IsStrongETag(result.etag)) {
 		result.condition.type = HTTPReadConditionType::ETAG;
 		result.condition.value = result.etag;
@@ -307,7 +293,8 @@ unique_ptr<HTTPFileHandle> HTTPFileSystem::CreateHandle(const OpenFileInfo &file
 			auto captured = request_session->Capture();
 			auto httpfs_params = captured.snapshot->Params();
 			httpfs_params.bearer_token = kv_secret.TryGetValue("token", true).ToString();
-			request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(httpfs_params));
+			request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(
+			                                                   httpfs_params, captured.snapshot->FileOptions()));
 		}
 	}
 	return make_uniq<HTTPFileHandle>(*this, file, flags, std::move(request_session));
@@ -881,7 +868,7 @@ optional<timestamp_t> HTTPFileSystem::ComputeCacheValidUntil(const HTTPHeaders &
 void HTTPFileHandle::ApplyCachePolicy(const HTTPResponse &response, timestamp_t request_time,
                                       timestamp_t response_time) {
 	auto request_snapshot = request_session->Capture().snapshot;
-	if (request_snapshot->Params().override_response_cache_policy) {
+	if (request_snapshot->FileOptions().override_response_cache_policy) {
 		return;
 	}
 	auto response_valid_until = HTTPFileSystem::ComputeCacheValidUntil(response.headers, request_time, response_time);
@@ -1127,7 +1114,7 @@ void HTTPFileHandle::InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cach
 	etag = cache_entry.etag;
 	{
 		annotated_lock_guard<annotated_mutex> guard(cache_policy_lock);
-		cache_valid_until = request_session->Capture().snapshot->Params().override_response_cache_policy
+		cache_valid_until = request_session->Capture().snapshot->FileOptions().override_response_cache_policy
 		                        ? optional<timestamp_t>()
 		                        : cache_entry.cache_valid_until;
 	}
@@ -1153,20 +1140,22 @@ void HTTPFileHandle::InitializeRequestState(const OpenFileInfo &file, Context &c
 	buffer_allocator = BufferAllocator::Get(context);
 	auto captured = request_session->Capture();
 	auto snapshot_params = captured.snapshot->Params();
+	auto file_options = captured.snapshot->FileOptions();
 	{
 		optional_ptr<Context> cache_context;
 		if (context.IsClient()) {
 			cache_context = &context;
 		}
 		const auto validation = ExternalFileCacheUtil::GetCacheValidationMode(file, cache_context, database);
-		snapshot_params.override_response_cache_policy =
-		    snapshot_params.override_response_cache_policy || validation == CacheValidationMode::NO_VALIDATION;
+		file_options.override_response_cache_policy =
+		    file_options.override_response_cache_policy || validation == CacheValidationMode::NO_VALIDATION;
 	}
 	snapshot_params.state = HTTPState::TryGetState(context);
 	if (!snapshot_params.state) {
 		snapshot_params.state = make_shared_ptr<HTTPState>();
 	}
-	auto publication = request_session->TryPublish(captured.snapshot, CreateRequestSnapshot(snapshot_params));
+	auto publication =
+	    request_session->TryPublish(captured.snapshot, CreateRequestSnapshot(snapshot_params, file_options));
 	auto &http_state = *publication.current.snapshot->Params().state;
 	file_state = http_state.GetFileState(path);
 
@@ -1179,7 +1168,7 @@ bool HTTPFileHandle::TryInitializeRead(HTTPFileSystem &hfs, optional_ptr<HTTPMet
 		return false;
 	}
 	auto request_snapshot = request_session->Capture().snapshot;
-	if (request_snapshot->Params().force_download) {
+	if (request_snapshot->FileOptions().force_download) {
 		FinalizeReadConfig();
 		auto cached_file = hfs.FullDownload(*this, GetReadConfig(), should_write_cache);
 		if (cached_file) {
@@ -1212,7 +1201,8 @@ void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMe
 		auto request_snapshot = request_session->Capture().snapshot;
 		const auto has_cache_state = (request_snapshot->Params().state != nullptr) && (length == 0);
 		const auto always_download = force_full_download || result.range_not_supported;
-		const auto meets_threshold = (length < request_snapshot->Params().force_download_threshold) && (length != 0);
+		const auto meets_threshold =
+		    (length < request_snapshot->FileOptions().force_download_threshold) && (length != 0);
 		const auto should_full_download = has_cache_state || meets_threshold || always_download;
 
 		if (should_full_download) {
@@ -1250,8 +1240,9 @@ void HTTPFileHandle::Initialize(const OpenFileInfo &file, Context &context) {
 	}
 }
 
-shared_ptr<const HTTPRequestSnapshot> HTTPFileHandle::CreateRequestSnapshot(const HTTPFSParams &params) const {
-	return make_shared_ptr<HTTPRequestSnapshot>(params);
+shared_ptr<const HTTPRequestSnapshot> HTTPFileHandle::CreateRequestSnapshot(const HTTPFSParams &params,
+                                                                            const HTTPFileOptions &file_options) const {
+	return make_shared_ptr<HTTPRequestSnapshot>(params, file_options);
 }
 
 HTTPFileHandle::~HTTPFileHandle() {

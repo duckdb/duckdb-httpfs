@@ -91,7 +91,8 @@ private:
 
 struct S3RequestSnapshot : public HTTPRequestSnapshot {
 public:
-	S3RequestSnapshot(const HTTPFSParams &http_params, const S3AuthParams &auth_params_p, OpenFileInfo file_p,
+	S3RequestSnapshot(const HTTPFSParams &http_params, const HTTPFileOptions &file_options,
+	                  const S3AuthParams &auth_params_p, OpenFileInfo file_p,
 	                  weak_ptr<ClientContext> client_context_p = {}, bool credential_refresh_enabled_p = true,
 	                  bool region_redirected_p = false, idx_t credential_generation_p = 0,
 	                  optional<S3MultipartUploadPolicy> multipart_upload_policy_p = {});
@@ -103,6 +104,8 @@ public:
 	shared_ptr<S3RequestSnapshot> Copy() const;
 	//! A copy of this snapshot with different HTTP parameters, carrying every other field over
 	shared_ptr<S3RequestSnapshot> Copy(const HTTPFSParams &http_params) const;
+	//! A copy with the file options finalized during handle initialization.
+	shared_ptr<S3RequestSnapshot> Copy(const HTTPFSParams &http_params, const HTTPFileOptions &file_options) const;
 
 public:
 	static constexpr HTTPRequestSnapshotType TYPE = HTTPRequestSnapshotType::S3;

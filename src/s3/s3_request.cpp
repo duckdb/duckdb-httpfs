@@ -463,6 +463,9 @@ S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil 
                                                                      const OpenFileInfo &file) {
 	FileLookupInfo info(file);
 	auto params = HTTPFSUtil::InitializeRawParameters(http_util, context, info);
+	// Validate current file settings without replacing the captured options.
+	HTTPFileOptions file_options;
+	file_options.Initialize(context);
 	return S3RefreshableHTTPParams(*params);
 }
 
@@ -898,12 +901,12 @@ HTTPException S3RequestUtil::GetRequestError(const S3RequestContext &request_con
 	return error;
 }
 
-S3RequestSnapshot::S3RequestSnapshot(const HTTPFSParams &http_params, const S3AuthParams &auth_params_p,
-                                     OpenFileInfo file_p, weak_ptr<ClientContext> client_context_p,
-                                     bool credential_refresh_enabled_p, bool region_redirected_p,
-                                     idx_t credential_generation_p,
+S3RequestSnapshot::S3RequestSnapshot(const HTTPFSParams &http_params, const HTTPFileOptions &file_options,
+                                     const S3AuthParams &auth_params_p, OpenFileInfo file_p,
+                                     weak_ptr<ClientContext> client_context_p, bool credential_refresh_enabled_p,
+                                     bool region_redirected_p, idx_t credential_generation_p,
                                      optional<S3MultipartUploadPolicy> multipart_upload_policy_p)
-    : HTTPRequestSnapshot(http_params, TYPE), auth_params(auth_params_p), file(std::move(file_p)),
+    : HTTPRequestSnapshot(http_params, file_options, TYPE), auth_params(auth_params_p), file(std::move(file_p)),
       client_context(std::move(client_context_p)), credential_refresh_enabled(credential_refresh_enabled_p),
       region_redirected(region_redirected_p), credential_generation(credential_generation_p),
       multipart_upload_policy(std::move(multipart_upload_policy_p)) {
@@ -914,7 +917,12 @@ shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy() const {
 }
 
 shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy(const HTTPFSParams &http_params) const {
-	return make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, file, client_context,
+	return Copy(http_params, FileOptions());
+}
+
+shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy(const HTTPFSParams &http_params,
+                                                      const HTTPFileOptions &file_options) const {
+	return make_shared_ptr<S3RequestSnapshot>(http_params, file_options, auth_params, file, client_context,
 	                                          credential_refresh_enabled, region_redirected, credential_generation,
 	                                          multipart_upload_policy);
 }
@@ -1158,9 +1166,9 @@ shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(Context &context
 		weak_context = client_context->shared_from_this();
 	}
 	auto captured = request_session->Capture();
-	request_session->TryPublish(captured.snapshot,
-	                            make_shared_ptr<S3RequestSnapshot>(captured.snapshot->Params(), auth_params, file,
-	                                                               std::move(weak_context), refresh_enabled));
+	request_session->TryPublish(captured.snapshot, make_shared_ptr<S3RequestSnapshot>(
+	                                                   captured.snapshot->Params(), captured.snapshot->FileOptions(),
+	                                                   auth_params, file, std::move(weak_context), refresh_enabled));
 	return request_session;
 }
 

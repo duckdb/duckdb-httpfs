@@ -59,25 +59,14 @@ public:
 
 public:
 	static constexpr bool DEFAULT_ENABLE_SERVER_CERT_VERIFICATION = false;
-	static constexpr uint64_t DEFAULT_HF_MAX_PER_PAGE = 0;
-	static constexpr bool DEFAULT_FORCE_DOWNLOAD = false;
-	static constexpr bool AUTO_FALLBACK_TO_FULL_DOWNLOAD = true;
 
 	//! Runtime parameters owned by HTTPFS; browser clients consume only the HTTPParams base.
-	bool force_download = DEFAULT_FORCE_DOWNLOAD;
-	bool auto_fallback_to_full_download = AUTO_FALLBACK_TO_FULL_DOWNLOAD;
 	bool enable_server_cert_verification = DEFAULT_ENABLE_SERVER_CERT_VERIFICATION;
 	bool enable_curl_server_cert_verification = true;
-	idx_t hf_max_per_page = DEFAULT_HF_MAX_PER_PAGE;
 	string ca_cert_file;
 	string bearer_token;
-	bool unsafe_disable_etag_checks {false};
-	bool s3_version_id_pinning {false};
-	//! Ignore response freshness when validation is disabled or legacy cache reuse is requested.
-	bool override_response_cache_policy {false};
 	shared_ptr<HTTPState> state;
 	string user_agent = {""};
-	idx_t force_download_threshold = 0;
 
 private:
 	friend class HTTPFSUtil;

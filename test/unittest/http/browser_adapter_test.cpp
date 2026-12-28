@@ -84,7 +84,7 @@ TEST_CASE("HTTPFS owns browser parameters and preserves its provider", "[httpfs]
 		auto session = HTTPRequestSession::Create(context, &info);
 		auto snapshot = session->Capture().snapshot;
 		REQUIRE(&snapshot->Params().http_util == &adapter);
-		REQUIRE(snapshot->Params().force_download_threshold == 123);
+		REQUIRE(snapshot->FileOptions().force_download_threshold == 123);
 		REQUIRE(snapshot->Params().extra_headers.at("X-Setting") == "setting");
 		REQUIRE(snapshot->Params().extra_headers.at("X-Secret") == "secret");
 		REQUIRE(snapshot->Params().VerifyServerCertificate());

@@ -242,12 +242,13 @@ TEST_CASE("HTTP request snapshots copy HTTPFS parameters through one source", "[
 	params.http_proxy_password = "password";
 	params.user_agent = "snapshot-agent";
 	params.extra_headers["X-Snapshot"] = "present";
-	params.force_download = true;
-	params.force_download_threshold = 42;
-	params.hf_max_per_page = 99;
 	params.state = make_shared_ptr<HTTPState>();
+	HTTPFileOptions file_options;
+	file_options.force_download = true;
+	file_options.force_download_threshold = 42;
+	file_options.hf_max_per_page = 99;
 
-	HTTPRequestSnapshot snapshot(params);
+	HTTPRequestSnapshot snapshot(params, file_options);
 	auto request = snapshot.CreateRequest();
 	REQUIRE(&request.params->http_util == &http_util);
 	REQUIRE(request.params->timeout == 17);
@@ -263,9 +264,9 @@ TEST_CASE("HTTP request snapshots copy HTTPFS parameters through one source", "[
 	REQUIRE(request.configured_headers.extra_headers == params.extra_headers);
 	REQUIRE(request.headers.GetHeaderValue("User-Agent") == "snapshot-agent");
 	REQUIRE(request.headers.GetHeaderValue("X-Snapshot") == "present");
-	REQUIRE(request.params->force_download);
-	REQUIRE(request.params->force_download_threshold == 42);
-	REQUIRE(request.params->hf_max_per_page == 99);
+	REQUIRE(snapshot.FileOptions().force_download);
+	REQUIRE(snapshot.FileOptions().force_download_threshold == 42);
+	REQUIRE(snapshot.FileOptions().hf_max_per_page == 99);
 	REQUIRE(request.params->state == params.state);
 }
 

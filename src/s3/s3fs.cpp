@@ -43,9 +43,9 @@ S3FileHandle::S3FileHandle(BaseFileSystem &fs, const OpenFileInfo &file, FileOpe
 	}
 	auto captured = request_session->Capture();
 	request_session->TryPublish(captured.snapshot,
-	                            make_shared_ptr<S3RequestSnapshot>(captured.snapshot->Params(), auth_params_p, file,
-	                                                               weak_ptr<ClientContext>(), true, false, 0,
-	                                                               std::move(multipart_upload_policy)));
+	                            make_shared_ptr<S3RequestSnapshot>(
+	                                captured.snapshot->Params(), captured.snapshot->FileOptions(), auth_params_p, file,
+	                                weak_ptr<ClientContext>(), true, false, 0, std::move(multipart_upload_policy)));
 	auto_fallback_to_full_file_download = false;
 	if (flags.OpenForReading() && flags.OpenForWriting()) {
 		throw NotImplementedException("Cannot open an HTTP file for both reading and writing");
@@ -73,7 +73,7 @@ HTTPReadConfig S3FileHandle::BuildReadConfig() const {
 			result.condition.value = GetObjectVersion().GetValue();
 			result.validate_etag = false;
 		}
-	} else if (request_session->Capture().snapshot->Params().s3_version_id_pinning) {
+	} else if (request_session->Capture().snapshot->FileOptions().s3_version_id_pinning) {
 		result.object_version = GetObjectVersion();
 	}
 	if (result.object_version.IsSet()) {
@@ -89,7 +89,7 @@ HTTPObjectVersion S3FileHandle::ReadObjectVersion(const HTTPHeaders &headers) co
 	auto captured = request_session->Capture();
 	auto version = captured.snapshot->Cast<S3RequestSnapshot>().auth_params.GetProvider().ReadObjectVersion(headers);
 	if (version.GetType() == HTTPObjectVersionType::S3_VERSION_ID &&
-	    !captured.snapshot->Params().s3_version_id_pinning) {
+	    !captured.snapshot->FileOptions().s3_version_id_pinning) {
 		return {};
 	}
 	return version;
@@ -102,10 +102,11 @@ string S3FileSystem::GetVersionTag(FileHandle &handle) {
 	    s3_handle.GetObjectVersion(), s3_handle.etag);
 }
 
-shared_ptr<const HTTPRequestSnapshot> S3FileHandle::CreateRequestSnapshot(const HTTPFSParams &params) const {
+shared_ptr<const HTTPRequestSnapshot> S3FileHandle::CreateRequestSnapshot(const HTTPFSParams &params,
+                                                                          const HTTPFileOptions &file_options) const {
 	auto captured = request_session->Capture();
 	auto &s3_snapshot = captured.snapshot->Cast<S3RequestSnapshot>();
-	return s3_snapshot.Copy(params);
+	return s3_snapshot.Copy(params, file_options);
 }
 
 S3FileHandle::~S3FileHandle() = default;

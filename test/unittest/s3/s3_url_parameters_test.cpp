@@ -381,8 +381,8 @@ TEST_CASE("S3 URL policy preserves the configured HTTP redirect setting", "[http
 			HTTPFSUtil http_util;
 			HTTPFSParams http_params(http_util);
 			http_params.follow_location = follow_location;
-			auto snapshot =
-			    make_shared_ptr<S3RequestSnapshot>(http_params, params, path, weak_ptr<ClientContext>(), false);
+			auto snapshot = make_shared_ptr<S3RequestSnapshot>(http_params, HTTPFileOptions(), params, path,
+			                                                   weak_ptr<ClientContext>(), false);
 			HTTPRequestSession session(snapshot);
 			::AESStateSSLFactory encryption_util;
 			S3RequestSpec spec {path, S3RequestOperation::GET_OBJECT};
