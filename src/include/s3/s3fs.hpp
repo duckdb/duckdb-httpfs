@@ -71,7 +71,8 @@ public:
 	void AbortUpload();
 
 protected:
-	shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const override;
+	shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params,
+	                                                            const HTTPFileOptions &file_options) const override;
 	HTTPReadConfig BuildReadConfig() const override;
 	HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const override;
 	void InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_entry) override;

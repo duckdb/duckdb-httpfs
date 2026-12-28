@@ -99,7 +99,8 @@ public:
 	void Close() override;
 
 protected:
-	virtual shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const;
+	virtual shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params,
+	                                                                    const HTTPFileOptions &file_options) const;
 	virtual HTTPReadConfig BuildReadConfig() const;
 	virtual HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const;
 	//! Discover file metadata, retaining the request outcome if a full download is needed.

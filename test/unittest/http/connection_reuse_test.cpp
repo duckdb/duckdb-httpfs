@@ -333,7 +333,7 @@ static void RunSnapshotProviderDomainScenario() {
 
 	auto merged_params = captured_params;
 	merged_params.http_proxy = refreshed_params.http_proxy;
-	HTTPRequestSnapshot replacement(merged_params);
+	HTTPRequestSnapshot replacement(merged_params, HTTPFileOptions());
 	HTTPFSParams expected(captured_provider);
 	expected.http_proxy = refreshed_params.http_proxy;
 	expected.RefreshTransportReuseDomain();
@@ -1114,7 +1114,7 @@ TEST_CASE("HTTP clients isolate request credentials across connections",
 			second_params.extra_headers["X-Connection"] = "second";
 			REQUIRE(first_params.GetTransportReuseDomain() == second_params.GetTransportReuseDomain());
 			auto request = [&](HTTPTransportManager::Session &session) {
-				HTTPRequestSnapshot snapshot(session.Parameters().Cast<HTTPFSParams>());
+				HTTPRequestSnapshot snapshot(session.Parameters().Cast<HTTPFSParams>(), HTTPFileOptions());
 				auto request_state = snapshot.CreateRequest();
 				HeadRequestInfo info(server.HTTPPath(), request_state.headers, *request_state.params);
 				auto response = session.Request(info);

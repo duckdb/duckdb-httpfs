@@ -1883,7 +1883,8 @@ TEST_CASE("GCS generation URL validation and signing", "[httpfs][s3][gcs-generat
 
 	HTTPFSUtil http_util;
 	HTTPFSParams params(http_util);
-	auto snapshot = make_shared_ptr<S3RequestSnapshot>(params, auth, path, weak_ptr<ClientContext>(), false);
+	auto snapshot =
+	    make_shared_ptr<S3RequestSnapshot>(params, HTTPFileOptions(), auth, path, weak_ptr<ClientContext>(), false);
 	HTTPRequestSession session(snapshot);
 	::AESStateSSLFactory encryption_util;
 	for (const auto operation : {S3RequestOperation::HEAD_OBJECT, S3RequestOperation::GET_OBJECT}) {
@@ -1909,7 +1910,8 @@ TEST_CASE("GCS generation conditions are owned and omitted from HMAC requests", 
 	auto parsed = S3Url::Parse(path, auth);
 	HTTPFSUtil http_util;
 	HTTPFSParams params(http_util);
-	auto snapshot = make_shared_ptr<S3RequestSnapshot>(params, auth, path, weak_ptr<ClientContext>(), false);
+	auto snapshot =
+	    make_shared_ptr<S3RequestSnapshot>(params, HTTPFileOptions(), auth, path, weak_ptr<ClientContext>(), false);
 	HTTPRequestSession session(snapshot);
 	::AESStateSSLFactory encryption_util;
 	S3RequestSpec spec {path, S3RequestOperation::GET_OBJECT, {}, "", "", ""};
@@ -2151,8 +2153,8 @@ TEST_CASE("S3 rejects configured header conflicts before request dispatch", "[ht
 	config.credentials.access_key_id = "key";
 	config.credentials.secret_access_key = "secret";
 	auto auth_params = ResolveTestAuth(std::move(config));
-	auto snapshot = make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, OpenFileInfo("s3://bucket/key"),
-	                                                   weak_ptr<ClientContext>(), false);
+	auto snapshot = make_shared_ptr<S3RequestSnapshot>(
+	    http_params, HTTPFileOptions(), auth_params, OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
 	HTTPRequestSession session(snapshot);
 	::AESStateSSLFactory encryption_util;
 	idx_t request_count = 0;
@@ -2256,8 +2258,9 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 		params.retry_wait_ms = 0;
 		auto config = TestAuthConfig();
 		config.credentials.region = "us-east-1";
-		auto snapshot = make_shared_ptr<S3RequestSnapshot>(
-		    params, ResolveTestAuth(config), OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
+		auto snapshot =
+		    make_shared_ptr<S3RequestSnapshot>(params, HTTPFileOptions(), ResolveTestAuth(config),
+		                                       OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
 		HTTPRequestSession session(snapshot);
 		::AESStateSSLFactory encryption_util;
 		S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::LIST_OBJECTS, {}, "", "", ""};
@@ -2312,8 +2315,9 @@ TEST_CASE("S3 repairs share core's correction limit", "[httpfs][s3][retry][share
 	config.credentials.region = "us-east-1";
 	config.credentials.access_key_id = "key-0";
 	config.credentials.secret_access_key = "secret";
-	auto snapshot = make_shared_ptr<S3RequestSnapshot>(params, ResolveTestAuth(config), OpenFileInfo("s3://bucket/key"),
-	                                                   weak_ptr<ClientContext>(), false);
+	auto snapshot =
+	    make_shared_ptr<S3RequestSnapshot>(params, HTTPFileOptions(), ResolveTestAuth(config),
+	                                       OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
 	HTTPRequestSession session(snapshot);
 	::AESStateSSLFactory encryption_util;
 	S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::GET_OBJECT, {}, "", "", ""};
@@ -2539,8 +2543,9 @@ TEST_CASE("Overlapping S3 operations have independent retry budgets", "[httpfs][
 	HTTPFSParams params(http_util);
 	params.retries = 2;
 	params.retry_wait_ms = 0;
-	auto snapshot = make_shared_ptr<S3RequestSnapshot>(
-	    params, ResolveTestAuth(TestAuthConfig()), OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
+	auto snapshot =
+	    make_shared_ptr<S3RequestSnapshot>(params, HTTPFileOptions(), ResolveTestAuth(TestAuthConfig()),
+	                                       OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
 	HTTPRequestSession session(snapshot);
 	::AESStateSSLFactory encryption_util;
 	S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::LIST_OBJECTS, {}, "", "", ""};
@@ -2571,8 +2576,8 @@ TEST_CASE("S3 request error context belongs to the final attempt", "[httpfs][s3]
 	config.credentials.region = "request-region";
 	config.endpoint = "s3.request-region.amazonaws.com";
 	auto auth_params = ResolveTestAuth(std::move(config));
-	auto snapshot = make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, OpenFileInfo("s3://bucket/key"),
-	                                                   weak_ptr<ClientContext>(), false);
+	auto snapshot = make_shared_ptr<S3RequestSnapshot>(
+	    http_params, HTTPFileOptions(), auth_params, OpenFileInfo("s3://bucket/key"), weak_ptr<ClientContext>(), false);
 	HTTPRequestSession session(snapshot);
 	::AESStateSSLFactory encryption_util;
 	S3RequestSpec spec {"s3://bucket/key?s3_secret_access_key=hidden",

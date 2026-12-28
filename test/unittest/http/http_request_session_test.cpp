@@ -127,12 +127,12 @@ TEST_CASE("HTTP request snapshots are immutable and checked", "[httpfs][request-
 	params.user_agent = "httpfs-session-test";
 	params.extra_headers["X-Test"] = "first";
 
-	auto initial_snapshot = make_shared_ptr<HTTPRequestSnapshot>(params);
+	auto initial_snapshot = make_shared_ptr<HTTPRequestSnapshot>(params, HTTPFileOptions());
 	auto session = make_shared_ptr<HTTPRequestSession>(initial_snapshot);
 	auto initial = session->Capture();
 
 	params.extra_headers["X-Test"] = "second";
-	auto replacement = make_shared_ptr<HTTPRequestSnapshot>(params);
+	auto replacement = make_shared_ptr<HTTPRequestSnapshot>(params, HTTPFileOptions());
 	auto publication = session->TryPublish(initial.snapshot, replacement);
 	REQUIRE(publication.published);
 	auto current = publication.current;
@@ -154,19 +154,20 @@ TEST_CASE("HTTP request snapshots are immutable and checked", "[httpfs][request-
 	REQUIRE(current_request.headers.GetHeaderValues("X-Test") == vector<string> {"second"});
 
 	params.extra_headers["uSeR-aGeNt"] = "extra-agent";
-	auto override_snapshot = make_shared_ptr<HTTPRequestSnapshot>(params);
+	auto override_snapshot = make_shared_ptr<HTTPRequestSnapshot>(params, HTTPFileOptions());
 	HTTPHeaders overridden_headers;
 	overridden_headers.InsertIfAbsent("USER-AGENT", "caller-agent");
 	auto override_request = override_snapshot->CreateRequest(std::move(overridden_headers));
 	REQUIRE(override_request.headers.GetHeaderValue("User-Agent") == "extra-agent");
 
-	auto stale_replacement = make_shared_ptr<HTTPRequestSnapshot>(CreateParams(http_util));
+	auto stale_replacement = make_shared_ptr<HTTPRequestSnapshot>(CreateParams(http_util), HTTPFileOptions());
 	auto stale_publication = session->TryPublish(initial.snapshot, stale_replacement);
 	REQUIRE_FALSE(stale_publication.published);
 	REQUIRE(stale_publication.current.snapshot == current.snapshot);
 
 	session->InvalidateConnections();
-	auto replacement_after_invalidation = make_shared_ptr<HTTPRequestSnapshot>(CreateParams(http_util));
+	auto replacement_after_invalidation =
+	    make_shared_ptr<HTTPRequestSnapshot>(CreateParams(http_util), HTTPFileOptions());
 	auto after_invalidation = session->TryPublish(current.snapshot, replacement_after_invalidation);
 	REQUIRE(after_invalidation.published);
 	REQUIRE(after_invalidation.current.snapshot == replacement_after_invalidation);
@@ -242,12 +243,13 @@ TEST_CASE("HTTP request snapshots copy HTTPFS parameters through one source", "[
 	params.http_proxy_password = "password";
 	params.user_agent = "snapshot-agent";
 	params.extra_headers["X-Snapshot"] = "present";
-	params.force_download = true;
-	params.force_download_threshold = 42;
-	params.hf_max_per_page = 99;
 	params.state = make_shared_ptr<HTTPState>();
+	HTTPFileOptions file_options;
+	file_options.force_download = true;
+	file_options.force_download_threshold = 42;
+	file_options.hf_max_per_page = 99;
 
-	HTTPRequestSnapshot snapshot(params);
+	HTTPRequestSnapshot snapshot(params, file_options);
 	auto request = snapshot.CreateRequest();
 	REQUIRE(&request.params->http_util == &http_util);
 	REQUIRE(request.params->timeout == 17);
@@ -263,9 +265,9 @@ TEST_CASE("HTTP request snapshots copy HTTPFS parameters through one source", "[
 	REQUIRE(request.configured_headers.extra_headers == params.extra_headers);
 	REQUIRE(request.headers.GetHeaderValue("User-Agent") == "snapshot-agent");
 	REQUIRE(request.headers.GetHeaderValue("X-Snapshot") == "present");
-	REQUIRE(request.params->force_download);
-	REQUIRE(request.params->force_download_threshold == 42);
-	REQUIRE(request.params->hf_max_per_page == 99);
+	REQUIRE(snapshot.FileOptions().force_download);
+	REQUIRE(snapshot.FileOptions().force_download_threshold == 42);
+	REQUIRE(snapshot.FileOptions().hf_max_per_page == 99);
 	REQUIRE(request.params->state == params.state);
 }
 

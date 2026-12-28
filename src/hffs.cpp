@@ -242,7 +242,8 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(Context &context, const string 
 	auto captured = request_session->Capture();
 	auto http_params = captured.snapshot->Params();
 	SetParams(http_params, path, context);
-	request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(http_params));
+	request_session->TryPublish(captured.snapshot,
+	                            make_shared_ptr<HTTPRequestSnapshot>(http_params, captured.snapshot->FileOptions()));
 	ParsedHFUrl curr_hf_path = parsed_glob_url;
 	curr_hf_path.path = shared_path;
 
@@ -256,7 +257,8 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(Context &context, const string 
 			// Done with previous dir, load the next one
 			curr_hf_path.path = dirs.back();
 			dirs.pop_back();
-			next_page_url = HuggingFaceFileSystem::GetTreeUrl(curr_hf_path, http_params.hf_max_per_page);
+			next_page_url =
+			    HuggingFaceFileSystem::GetTreeUrl(curr_hf_path, captured.snapshot->FileOptions().hf_max_per_page);
 		} else if (next_page_url.empty()) {
 			// No more pages to read, also no more dirs
 			break;
@@ -300,7 +302,8 @@ unique_ptr<HTTPFileHandle> HuggingFaceFileSystem::CreateHandle(const OpenFileInf
 	auto captured = request_session->Capture();
 	auto params = captured.snapshot->Params();
 	SetParams(params, file.path, context);
-	request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(params));
+	request_session->TryPublish(captured.snapshot,
+	                            make_shared_ptr<HTTPRequestSnapshot>(params, captured.snapshot->FileOptions()));
 
 	return make_uniq<HFFileHandle>(*this, std::move(parsed_url), file, flags, std::move(request_session));
 }

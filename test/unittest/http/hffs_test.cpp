@@ -8,6 +8,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/main/config.hpp"
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "httplib.hpp"
@@ -56,6 +57,7 @@ namespace {
 namespace httplib = duckdb_httplib_openssl;
 
 struct TestHuggingFaceFileSystem : public HuggingFaceFileSystem {
+	using HuggingFaceFileSystem::CreateHandle;
 	using HuggingFaceFileSystem::ListHFRequest;
 };
 
@@ -125,7 +127,8 @@ TEST_CASE("Hugging Face HEAD transport failures retain their logical path withou
 	httpfs_params.retries = 2;
 	httpfs_params.retry_wait_ms = 0;
 	httpfs_params.timeout = 1;
-	auto session = make_shared_ptr<HTTPRequestSession>(make_shared_ptr<HTTPRequestSnapshot>(httpfs_params));
+	auto session =
+	    make_shared_ptr<HTTPRequestSession>(make_shared_ptr<HTTPRequestSnapshot>(httpfs_params, HTTPFileOptions()));
 	ParsedHFUrl url;
 	url.endpoint = "http://127.0.0.1:1";
 	url.repository = "test/repo";
@@ -152,7 +155,8 @@ TEST_CASE("Hugging Face list status errors preserve HTTP metadata", "[httpfs][hf
 	httpfs_params.retries = 0;
 	httpfs_params.user_agent = "hf-list-test";
 	httpfs_params.extra_headers["X-HF-Test"] = "present";
-	auto session = make_shared_ptr<HTTPRequestSession>(make_shared_ptr<HTTPRequestSnapshot>(httpfs_params));
+	auto session =
+	    make_shared_ptr<HTTPRequestSession>(make_shared_ptr<HTTPRequestSnapshot>(httpfs_params, HTTPFileOptions()));
 	ParsedHFUrl url;
 	url.endpoint = "http://" + server.Endpoint();
 	string next_page_url = server.HTTPPath();
@@ -222,7 +226,7 @@ TEST_CASE("Hugging Face list reports exception-shaped request errors as text", "
 	FailingHTTPUtil http_util;
 	HTTPFSParams params(http_util);
 	params.retries = 0;
-	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params));
+	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params, HTTPFileOptions()));
 	ParsedHFUrl url;
 	url.endpoint = "http://127.0.0.1:1";
 	auto next_page_url = url.endpoint + "/listing";
@@ -254,7 +258,7 @@ TEST_CASE("Hugging Face list retries discard partial listing data and pagination
 	params.retries = 1;
 	params.retry_wait_ms = 0;
 	params.timeout = 5;
-	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params));
+	HTTPRequestSession session(make_shared_ptr<HTTPRequestSnapshot>(params, HTTPFileOptions()));
 	ParsedHFUrl url;
 	url.endpoint = server.Endpoint();
 	auto next_page_url = url.endpoint + "/listing";
@@ -262,6 +266,80 @@ TEST_CASE("Hugging Face list retries discard partial listing data and pagination
 	CHECK(TestHuggingFaceFileSystem::ListHFRequest(url, session, next_page_url) == listing);
 	CHECK(next_page_url.empty());
 	CHECK(requests.load() == 2);
+}
+
+TEST_CASE("Hugging Face secrets preserve captured file options", "[httpfs][hffs][request-session]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, "curl");
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=4242");
+	HTTPTestHelper::RequireQueryOk(con, "SET auto_fallback_to_full_download=false");
+	HTTPTestHelper::RequireQueryOk(con, "SET unsafe_disable_etag_checks=true");
+	HTTPTestHelper::RequireQueryOk(con, "SET hf_max_per_page=7");
+	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET hf_options (TYPE HUGGINGFACE, TOKEN 'hf-token', "
+	                                    "SCOPE 'hf://datasets/test/repo/')");
+	con.BeginTransaction();
+	TestHuggingFaceFileSystem fs;
+	auto handle = fs.CreateHandle(OpenFileInfo("hf://datasets/test/repo/file.parquet"), FileFlags::FILE_FLAGS_READ,
+	                              con.context->GetContext());
+	REQUIRE(handle);
+	auto snapshot = handle->request_session->Capture().snapshot;
+	CHECK(snapshot->Params().bearer_token == "hf-token");
+	CHECK(snapshot->FileOptions().force_download_threshold == 4242);
+	CHECK_FALSE(snapshot->FileOptions().auto_fallback_to_full_download);
+	CHECK(snapshot->FileOptions().unsafe_disable_etag_checks);
+	CHECK(snapshot->FileOptions().hf_max_per_page == 7);
+	con.Commit();
+}
+
+TEST_CASE("Hugging Face glob preserves the page size across pages and directories", "[httpfs][hffs][request-session]") {
+	class HFGlobHTTPUtil : public HTTPFSUtil {
+	public:
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &) override {
+			REQUIRE(request.type == RequestType::GET_REQUEST);
+			CHECK(request.params.Cast<HTTPFSParams>().bearer_token == "hf-token");
+			urls.push_back(request.url);
+			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+			response->url = request.url;
+			switch (urls.size()) {
+			case 1:
+				response->body = R"([{"type":"file","path":"first.parquet"},{"type":"directory","path":"nested"}])";
+				response->headers.InsertIfAbsent(
+				    "Link", "</api/datasets/test/repo/tree/main?limit=7&cursor=next>; rel=\"next\"");
+				break;
+			case 2:
+				response->body = R"([{"type":"file","path":"second.parquet"}])";
+				break;
+			case 3:
+				response->body = R"([{"type":"file","path":"nested/third.parquet"}])";
+				break;
+			default:
+				FAIL("Unexpected Hugging Face listing request");
+			}
+			return response;
+		}
+
+		vector<string> urls;
+	};
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, "curl");
+	HTTPTestHelper::RequireQueryOk(con, "SET hf_max_per_page=7");
+	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET hf_listing (TYPE HUGGINGFACE, TOKEN 'hf-token', "
+	                                    "SCOPE 'hf://datasets/test/repo/')");
+	auto http_util = make_shared_ptr<HFGlobHTTPUtil>();
+	db.instance->config.SetHTTPUtil(http_util);
+	con.BeginTransaction();
+	HuggingFaceFileSystem fs;
+	auto files = fs.Glob(con.context->GetContext(), "hf://datasets/test/repo/**/*.parquet");
+	REQUIRE(files.size() == 3);
+	CHECK(files[0].path == "hf://datasets/test/repo/first.parquet");
+	CHECK(files[1].path == "hf://datasets/test/repo/second.parquet");
+	CHECK(files[2].path == "hf://datasets/test/repo/nested/third.parquet");
+	const string tree_url = "https://huggingface.co/api/datasets/test/repo/tree/main";
+	CHECK(http_util->urls ==
+	      vector<string> {tree_url + "?limit=7", tree_url + "?limit=7&cursor=next", tree_url + "/nested?limit=7"});
+	con.Commit();
 }
 
 } // namespace duckdb

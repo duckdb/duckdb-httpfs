@@ -782,6 +782,99 @@ TEST_CASE("HTTPFS reuses one S3 credential refresh across stale handles", "[http
 	RunMultipleStaleHandlesSingleRefreshScenario();
 }
 
+TEST_CASE("S3 credential refresh preserves captured file options", "[httpfs][s3][refresh][request-session]") {
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::RANGE_GET;
+	config.metadata.version_id = "captured-version";
+	config.metadata.version_on_head = true;
+	config.metadata.get_response_headers = {{"Cache-Control", "no-store"}};
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, "curl", false);
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	S3TestHelper::RequireQueryOk(con, "SET auto_fallback_to_full_download=false");
+	S3TestHelper::RequireQueryOk(con, "SET hf_max_per_page=7");
+	S3TestHelper::RequireQueryOk(con, "SET s3_version_id_pinning=true");
+	S3TestHelper::RequireQueryOk(con, "SET validate_external_file_cache='NO_VALIDATION'");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &s3_handle = handle->Cast<S3FileHandle>();
+	auto captured = s3_handle.request_session->Capture();
+
+	S3TestHelper::RequireQueryOk(con, "SET force_download=true");
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=1024");
+	S3TestHelper::RequireQueryOk(con, "SET auto_fallback_to_full_download=true");
+	S3TestHelper::RequireQueryOk(con, "SET hf_max_per_page=9");
+	S3TestHelper::RequireQueryOk(con, "SET unsafe_disable_etag_checks=true");
+	S3TestHelper::RequireQueryOk(con, "SET s3_version_id_pinning=false");
+	S3TestHelper::RequireQueryOk(con, "SET validate_external_file_cache='VALIDATE_ALL'");
+	char buffer = '\0';
+	handle->Read(*con.context, &buffer, 1, 0);
+	REQUIRE(buffer == 'a');
+	REQUIRE_FALSE(s3_handle.GetCacheValidUntil().has_value());
+
+	auto refreshed = s3_handle.request_session->Capture();
+	REQUIRE(refreshed.snapshot != captured.snapshot);
+	for (const auto &snapshot : {captured.snapshot, refreshed.snapshot}) {
+		const auto &options = snapshot->FileOptions();
+		CHECK_FALSE(options.force_download);
+		CHECK(options.force_download_threshold == 0);
+		CHECK_FALSE(options.auto_fallback_to_full_download);
+		CHECK(options.hf_max_per_page == 7);
+		CHECK_FALSE(options.unsafe_disable_etag_checks);
+		CHECK(options.s3_version_id_pinning);
+		CHECK(options.override_response_cache_policy);
+	}
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403, "bytes=0-0"));
+	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::FRESH_KEY_ID, 206, "bytes=0-0"));
+	for (const auto &observation : observations) {
+		if (observation.method == "GET") {
+			CHECK(observation.version_id == "captured-version");
+		}
+	}
+	S3TestHelper::AssertSingleRefresh(test_id);
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+TEST_CASE("S3 credential refresh does not reread file options", "[httpfs][s3][refresh][request-session]") {
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::RANGE_GET;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, "curl", false);
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	REQUIRE(handle);
+	auto session = handle->Cast<S3FileHandle>().request_session;
+	auto captured = session->Capture();
+	REQUIRE_FALSE(captured.snapshot->FileOptions().force_download);
+
+	S3TestHelper::RequireQueryOk(con, "SET force_download=NULL");
+	char buffer = '\0';
+	handle->Read(*con.context, &buffer, 1, 0);
+	REQUIRE(buffer == 'a');
+	auto refreshed = session->Capture();
+	REQUIRE(refreshed.snapshot != captured.snapshot);
+	for (const auto &snapshot : {captured.snapshot, refreshed.snapshot}) {
+		CHECK_FALSE(snapshot->FileOptions().force_download);
+		CHECK(snapshot->FileOptions().force_download_threshold == 0);
+	}
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	CHECK(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403, "bytes=0-0"));
+	CHECK(MockS3HasObservation(observations, "GET", S3TestHelper::FRESH_KEY_ID, 206, "bytes=0-0"));
+	S3TestHelper::AssertSingleRefresh(test_id);
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+}
+
 TEST_CASE("S3 credential publication is independent from client invalidation", "[httpfs][s3][refresh]") {
 	SECTION("httplib") {
 		RunRefreshPublicationScenario("httplib", true, false);
