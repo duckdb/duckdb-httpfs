@@ -22,7 +22,6 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/secret/secret.hpp"
 
 #include <new>
@@ -113,7 +112,7 @@ static void RunChunkedFullGetScenario(const string &client_implementation) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
 	string result(object_data.size(), '\0');
-	handle->Read(QueryContext(*con.context), &result[0], result.size(), 0);
+	handle->Read(*con.context, &result[0], result.size(), 0);
 	REQUIRE(result == object_data);
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 
@@ -225,7 +224,7 @@ CREATE SECRET normalized_endpoint (
 	{
 		auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		char result;
-		handle->Read(QueryContext(*con.context), &result, 1, 0);
+		handle->Read(*con.context, &result, 1, 0);
 		REQUIRE(result == server.ObjectData()[0]);
 	}
 	auto glob_result = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY);
@@ -414,7 +413,7 @@ CREATE SECRET s3_region_redirect (
 		// the whole object, not just its start: a size taken from the region probe's range would truncate it
 		REQUIRE(handle->GetFileSize() == server.ObjectData().size());
 		string result(server.ObjectData().size(), '\0');
-		handle->Read(QueryContext(*con.context), &result[0], result.size(), 0);
+		handle->Read(*con.context, &result[0], result.size(), 0);
 		REQUIRE(result == server.ObjectData());
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
 	}
@@ -517,7 +516,7 @@ CREATE SECRET gcs_hmac (
 		auto handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 		REQUIRE(handle);
 		char result;
-		handle->Read(QueryContext(*con.context), &result, 1, offset);
+		handle->Read(*con.context, &result, 1, offset);
 		REQUIRE(result == server.ObjectData()[offset]);
 		S3TestHelper::RequireQueryOk(con, "COMMIT");
 	};
@@ -582,7 +581,7 @@ static void RunGCSBearerRequestScenario(const string &client_implementation) {
 	auto handle = fs.OpenFile(gcs_path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 	REQUIRE(handle);
 	char result;
-	handle->Read(QueryContext(*con.context), &result, 1, 0);
+	handle->Read(*con.context, &result, 1, 0);
 	REQUIRE(result == server.ObjectData()[0]);
 	handle.reset();
 
@@ -939,7 +938,8 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation, bo
 	REQUIRE(threw);
 	if (disconnect) {
 		REQUIRE(error.Type() == ExceptionType::IO);
-		CHECK(StringUtil::Contains(error.RawMessage(), "transport failure"));
+		CHECK(
+		    StringUtil::StartsWith(error.RawMessage(), client_implementation == "curl" ? "TRANSPORT: " : "UNKNOWN: "));
 	} else {
 		REQUIRE(error.Type() == ExceptionType::HTTP);
 		REQUIRE(error.ExtraInfo().at("status_code") == "404");
@@ -960,8 +960,8 @@ static void RunDirectDeleteErrorScenario(const string &client_implementation, bo
 
 static S3AuthParams ReadSecretAuthParams(Connection &con, KeyValueSecret &secret,
                                          const string &path = "s3://bucket/key") {
-	ClientContextFileOpener opener(con.context->GetContext());
-	S3KeyValueReader secret_reader {KeyValueSecretReader(secret, opener)};
+	Context &context = con.context->GetContext();
+	S3KeyValueReader secret_reader {KeyValueSecretReader(secret, context)};
 	S3AuthResolveOptions options;
 	options.enable_deprecated_url_parameters = true;
 	return S3AuthResolver::Resolve(secret_reader, path, options);
@@ -2172,6 +2172,9 @@ TEST_CASE("S3 rejects configured header conflicts before request dispatch", "[ht
 
 TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[httpfs][s3][error]") {
 	HTTPResponse response(HTTPStatusCode::Forbidden_403);
+	response.retry_note =
+	    GENERATE("", " (retry limit reached)",
+	             " (retry quota for 'https://endpoint.invalid' exhausted: requests to this host keep failing)");
 	response.reason = "Forbidden by test";
 	response.body = "<Error><Code>InvalidAccessKeyId</Code><Message>bad credentials</Message>"
 	                "<AWSAccessKeyId>test-key</AWSAccessKeyId></Error>";
@@ -2186,11 +2189,12 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 
 	CHECK(error.Type() == ExceptionType::HTTP);
 	CHECK(error.ExtraInfo().at("status_code") == "403");
-	CHECK(error.ExtraInfo().at("reason") == response.reason);
+	CHECK(response.reason == "Forbidden by test");
+	CHECK(error.ExtraInfo().at("reason") == response.reason + response.retry_note);
 	CHECK(error.ExtraInfo().at("response_body") == response.body);
 	CHECK(error.ExtraInfo().at("header_x-test-request-id") == "request-42");
 	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error reading 's3://bucket/key'"));
-	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden by test)"));
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden by test" + response.retry_note + ")"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "InvalidAccessKeyId: bad credentials"));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Invalid Access Key: \"test-key\""));
 	CHECK(StringUtil::Contains(error.RawMessage(), "Authentication Failure"));
@@ -2198,8 +2202,9 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 
 	response.reason.clear();
 	error = ErrorData(S3RequestUtil::GetError(auth_params, response, RequestType::GET_REQUEST, "reading", display_url));
-	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden)"));
-	CHECK(error.ExtraInfo().at("reason").empty());
+	CHECK(response.reason.empty());
+	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden" + response.retry_note + ")"));
+	CHECK(error.ExtraInfo().at("reason") == "Forbidden" + response.retry_note);
 }
 
 TEST_CASE("S3 HTTP diagnostics stay within their provider", "[httpfs][s3][provider][error]") {
@@ -2289,6 +2294,7 @@ TEST_CASE("S3 region correction retains spent retries", "[httpfs][s3][retry][sha
 			auto result = S3RequestExecutor::RunSession(encryption_util, session, spec, request);
 			REQUIRE(attempts == 4);
 			REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
+			CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::RETRY_LIMIT);
 		}
 		CHECK(session.Capture().snapshot->Cast<S3RequestSnapshot>().auth_params.GetCredentials().region ==
 		      (throw_redirect ? "us-east-1" : "eu-central-1"));
@@ -2340,6 +2346,7 @@ TEST_CASE("S3 repairs share core's correction limit", "[httpfs][s3][retry][share
 	REQUIRE(result.response);
 	CHECK(result.response->headers.GetHeaderValue("X-Request-Id") == to_string(attempts));
 	CHECK(result.context.captured.snapshot == last_snapshot);
+	CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::CORRECTION_LIMIT);
 }
 
 TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[httpfs][s3][refresh][retry]") {
@@ -2352,9 +2359,9 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 	S3TestHelper::RequireQueryOk(con, "SET http_retries=2");
 	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(con.context->GetContext());
-	FileOpenerInfo info {S3TestHelper::S3_PATH};
-	auto session = S3RequestExecutor::CreateSession(opener, info.file, S3AuthResolver::Resolve(opener, info));
+	auto &context = con.context->GetContext();
+	FileLookupInfo info {S3TestHelper::S3_PATH};
+	auto session = S3RequestExecutor::CreateSession(context, info.file, S3AuthResolver::Resolve(context, info));
 	auto initial = session->Capture().snapshot;
 	::AESStateSSLFactory encryption_util;
 	S3RequestSpec spec {S3TestHelper::S3_PATH, S3RequestOperation::GET_OBJECT, {}, "", "", ""};
@@ -2367,7 +2374,7 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		}
 		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
 		if (request_error) {
-			response->request_error = "incomplete response";
+			response->request_error = {HTTPRequestErrorType::UNKNOWN, "incomplete response"};
 		}
 		if (throw_failure) {
 			throw HTTPException(*response, "authentication failure");
@@ -2384,6 +2391,7 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		auto result = S3RequestExecutor::RunSession(encryption_util, *session, spec, request);
 		REQUIRE(result.response);
 		CHECK(result.response->HasRequestError());
+		CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::NONE);
 		CHECK(attempts == 1);
 		CHECK(session->Capture().snapshot == initial);
 		S3TestHelper::AssertNoRefresh(test_id);
@@ -2392,13 +2400,72 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		CHECK(attempts == 2);
 		REQUIRE(result.response);
 		CHECK(result.response->status == HTTPStatusCode::OK_200);
+		CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::NONE);
 		CHECK(session->Capture().snapshot->Cast<S3RequestSnapshot>().credential_generation == 1);
 		S3TestHelper::AssertSingleRefresh(test_id);
 	}
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
+TEST_CASE("S3 request retry refusal survives the outer loop finishing", "[httpfs][s3][retry][shared_retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool empty_quota = GENERATE(false, true);
+	MockS3ServerConfig config;
+	config.auth.stale_key_id.clear();
+	config.failures.transient_get_failures = 3;
+	config.failures.truncate_failure_transfer = true;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 2, client);
+	con.BeginTransaction();
+	auto session = S3RequestExecutor::CreateSession(con.context->GetContext(), OpenFileInfo("s3://bucket/key"),
+	                                                ResolveTestAuth(TestAuthConfig()));
+	if (empty_quota) {
+		auto quota = HTTPUtil::Get(*db.instance).GetRetryQuota("http://" + server.Endpoint());
+		REQUIRE(quota->TryAcquire(HTTPRetryQuota::INITIAL_CAPACITY));
+	}
+	::AESStateSSLFactory encryption_util;
+	S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::GET_OBJECT, {}, "", "", ""};
+	idx_t outer_attempts = 0;
+	auto result = S3RequestExecutor::RunSession(encryption_util, *session, spec, [&](S3RequestData &request_data) {
+		outer_attempts++;
+		GetRequestInfo request(server.HTTPPath(), {}, *request_data.http_params, nullptr, nullptr);
+		return HTTPResultBase {S3RequestExecutor::SendSessionRequest(*session, request_data, request)};
+	});
+	REQUIRE(result.response);
+	CHECK(result.response->HasRequestError());
+	CHECK_FALSE(result.response->Success());
+	CHECK(result.response->retry_stop_reason ==
+	      (empty_quota ? HTTPRetryStopReason::HOST_QUOTA : HTTPRetryStopReason::RETRY_LIMIT));
+	CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::NONE);
+	const auto &request_error = result.response->GetRequestError();
+	CHECK(request_error.GetType() ==
+	      (client == "curl" ? HTTPRequestErrorType::TRANSPORT : HTTPRequestErrorType::UNKNOWN));
+	CHECK_FALSE(request_error.GetMessage().empty());
+	const string category = client == "curl" ? "TRANSPORT" : "UNKNOWN";
+	const string quota_note =
+	    " (retry quota for 'http://" + server.Endpoint() + "' exhausted: requests to this host keep failing)";
+	const string limit_note = " (retry limit reached)";
+	CHECK_FALSE(StringUtil::Contains(request_error.GetMessage(), "retry quota"));
+	CHECK_FALSE(StringUtil::Contains(request_error.GetMessage(), "retry limit"));
+	CHECK(result.response->retry_note == (empty_quota ? quota_note : limit_note));
+	CHECK(result.response->GetDiagnostic() ==
+	      category + ": " + request_error.GetMessage() + result.response->retry_note);
+	REQUIRE_THROWS_MATCHES(
+	    HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::GET_REQUEST, result.context.display_url),
+	    std::exception,
+	    ExceptionMatches(ExceptionType::IO,
+	                     Catch::Equals(result.response->GetDiagnostic() + " error for HTTP GET to 's3://bucket/key'")));
+	CHECK(outer_attempts == 1);
+	auto observations = server.Observations();
+	CHECK(observations.size() == (empty_quota ? 1 : 3));
+	CHECK(HTTPTestHelper::CountRequests(observations, "GET", 400) == observations.size());
+	con.Rollback();
+}
+
 TEST_CASE("S3 malformed response cleanup does not require retry admission", "[httpfs][s3][retry][shared_retry]") {
+	const bool empty_quota = GENERATE(false, true);
 	bool transient_response = false;
 	SECTION("Malformed successful response") {
 	}
@@ -2414,13 +2481,17 @@ TEST_CASE("S3 malformed response cleanup does not require retry admission", "[ht
 			Connection con(db);
 			HTTPTestHelper::Configure(db, con, retries, client, true);
 			HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-			ClientContextFileOpener opener(con.context->GetContext());
-			auto session = S3RequestExecutor::CreateSession(opener, OpenFileInfo("s3://bucket/key"),
+			Context &context = con.context->GetContext();
+			auto session = S3RequestExecutor::CreateSession(context, OpenFileInfo("s3://bucket/key"),
 			                                                ResolveTestAuth(TestAuthConfig()));
 			::AESStateSSLFactory encryption_util;
 			S3RequestSpec spec {"s3://bucket/key", S3RequestOperation::LIST_OBJECTS, {}, "", "", ""};
+			if (empty_quota) {
+				auto quota = HTTPUtil::Get(*db.instance).GetRetryQuota("http://" + server.Endpoint());
+				REQUIRE(quota->TryAcquire(HTTPRetryQuota::INITIAL_CAPACITY));
+			}
 			idx_t attempts = 0;
-			S3RequestExecutor::RunSession(
+			auto result = S3RequestExecutor::RunSession(
 			    encryption_util, *session, spec,
 			    [&](S3RequestData &request_data) {
 				    HeadRequestInfo request(server.HTTPPath(), {}, *request_data.http_params);
@@ -2437,7 +2508,14 @@ TEST_CASE("S3 malformed response cleanup does not require retry admission", "[ht
 			    [](const S3RequestData &, const HTTPResponse &) {
 				    return S3ReceivedResponseAction::RETRY_FRESH_CONNECTION;
 			    });
-			REQUIRE(attempts == retries + 1);
+			REQUIRE(attempts == (empty_quota ? 1 : retries + 1));
+			REQUIRE(result.response);
+			CHECK_FALSE(result.response->HasRequestError());
+			CHECK(result.response->Success() == !transient_response);
+			CHECK(result.response->retry_stop_reason == HTTPRetryStopReason::NONE);
+			CHECK(result.response->retry_note.empty());
+			CHECK(result.context.retry_stop_reason ==
+			      (empty_quota && retries > 0 ? HTTPRetryStopReason::HOST_QUOTA : HTTPRetryStopReason::RETRY_LIMIT));
 
 			// Even the final response must invalidate the connection when no retry can be admitted.
 			auto followup = session->Capture().snapshot->CreateRequest();
@@ -3014,7 +3092,7 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 		      S3TestHelper::FRESH_KEY_ID);
 		CHECK(result.display_url == S3TestHelper::S3_PATH);
 		CHECK(buffer == '\0');
-		handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+		handle->Read(*con.context, &buffer, 1, 0);
 	};
 	auto expected = StringUtil::Format("%s error for HTTP GET to '%s'", RangeRequestNotSupportedException::MESSAGE,
 	                                   S3TestHelper::S3_PATH);
@@ -3050,7 +3128,7 @@ TEST_CASE("S3 response validation uses the sanitized display path", "[httpfs][s3
 			handle->file_system.Cast<HTTPFileSystem>().FullDownload(hfh, hfh.GetReadConfig(), write_cache);
 		} else {
 			char buffer;
-			handle->Read(QueryContext(*con.context), &buffer, 1, 0);
+			handle->Read(*con.context, &buffer, 1, 0);
 		}
 	};
 	REQUIRE_THROWS_MATCHES(

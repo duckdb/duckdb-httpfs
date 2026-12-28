@@ -26,7 +26,7 @@ public:
 
 public:
 	//! FileSystem overrides
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener) override;
+	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
 	bool CanHandleFile(const string &fpath) override {
 		return fpath.rfind("hf://", 0) == 0;
 	}
@@ -39,8 +39,7 @@ public:
 
 protected:
 	HTTPRequestTarget ResolveRequestTarget(FileHandle &handle, const string &url) override;
-	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener) override;
+	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags, Context &context) override;
 
 	static string ListHFRequest(const ParsedHFUrl &url, HTTPRequestSession &session, string &next_page_url);
 
@@ -49,7 +48,7 @@ private:
 	static string GetHFUrl(const ParsedHFUrl &url);
 	static string GetTreeUrl(const ParsedHFUrl &url, idx_t limit);
 	static string GetFileUrl(const ParsedHFUrl &url);
-	static void SetParams(HTTPFSParams &params, const string &path, optional_ptr<FileOpener> opener);
+	static void SetParams(HTTPFSParams &params, const string &path, Context &context);
 };
 
 class HFFileHandle : public HTTPFileHandle {

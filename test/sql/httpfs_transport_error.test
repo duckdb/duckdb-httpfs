@@ -24,17 +24,16 @@ foreach client curl httplib
 statement ok
 SET httpfs_client_implementation='{client}';
 
-# connection refused on a closed localhost port: the message names the transport failure, not an HTTP status
+# connection refusal and DNS failures retain their cause under the CONNECT category
 statement error
 FROM read_blob('http://127.0.0.1:1/x.parquet');
 ----
-<REGEX>:.*transport failure.*onnect.*
+<REGEX>:.*IO Error: CONNECT: .*onnect.*
 
-# a DNS failure names the transport failure as well
 statement error
 FROM read_blob('http://nonexistent.invalid/x.parquet');
 ----
-<REGEX>:.*transport failure.*(resolve|onnect).*
+<REGEX>:.*IO Error: CONNECT: .*(resolve|onnect).*
 
 endloop
 

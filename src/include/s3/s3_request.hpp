@@ -122,6 +122,10 @@ struct S3RequestContext {
 	string display_url;
 	//! Retries admitted for HTTP 429 or 503 responses.
 	idx_t throttled_retries = 0;
+	//! Outer S3 loop's stop reason, separate from the request loop's reason on HTTPResponse.
+	HTTPRetryStopReason retry_stop_reason = HTTPRetryStopReason::NONE;
+	//! Host whose quota was bound to the final request.
+	string proto_host_port;
 
 	const S3AuthParams &GetAuthParams() const {
 		D_ASSERT(captured.snapshot);
@@ -166,6 +170,8 @@ public:
 private:
 	//! Borrowed from the executor for this operation, including all reconstructed requests.
 	HTTPRetryBudget &retry_budget;
+	//! Captured from the request, not the diagnostic URL.
+	string proto_host_port;
 };
 
 struct S3RequestUtil {
@@ -203,10 +209,10 @@ struct S3RequestExecutor {
 	                                 const RequestCallback &request);
 
 	static bool SetSessionRegion(HTTPRequestSession &session, const string &correct_region, string &previous_region);
-	static bool CredentialRefreshEnabled(optional_ptr<FileOpener> opener);
-	static S3RefreshableHTTPParams ReadRefreshableHTTPParams(HTTPFSUtil &http_util, optional_ptr<FileOpener> opener,
+	static bool CredentialRefreshEnabled(Context &context);
+	static S3RefreshableHTTPParams ReadRefreshableHTTPParams(HTTPFSUtil &http_util, Context &context,
 	                                                         const OpenFileInfo &file);
-	static shared_ptr<HTTPRequestSession> CreateSession(optional_ptr<FileOpener> opener, const OpenFileInfo &file,
+	static shared_ptr<HTTPRequestSession> CreateSession(Context &context, const OpenFileInfo &file,
 	                                                    const S3AuthParams &auth_params);
 	static unique_ptr<HTTPResponse> SendSessionRequest(HTTPRequestSession &session, S3RequestData &request_data,
 	                                                   BaseRequest &request);

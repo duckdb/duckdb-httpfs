@@ -184,18 +184,18 @@ S3UploadConfig S3UploadConfig::Create(uint64_t max_file_size, uint64_t max_parts
 	return result;
 }
 
-S3UploadConfig S3UploadConfig::ReadFrom(optional_ptr<FileOpener> opener, const S3MultipartUploadPolicy &policy) {
+S3UploadConfig S3UploadConfig::ReadFrom(Context &context, const S3MultipartUploadPolicy &policy) {
 	uint64_t uploader_max_filesize;
 	uint64_t max_parts_per_file;
 	Value value;
 
-	if (FileOpener::TryGetCurrentSetting(opener, "s3_uploader_max_filesize", value)) {
+	if (context.TryGetCurrentSetting("s3_uploader_max_filesize", value)) {
 		uploader_max_filesize =
 		    S3UploadSizing::ResolveMemoryLimit(DBConfig::ParseMemoryLimit(value.GetValue<string>()));
 	} else {
 		uploader_max_filesize = S3UploadConfig::DEFAULT_MAX_FILESIZE;
 	}
-	if (FileOpener::TryGetCurrentSetting(opener, "s3_uploader_max_parts_per_file", value)) {
+	if (context.TryGetCurrentSetting("s3_uploader_max_parts_per_file", value)) {
 		max_parts_per_file = value.GetValue<uint64_t>();
 	} else {
 		max_parts_per_file = S3UploadConfig::DEFAULT_MAX_PARTS_PER_FILE;
@@ -319,13 +319,9 @@ void S3Settings::Initialize(DBConfig &config) {
 	provider->SetAll();
 }
 
-bool S3Settings::URLParametersEnabled(optional_ptr<FileOpener> opener) {
-	auto db = FileOpener::TryGetDatabase(opener);
-	if (!db) {
-		return false;
-	}
+bool S3Settings::URLParametersEnabled(Context &context) {
 	ExtensionOption option;
-	if (!DBConfig::GetConfig(*db).TryGetExtensionOption(S3URLParametersOption::NAME, option)) {
+	if (!DBConfig::GetConfig(context.GetDatabase()).TryGetExtensionOption(S3URLParametersOption::NAME, option)) {
 		return false;
 	}
 	return option.info->Cast<S3URLParametersOption>().Enabled();

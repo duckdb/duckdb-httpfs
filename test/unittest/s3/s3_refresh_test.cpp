@@ -13,7 +13,6 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include <atomic>
@@ -74,7 +73,7 @@ static void RunFullGetRefreshScenario(const string &client_implementation, bool 
 		                                       auto handle =
 		                                           fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
 		                                       string buffer(8, '\0');
-		                                       handle->Read(QueryContext(*con.context), &buffer[0], buffer.size(), 0);
+		                                       handle->Read(*con.context, &buffer[0], buffer.size(), 0);
 		                                       REQUIRE(buffer == object_data.substr(0, buffer.size()));
 	                                       });
 	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403));
@@ -82,25 +81,25 @@ static void RunFullGetRefreshScenario(const string &client_implementation, bool 
 }
 
 static void RunRangeRefreshScenario(const string &client_implementation, bool connection_caching) {
-	auto observations = RunRefreshScenario(
-	    MockS3RefreshTarget::RANGE_GET, client_implementation, connection_caching,
-	    [](Connection &con, const string &object_data) {
-		    auto &fs = FileSystem::GetFileSystem(*con.context);
-		    auto handle =
-		        fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto observations =
+	    RunRefreshScenario(MockS3RefreshTarget::RANGE_GET, client_implementation, connection_caching,
+	                       [](Connection &con, const string &object_data) {
+		                       auto &fs = FileSystem::GetFileSystem(*con.context);
+		                       auto handle = fs.OpenFile(S3TestHelper::S3_PATH,
+		                                                 FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 
-		    const idx_t first_offset = 7;
-		    const idx_t first_read_size = 9;
-		    string first_buffer(first_read_size, '\0');
-		    handle->Read(QueryContext(*con.context), &first_buffer[0], first_read_size, first_offset);
-		    REQUIRE(first_buffer == object_data.substr(first_offset, first_read_size));
+		                       const idx_t first_offset = 7;
+		                       const idx_t first_read_size = 9;
+		                       string first_buffer(first_read_size, '\0');
+		                       handle->Read(*con.context, &first_buffer[0], first_read_size, first_offset);
+		                       REQUIRE(first_buffer == object_data.substr(first_offset, first_read_size));
 
-		    const idx_t second_offset = 20;
-		    const idx_t second_read_size = 5;
-		    string second_buffer(second_read_size, '\0');
-		    handle->Read(QueryContext(*con.context), &second_buffer[0], second_read_size, second_offset);
-		    REQUIRE(second_buffer == object_data.substr(second_offset, second_read_size));
-	    });
+		                       const idx_t second_offset = 20;
+		                       const idx_t second_read_size = 5;
+		                       string second_buffer(second_read_size, '\0');
+		                       handle->Read(*con.context, &second_buffer[0], second_read_size, second_offset);
+		                       REQUIRE(second_buffer == object_data.substr(second_offset, second_read_size));
+	                       });
 	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403, "bytes=7-15"));
 	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::FRESH_KEY_ID, 206, "bytes=7-15"));
 	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::FRESH_KEY_ID, 206, "bytes=20-24"));
@@ -114,7 +113,7 @@ static void RunPutRefreshScenario(const string &client_implementation, bool conn
 		    auto handle =
 		        fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
 		    string payload = "hello from httpfs refresh";
-		    handle->Write(QueryContext(*con.context), &payload[0], payload.size());
+		    handle->Write(*con.context, &payload[0], payload.size());
 		    handle->Close();
 	    });
 	REQUIRE(MockS3HasObservation(observations, "PUT", S3TestHelper::STALE_KEY_ID, 403));
@@ -364,7 +363,7 @@ static void RunRangeRefreshDisabledScenario() {
 	const idx_t offset = 7;
 	const idx_t read_size = 9;
 	string buffer(read_size, '\0');
-	REQUIRE_THROWS(handle->Read(QueryContext(*con.context), &buffer[0], read_size, offset));
+	REQUIRE_THROWS(handle->Read(*con.context, &buffer[0], read_size, offset));
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
 	auto observations = server.Observations();
@@ -425,7 +424,7 @@ static void RunMultipleStaleHandlesSingleRefreshScenario() {
 	const idx_t read_size = 9;
 	for (auto &handle : handles) {
 		string buffer(read_size, '\0');
-		handle->Read(QueryContext(*con.context), &buffer[0], read_size, offset);
+		handle->Read(*con.context, &buffer[0], read_size, offset);
 		REQUIRE(buffer == object_data.substr(offset, read_size));
 	}
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -483,7 +482,7 @@ static void RunRefreshPublicationScenario(const string &client_implementation, b
 	const idx_t offset = 7;
 	const idx_t read_size = 9;
 	string buffer(read_size, '\0');
-	handle->Read(QueryContext(*con.context), &buffer[0], read_size, offset);
+	handle->Read(*con.context, &buffer[0], read_size, offset);
 	REQUIRE(buffer == object_data.substr(offset, read_size));
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 
@@ -545,11 +544,11 @@ CREATE SECRET refresh_s3_endpoint_mode (
 	                                                     refreshed_endpoint, test_id));
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(con.context->GetContext());
-	FileOpenerInfo info = {S3TestHelper::S3_PATH};
-	auto auth_params = S3AuthResolver::Resolve(opener, info);
+	Context &context = con.context->GetContext();
+	FileLookupInfo info = {S3TestHelper::S3_PATH};
+	auto auth_params = S3AuthResolver::Resolve(context, info);
 	REQUIRE(auth_params.GetURLParams().endpoint_mode == initial_mode);
-	auto session = S3RequestExecutor::CreateSession(opener, info.file, auth_params);
+	auto session = S3RequestExecutor::CreateSession(context, info.file, auth_params);
 	if (!published_region.empty()) {
 		string previous_region;
 		REQUIRE(S3RequestExecutor::SetSessionRegion(*session, published_region, previous_region));
@@ -690,7 +689,7 @@ TEST_CASE("Explicit S3 versions survive credential refresh", "[httpfs][s3][refre
 					                    full_download ? FileFlags::FILE_FLAGS_READ
 					                                  : FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 					    string buffer(8, '\0');
-					    handle->Read(QueryContext(*con.context), &buffer[0], buffer.size(), 0);
+					    handle->Read(*con.context, &buffer[0], buffer.size(), 0);
 					    REQUIRE(buffer == object_data.substr(0, buffer.size()));
 				    });
 				REQUIRE(observations.size() >= 2);

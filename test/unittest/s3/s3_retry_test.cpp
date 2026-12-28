@@ -13,7 +13,6 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 
@@ -65,31 +64,6 @@ TEST_CASE("HTTP retry driver owns admission and callback execution", "[httpfs][r
 		}),
 		                    Catch::Contains("attempt failure"));
 		REQUIRE(attempts == 2);
-		attempts = 0;
-		budget.Run([&]() {
-			attempts++;
-			return HTTPRetryDecision::Retry();
-		});
-		REQUIRE(attempts == 2);
-	}
-	SECTION("Core retry hook errors are not transport errors") {
-		HTTPHeaders headers;
-		GetRequestInfo request("http://localhost/object", headers, params, nullptr, nullptr);
-		request.retry_budget = budget;
-		idx_t hooks = 0;
-		REQUIRE_THROWS_WITH(HTTPUtil::RunRequestWithRetry(
-		                        [&]() {
-			                        attempts++;
-			                        return make_uniq<HTTPResponse>(HTTPStatusCode::InternalServerError_500);
-		                        },
-		                        request,
-		                        [&]() {
-			                        hooks++;
-			                        throw IOException("hook failure");
-		                        }),
-		                    Catch::Contains("hook failure"));
-		REQUIRE(attempts == 1);
-		REQUIRE(hooks == 1);
 		attempts = 0;
 		budget.Run([&]() {
 			attempts++;
@@ -197,7 +171,7 @@ static void RunRecoveringCompletionFaultScenario(const string &client_implementa
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	handle->Close();
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -235,7 +209,7 @@ static void RunFailedCompletionFaultScenario(const string &client_implementation
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	ErrorData error;
 	auto first_error = RequireError([&]() { handle->Sync(); }, error);
 	auto second_error = RequireError([&]() { handle->Close(); });
@@ -348,7 +322,8 @@ static void RunMultipartInitNotRetriedScenario(const string &client_implementati
 }
 
 // A RequestTimeout retry must run on a fresh connection instead of the stalled one.
-static void RunFreshConnectionRetryScenario(const string &client_implementation, bool connection_caching) {
+static void RunFreshConnectionRetryScenario(const string &client_implementation, bool connection_caching,
+                                            idx_t retries) {
 	MockS3ServerConfig config;
 	config.object.bucket = S3TestHelper::BUCKET;
 	config.object.key = S3TestHelper::OBJECT_KEY;
@@ -361,14 +336,50 @@ static void RunFreshConnectionRetryScenario(const string &client_implementation,
 	Connection con(db);
 	S3TestHelper::ConfigureRefresh(db, con, server, client_implementation, connection_caching);
 
-	S3TestHelper::RequireQueryOk(con, "SET http_retries=3");
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=" + to_string(retries));
 	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=1");
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	S3TestHelper::WriteSinglePutPayload(con);
+	auto &context = con.context->GetContext();
+	FileLookupInfo info {S3TestHelper::S3_PATH};
+	auto session = S3RequestExecutor::CreateSession(context, info.file, S3AuthResolver::Resolve(context, info));
+	::AESStateSSLFactory encryption_util;
+	const string payload = "single PUT payload";
+	const string content_type = "application/octet-stream";
+	S3RequestSpec spec {
+	    S3TestHelper::S3_PATH,
+	    S3RequestOperation::PUT_OBJECT,
+	    {},
+	    S3RequestUtil::GetPayloadHash(encryption_util, const_data_ptr_cast(payload.data()), payload.size()),
+	    content_type,
+	    ""};
+	idx_t operation_attempts = 0;
+	auto request = [&](S3RequestData &request_data) {
+		operation_attempts++;
+		PutRequestInfo put(request_data.target.http_url, request_data.headers, *request_data.http_params,
+		                   const_data_ptr_cast(payload.data()), payload.size(), content_type);
+		return HTTPResultBase {S3RequestExecutor::SendSessionRequest(*session, request_data, put)};
+	};
+	auto result = S3RequestExecutor::RunSession(encryption_util, *session, spec, request);
+	REQUIRE(result.response);
+	CHECK_FALSE(result.response->HasRequestError());
+	CHECK(result.response->status == (retries ? HTTPStatusCode::OK_200 : HTTPStatusCode::BadRequest_400));
+	CHECK(result.response->retry_stop_reason == HTTPRetryStopReason::NONE);
+	CHECK(result.context.retry_stop_reason == (retries ? HTTPRetryStopReason::NONE : HTTPRetryStopReason::RETRY_LIMIT));
+	// Each RequestTimeout must return to the coordinator before another send.
+	CHECK(operation_attempts == (retries ? 2 : 1));
+	REQUIRE(server.Observations().size() == operation_attempts);
+	if (!retries) {
+		// A refused retry must still discard the connection before the next operation.
+		auto followup = S3RequestExecutor::RunSession(encryption_util, *session, spec, request);
+		REQUIRE(followup.response);
+		REQUIRE(followup.response->Success());
+	}
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 2);
+	REQUIRE(server.UploadedObject() == payload);
 	int failed_port = 0;
 	int success_port = 0;
 	for (auto &observation : observations) {
@@ -419,6 +430,8 @@ static void RunTransientGetRetryScenario(const string &client_implementation) {
 	config.auth.stale_key_id = S3TestHelper::STALE_KEY_ID;
 	config.auth.refresh_target = MockS3RefreshTarget::DELETE_OBJECT;
 	config.failures.transient_get_failures = 2;
+	// The successful object's contents are data, even when they look like an S3 error.
+	config.object.data = "<Error><Code>RequestTimeout</Code></Error>";
 	auto object_data = config.object.data;
 	MockS3Server server(std::move(config));
 
@@ -432,16 +445,16 @@ static void RunTransientGetRetryScenario(const string &client_implementation) {
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
-	string buffer(8, '\0');
-	handle->Read(QueryContext(*con.context), &buffer[0], buffer.size(), 0);
-	REQUIRE(buffer == object_data.substr(0, buffer.size()));
+	string buffer(object_data.size(), '\0');
+	handle->Read(*con.context, &buffer[0], buffer.size(), 0);
+	REQUIRE(buffer == object_data);
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	// The read hit transient RequestTimeout 400s and was retried until it succeeded.
-	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 400));
-	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 200));
+	// Only the failed responses are retried, not the successful XML-shaped object.
+	REQUIRE(S3TestHelper::CountObservations(observations, "GET", S3TestHelper::STALE_KEY_ID, 400) == 2);
+	REQUIRE(S3TestHelper::CountObservations(observations, "GET", S3TestHelper::STALE_KEY_ID, 200) == 1);
 }
 
 static void RunSharedReadBudgetScenario(const string &client, bool range, bool caching, idx_t retries, idx_t failures,
@@ -467,7 +480,7 @@ static void RunSharedReadBudgetScenario(const string &client, bool range, bool c
 		auto flags = range ? FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO : FileFlags::FILE_FLAGS_READ;
 		auto handle = fs.OpenFile(S3TestHelper::S3_PATH, flags);
 		string buffer(8, '\0');
-		handle->Read(QueryContext(*con.context), &buffer[0], buffer.size(), 7);
+		handle->Read(*con.context, &buffer[0], buffer.size(), 7);
 		REQUIRE(buffer == data.substr(7, buffer.size()));
 	};
 	if (failures > retries) {
@@ -500,6 +513,59 @@ static void RunSharedReadBudgetScenario(const string &client, bool range, bool c
 		REQUIRE(gets[i].range == gets[0].range);
 		REQUIRE(gets[i].remote_port != gets[i - 1].remote_port);
 	}
+}
+
+static void RunReadQuotaDiagnosticScenario(const string &client, bool caching, bool range) {
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::DELETE_OBJECT;
+	config.failures.transient_get_failures = 1000;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::ConfigureRefresh(db, con, server, client, caching);
+	S3TestHelper::RequireQueryOk(con, "SET http_retries=3");
+	S3TestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=0");
+	S3TestHelper::RequireQueryOk(con, "SET force_download=" + string(range ? "false" : "true"));
+	S3TestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+	con.BeginTransaction();
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	unique_ptr<FileHandle> handle;
+	if (range) {
+		// Open before draining the quota, a successful HEAD would otherwise refill it.
+		handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	}
+	const auto host = "http://" + server.Endpoint();
+	auto quota = HTTPUtil::Get(*db.instance).GetRetryQuota(host);
+	REQUIRE(quota->TryAcquire(HTTPRetryQuota::INITIAL_CAPACITY));
+	ErrorData error;
+	RequireError(
+	    [&]() {
+		    if (!handle) {
+			    handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
+		    }
+		    string buffer(8, '\0');
+		    handle->Read(*con.context, &buffer[0], buffer.size(), 7);
+	    },
+	    error);
+	CHECK(error.Type() == ExceptionType::HTTP);
+	const auto &message = error.RawMessage();
+	INFO(message);
+	CHECK(StringUtil::Contains(message, "RequestTimeout"));
+	CHECK(StringUtil::Contains(message, "HTTP GET error reading '" + string(S3TestHelper::S3_PATH) + "'"));
+	const auto note = "retry quota for '" + host + "' exhausted: requests to this host keep failing";
+	CHECK(StringUtil::Contains(message, note));
+	CHECK(message.find("retry quota") == message.rfind("retry quota"));
+	CHECK(error.ExtraInfo().at("status_code") == "400");
+	CHECK(error.ExtraInfo().at("reason") == "Bad Request");
+	CHECK(StringUtil::Contains(error.ExtraInfo().at("response_body"), "<Code>RequestTimeout</Code>"));
+	con.Rollback();
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	CHECK(observations.size() == (range ? 2 : 1));
+	CHECK(S3TestHelper::CountObservations(observations, "HEAD", S3TestHelper::STALE_KEY_ID, 200) == (range ? 1 : 0));
+	CHECK(S3TestHelper::CountObservations(observations, "GET", S3TestHelper::STALE_KEY_ID, 400) == 1);
+	REQUIRE_FALSE(observations.empty());
+	CHECK(observations.back().range.empty() == !range);
 }
 
 static void RunTransientDeleteRetryScenario(const string &client_implementation) {
@@ -646,7 +712,7 @@ static void RunMultipartInitializationThrottleScenario(const string &client_impl
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	handle->Close();
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -672,8 +738,8 @@ static void RunMultipartInitializationThrottleExhaustedScenario(const string &cl
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	auto first_error = RequireError(
-	    [&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+	auto first_error =
+	    RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 	auto second_error = RequireError([&]() { handle->Close(); });
 	REQUIRE(second_error == first_error);
 	handle.reset();
@@ -699,7 +765,7 @@ static void RunMultipartInitFailureNotRetriedScenario(const string &client_imple
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	RequireError([&]() { handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size()); });
+	RequireError([&]() { handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size()); });
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 
@@ -782,7 +848,7 @@ static void RunCompletionRefreshThenRetryScenario(const string &client_implement
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto handle = OpenWriter(con);
 	auto payload = MultipartPayload();
-	handle->Write(QueryContext(*con.context), data_ptr_cast(payload.data()), payload.size());
+	handle->Write(*con.context, data_ptr_cast(payload.data()), payload.size());
 	handle->Close();
 	handle.reset();
 	S3TestHelper::RequireQueryOk(con, "COMMIT");
@@ -1151,10 +1217,10 @@ static void RunThrottledListSignalTest(const string &client_implementation, idx_
 	ConfigureListRetryTest(db, con, server, client_implementation, 2);
 
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	ClientContextFileOpener opener(con.context->GetContext());
-	FileOpenerInfo info = {S3TestHelper::S3_PATH};
-	auto auth_params = S3AuthResolver::Resolve(opener, info);
-	auto session = S3RequestExecutor::CreateSession(opener, info.file, auth_params);
+	Context &context = con.context->GetContext();
+	FileLookupInfo info = {S3TestHelper::S3_PATH};
+	auto auth_params = S3AuthResolver::Resolve(context, info);
+	auto session = S3RequestExecutor::CreateSession(context, info.file, auth_params);
 	::AESStateSSLFactory encryption_util;
 	auto result = AWSListObjectV2::Request(encryption_util, *session, "s3://refresh-bucket/", "", S3ListMode::FLAT);
 
@@ -1218,6 +1284,20 @@ TEST_CASE("S3 exhausted HEAD status failures do not gain a GET fallback", "[http
 	}
 }
 
+TEST_CASE("S3 file reads explain exhausted host retry quota", "[httpfs][s3][retry]") {
+	const bool range = GENERATE(false, true);
+	CAPTURE(range);
+	SECTION("httplib") {
+		RunReadQuotaDiagnosticScenario("httplib", false, range);
+	}
+	SECTION("session-local curl") {
+		RunReadQuotaDiagnosticScenario("curl", false, range);
+	}
+	SECTION("shared curl") {
+		RunReadQuotaDiagnosticScenario("curl", true, range);
+	}
+}
+
 TEST_CASE("HTTPFS retries transient S3 RequestTimeout across request types", "[httpfs][s3][upload]") {
 	SECTION("httplib") {
 		RunAllTransientRetryScenarios("httplib");
@@ -1226,13 +1306,13 @@ TEST_CASE("HTTPFS retries transient S3 RequestTimeout across request types", "[h
 		RunAllTransientRetryScenarios("curl");
 	}
 	SECTION("httplib retries RequestTimeout on a fresh connection") {
-		RunFreshConnectionRetryScenario("httplib", false);
+		RunFreshConnectionRetryScenario("httplib", false, GENERATE(0, 3));
 	}
 	SECTION("session-local curl retries RequestTimeout on a fresh connection") {
-		RunFreshConnectionRetryScenario("curl", false);
+		RunFreshConnectionRetryScenario("curl", false, GENERATE(0, 3));
 	}
 	SECTION("shared curl retries RequestTimeout on a fresh connection") {
-		RunFreshConnectionRetryScenario("curl", true);
+		RunFreshConnectionRetryScenario("curl", true, GENERATE(0, 3));
 	}
 }
 
@@ -1627,13 +1707,20 @@ static void RunParallelGlobExhaustedThrottlingTest(const string &client_implemen
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
 	REQUIRE(result->HasError());
-	REQUIRE(StringUtil::Contains(result->GetError(), "503"));
+	REQUIRE(result->GetErrorType() == ExceptionType::HTTP);
+	const auto &message = result->GetError();
+	INFO(message);
+	REQUIRE(StringUtil::Contains(message, "503"));
+	REQUIRE(StringUtil::Contains(message, "SlowDown"));
+	const auto host = "http://" + server.Endpoint();
+	REQUIRE(
+	    StringUtil::Contains(message, "retry quota for '" + host + "' exhausted: requests to this host keep failing"));
+	REQUIRE(message.find("retry quota") == message.rfind("retry quota"));
 
 	// Sixteen parallel requests and one sequential re-issue, cut short by the host's retry quota.
 	REQUIRE(CountListObservations(observations, 200) == 2);
 	auto quota_retries = HTTPRetryQuota::INITIAL_CAPACITY / HTTPRetryQuota::RETRY_COST;
 	REQUIRE(CountListObservations(observations, 503) == idx_t(16 + 1 + quota_retries));
-	REQUIRE(StringUtil::Contains(result->GetError(), "retry quota"));
 	REQUIRE(CountShrinkWarnings(con) >= 1);
 }
 
@@ -1740,7 +1827,7 @@ TEST_CASE("S3 parallel glob does not reissue thrown throttling errors", "[httpfs
 	CHECK(CountShrinkWarnings(con) == 0);
 }
 
-TEST_CASE("S3 parallel glob preserves serialized request errors without reissuing", "[httpfs][s3][retry]") {
+TEST_CASE("S3 parallel glob reports request-error text without extra listing retries", "[httpfs][s3][retry]") {
 	class FailingListHTTPUtil : public HTTPFSCurlUtil {
 	public:
 		explicit FailingListHTTPUtil(DatabaseInstance &db) : HTTPFSCurlUtil(false, &db) {
@@ -1748,10 +1835,10 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 
 		unique_ptr<HTTPResponse> SendRequest(BaseRequest &request, unique_ptr<HTTPClient> &client) override {
 			if (StringUtil::Contains(request.url, "d05")) {
-				// Inject a final outcome, bypassing core's transport retries.
+				// Each injected attempt goes through core's transport retries.
 				prefix_attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
-				response->request_error = request_error;
+				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
 				return response;
 			}
 			return HTTPFSCurlUtil::SendRequest(request, client);
@@ -1761,10 +1848,8 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 		std::atomic<idx_t> prefix_attempts {0};
 	};
 
-	const auto type = ExceptionType::HTTP;
-	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, type,
+	const Exception original({{"status_code", "503"}, {"header_x-request-id", "listing-42"}}, ExceptionType::HTTP,
 	                         "injected listing failure");
-	const ErrorData expected(original);
 	MockS3Server server(MakeTreeListConfig());
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -1779,12 +1864,16 @@ TEST_CASE("S3 parallel glob preserves serialized request errors without reissuin
 		try {
 			files->GetAllFiles();
 		} catch (const std::exception &ex) {
-			CHECK(ErrorData(ex).ExtraInfo() == expected.ExtraInfo());
+			CHECK(ErrorData(ex).ExtraInfo().empty());
 			throw;
 		}
 	};
-	REQUIRE_THROWS_MATCHES(list(), std::exception, ExceptionMatches(type, Catch::Equals("injected listing failure")));
-	CHECK(provider->prefix_attempts.load() == 1);
+	const auto expected_message =
+	    "UNKNOWN: " + provider->request_error + " (retry limit reached) error for HTTP GET to '";
+	REQUIRE_THROWS_MATCHES(list(), std::exception,
+	                       ExceptionMatches(ExceptionType::IO, Catch::StartsWith(expected_message)));
+	// One initial send and two core retries, with no additional listing-level reissue.
+	CHECK(provider->prefix_attempts.load() == 3);
 	con.Rollback();
 	CHECK(CountShrinkWarnings(con) == 0);
 }

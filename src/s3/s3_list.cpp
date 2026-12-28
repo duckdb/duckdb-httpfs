@@ -87,8 +87,7 @@ static S3ListRequestResult RequestS3List(EncryptionUtil &encryption_util, HTTPRe
 
 struct S3GlobResult : public LazyMultiFileList {
 public:
-	S3GlobResult(S3FileSystem &fs_p, const string &path, optional_ptr<FileOpener> opener,
-	             const S3AuthResolveOptions &options);
+	S3GlobResult(S3FileSystem &fs_p, const string &path, Context &context, const S3AuthResolveOptions &options);
 
 protected:
 	bool ExpandNextPath() const override;
@@ -125,11 +124,11 @@ private:
 	void AppendMatchingFiles(idx_t count) const;
 
 private:
-	//! The client of the opener (if any): used to schedule the listing tasks and to log
-	optional_ptr<ClientContext> context;
+	//! The client of the context (if any): used to schedule the listing tasks
+	optional_ptr<ClientContext> client_context;
 	S3FileSystem &fs;
 	string glob_pattern;
-	optional_ptr<FileOpener> opener;
+	Context &context;
 	mutable bool finished = false;
 	shared_ptr<HTTPRequestSession> request_session;
 	string shared_path;
@@ -164,22 +163,18 @@ private:
 	PrefixResult &result;
 };
 
-S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, optional_ptr<FileOpener> opener,
+S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, Context &context,
                            const S3AuthResolveOptions &options)
-    : LazyMultiFileList(FileOpener::TryGetContext(opener)),
-      context(Context::TryGetClientContext(FileOpener::TryGetContext(opener))), fs(fs_p), glob_pattern(glob_pattern_p),
-      opener(opener) {
-	if (!opener) {
-		throw InternalException("Cannot S3 Glob without FileOpener");
-	}
+    : LazyMultiFileList(&context), client_context(context.TryGetClientContext()), fs(fs_p),
+      glob_pattern(glob_pattern_p), context(context) {
 	Value list_concurrency;
-	if (FileOpener::TryGetCurrentSetting(opener, "s3_list_concurrency", list_concurrency)) {
+	if (context.TryGetCurrentSetting("s3_list_concurrency", list_concurrency)) {
 		max_list_concurrency = MaxValue<idx_t>(list_concurrency.GetValue<idx_t>(), 1);
 	}
-	FileOpenerInfo info(glob_pattern);
+	FileLookupInfo info(glob_pattern);
 
 	// Trim any query parameters from the string
-	auto s3_auth_params = S3AuthResolver::Resolve(opener, info, options);
+	auto s3_auth_params = S3AuthResolver::Resolve(context, info, options);
 
 	// In url compatibility mode, we ignore globs allowing users to query files with the glob chars
 	if (s3_auth_params.GetURLParams().compatibility_mode) {
@@ -205,7 +200,7 @@ S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, opt
 
 	shared_path = parsed_glob_url.substr(0, first_wildcard_pos);
 
-	request_session = S3RequestExecutor::CreateSession(opener, info.file, s3_auth_params);
+	request_session = S3RequestExecutor::CreateSession(context, info.file, s3_auth_params);
 }
 
 bool S3GlobResult::ExpandNextPath() const {
@@ -234,7 +229,7 @@ bool S3GlobResult::ExpandNextPath() const {
 
 S3ListRequestResult S3GlobResult::Request(const string &path, const string &continuation_token, S3ListMode mode,
                                           optional_ptr<const string> prefix) const {
-	if (context && context->IsInterrupted()) {
+	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
 	return RequestS3List(fs.GetEncryptionUtil(), *request_session, path, continuation_token, mode, {}, prefix);
@@ -271,8 +266,7 @@ vector<S3GlobResult::Entry> S3GlobResult::ConvertPage(const S3ListObjectsV2Resul
 }
 
 idx_t S3GlobResult::GetConcurrency() const {
-	auto client_context = context;
-	const auto threads = client_context ? TaskScheduler::GetScheduler(*client_context).NumberOfAsyncThreads() + 1 : 1;
+	const auto threads = client_context ? context.GetTaskScheduler().NumberOfAsyncThreads() + 1 : 1;
 	return MinValue<idx_t>(threads, max_list_concurrency);
 }
 
@@ -289,8 +283,8 @@ void S3GlobResult::AdaptListWindow(const vector<PrefixResult> &results) const {
 	} else {
 		list_window = MinValue<idx_t>(list_window + 1, GetConcurrency());
 	}
-	if (list_window < previous_window && context) {
-		DUCKDB_LOG_WARNING(*context,
+	if (list_window < previous_window) {
+		DUCKDB_LOG_WARNING(context,
 		                   "S3 throttled listing requests for glob \"%s\" - reducing concurrent list requests from "
 		                   "%llu to %llu",
 		                   glob_pattern, static_cast<unsigned long long>(previous_window),
@@ -319,7 +313,6 @@ void S3GlobResult::PrefetchPrefixes(idx_t limit) const {
 		// Serial failures do not get the extra reissue reserved for parallel requests.
 		results[0].listing.ThrowIfError();
 	} else {
-		auto client_context = context;
 		TaskExecutor executor(*client_context, TaskSchedulerType::ASYNC);
 		for (idx_t i = 0; i < count; i++) {
 			executor.ScheduleTask(make_uniq<ListPrefixTask>(executor, *this, entries[pending[i]], results[i]));
@@ -400,7 +393,7 @@ bool S3GlobResult::ShouldInvestigateRecursiveGlob() const {
 		return false;
 	}
 	Value value;
-	if (!FileOpener::TryGetCurrentSetting(opener, "s3_allow_recursive_globbing", value)) {
+	if (!context.TryGetCurrentSetting("s3_allow_recursive_globbing", value)) {
 		return true;
 	}
 	return value.GetValue<bool>();
@@ -461,18 +454,18 @@ void S3GlobResult::AppendMatchingFiles(idx_t count) const {
 	                      std::make_move_iterator(matched.end()));
 }
 
-unique_ptr<MultiFileList> S3FileSystem::GlobFilesExtended(const string &path, const FileGlobInput &input,
-                                                          optional_ptr<FileOpener> opener) {
-	return make_uniq<S3GlobResult>(*this, path, opener, S3AuthResolveOptions::ForOperation(opener));
+unique_ptr<MultiFileList> S3FileSystem::GlobFilesExtended(Context &context, const string &path,
+                                                          const FileGlobInput &input) {
+	return make_uniq<S3GlobResult>(*this, path, context, S3AuthResolveOptions::ForOperation(context));
+}
+
+bool S3FileSystem::ListFilesExtended(Context &context, const string &directory,
+                                     const std::function<void(OpenFileInfo &info)> &callback) {
+	return ListFilesExtended(directory, callback, context, S3AuthResolveOptions::ForOperation(context));
 }
 
 bool S3FileSystem::ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-                                     optional_ptr<FileOpener> opener) {
-	return ListFilesExtended(directory, callback, opener, S3AuthResolveOptions::ForOperation(opener));
-}
-
-bool S3FileSystem::ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-                                     optional_ptr<FileOpener> opener, const S3AuthResolveOptions &options) {
+                                     Context &context, const S3AuthResolveOptions &options) {
 	string trimmed_dir = directory;
 	auto sep = PathSeparator(trimmed_dir);
 	StringUtil::RTrim(trimmed_dir, sep);
@@ -483,7 +476,7 @@ bool S3FileSystem::ListFilesExtended(const string &directory, const std::functio
 		                  "use a directory without '?' or path normalization%s",
 		                  hint);
 	}
-	auto glob_res = make_uniq<S3GlobResult>(*this, glob_path, opener, options);
+	auto glob_res = make_uniq<S3GlobResult>(*this, glob_path, context, options);
 
 	if (glob_res->GetExpandResult() == FileExpandResult::NO_FILES) {
 		return false;

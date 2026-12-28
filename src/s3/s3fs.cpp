@@ -209,17 +209,16 @@ BufferManager &S3FileSystem::GetBufferManager() {
 	return buffer_manager;
 }
 
-unique_ptr<HTTPFileHandle> S3FileSystem::CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-                                                      optional_ptr<FileOpener> opener) {
-	FileOpenerInfo info(file);
-	auto auth_params = S3AuthResolver::Resolve(opener, info);
+unique_ptr<HTTPFileHandle> S3FileSystem::CreateHandle(const OpenFileInfo &file, FileOpenFlags flags, Context &context) {
+	FileLookupInfo info(file);
+	auto auth_params = S3AuthResolver::Resolve(context, info);
 
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	auto request_session = HTTPRequestSession::Create(context, info);
 	S3UploadConfig upload_config;
 	optional<S3MultipartUploadPolicy> multipart_upload_policy;
 	if (flags.OpenForWriting()) {
 		multipart_upload_policy = auth_params.GetProvider().GetMultipartUploadPolicy();
-		upload_config = S3UploadConfig::ReadFrom(opener, *multipart_upload_policy);
+		upload_config = S3UploadConfig::ReadFrom(context, *multipart_upload_policy);
 	}
 
 	return make_uniq<S3FileHandle>(*this, file, flags, std::move(request_session), auth_params, upload_config,
@@ -245,22 +244,22 @@ HTTPMetadataCacheEntry S3FileHandle::GetCacheEntry() const {
 	return result;
 }
 
-void S3FileHandle::Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener) {
-	auto context = Context::TryGetClientContext(FileOpener::TryGetContext(opener));
-	auto refresh_enabled = S3RequestExecutor::CredentialRefreshEnabled(opener);
+void S3FileHandle::Initialize(const OpenFileInfo &file, Context &context) {
+	auto client_context = context.TryGetClientContext();
+	auto refresh_enabled = S3RequestExecutor::CredentialRefreshEnabled(context);
 	{
 		auto captured = request_session->Capture();
 		auto &snapshot = captured.snapshot->Cast<S3RequestSnapshot>();
 		weak_ptr<ClientContext> weak_context;
-		if (context && refresh_enabled) {
-			weak_context = context->shared_from_this();
+		if (client_context && refresh_enabled) {
+			weak_context = client_context->shared_from_this();
 		}
 		auto replacement = snapshot.Copy();
 		replacement->client_context = std::move(weak_context);
 		replacement->credential_refresh_enabled = refresh_enabled;
 		request_session->TryPublish(captured.snapshot, std::move(replacement));
 	}
-	HTTPFileHandle::Initialize(file, opener);
+	HTTPFileHandle::Initialize(file, context);
 }
 
 bool S3FileSystem::CanHandleFile(const string &fpath) {
@@ -284,7 +283,7 @@ FileWriteMode S3FileSystem::GetWriteMode(FileHandle &) {
 	return FileWriteMode::CONCURRENT_SEQUENTIAL;
 }
 
-bool S3FileSystem::DirectoryExists(const string &, optional_ptr<FileOpener>) {
+bool S3FileSystem::DirectoryExists(Context &context, const string &) {
 	return true;
 }
 

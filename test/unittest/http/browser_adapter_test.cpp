@@ -5,7 +5,7 @@
 #include "http/http_test_helper.hpp"
 #include "http/httpfs_client.hpp"
 #include "s3/s3_test_helper.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
 #include "duckdb/main/config.hpp"
 
 namespace duckdb {
@@ -31,10 +31,9 @@ public:
 		return "WasmHTTPUtils";
 	}
 
-	unique_ptr<HTTPParams> InitializeParameters(optional_ptr<FileOpener> opener,
-	                                            optional_ptr<FileOpenerInfo> info) override {
+	unique_ptr<HTTPParams> InitializeParameters(Context &context, optional_ptr<FileLookupInfo> info) override {
 		observations.parameter_initializations++;
-		return HTTPUtil::InitializeParameters(opener, info);
+		return HTTPUtil::InitializeParameters(context, info);
 	}
 
 	unique_ptr<HTTPClient> InitializeClient(HTTPParams &params, const string &proto_host_port) override {
@@ -79,10 +78,10 @@ TEST_CASE("HTTPFS owns browser parameters and preserves its provider", "[httpfs]
 		HTTPTestHelper::RequireQueryOk(
 		    con, "CREATE SECRET browser_headers (TYPE HTTP, EXTRA_HTTP_HEADERS MAP {'X-Secret': 'secret'})");
 		HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-		ClientContextFileOpener opener(con.context->GetContext());
-		FileOpenerInfo info;
+		Context &context = con.context->GetContext();
+		FileLookupInfo info;
 		info.file.path = server.HTTPPath();
-		auto session = HTTPRequestSession::Create(&opener, &info);
+		auto session = HTTPRequestSession::Create(context, &info);
 		auto snapshot = session->Capture().snapshot;
 		REQUIRE(&snapshot->Params().http_util == &adapter);
 		REQUIRE(snapshot->Params().force_download_threshold == 123);

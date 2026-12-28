@@ -348,11 +348,10 @@ S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t da
 }
 
 string S3UploadSession::InitializeMultipartUpload(FailureDisposition &disposition) {
-	string result;
 	// An upload may be created even if its ID never reaches us.
 	disposition = FailureDisposition::AMBIGUOUS;
 	auto request_result = s3fs.get().PostRequest(*request_session, S3RequestOperation::CREATE_MULTIPART_UPLOAD, path,
-	                                             result, nullptr, 0, S3RequestQuery({{"uploads", ""}}));
+	                                             nullptr, 0, S3RequestQuery({{"uploads", ""}}));
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
 	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
@@ -362,7 +361,7 @@ string S3UploadSession::InitializeMultipartUpload(FailureDisposition &dispositio
 	}
 
 	S3XMLResponse parsed_response;
-	if (!S3XMLResponseParser::TryParse(result, parsed_response)) {
+	if (!S3XMLResponseParser::TryParse(response->body, parsed_response)) {
 		throw IOException("S3 multipart upload initialization for \"%s\" returned malformed XML.",
 		                  request_context.display_url);
 	}
@@ -520,12 +519,11 @@ void S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
 	auto completion_body = S3XMLWriter::WriteCompleteMultipartUploadRequest(snapshot.etags);
 
 	S3RequestQuery query {{"uploadId", *snapshot.upload_id}};
-	string result;
 	// Completion may succeed even if receiving or processing its response fails.
 	// Only a complete rejection permits abort.
 	disposition = FailureDisposition::AMBIGUOUS;
 	auto request_result =
-	    s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path, result,
+	    s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path,
 	                           const_data_ptr_cast(completion_body.data()), completion_body.size(), query);
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
@@ -536,7 +534,7 @@ void S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
 	}
 
 	S3XMLResponse parsed_response;
-	if (!S3XMLResponseParser::TryParse(result, parsed_response)) {
+	if (!S3XMLResponseParser::TryParse(response->body, parsed_response)) {
 		throw IOException("S3 multipart upload completion for \"%s\" returned malformed XML.",
 		                  request_context.display_url);
 	}

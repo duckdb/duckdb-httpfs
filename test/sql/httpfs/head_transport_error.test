@@ -30,7 +30,7 @@ CALL enable_logging('HTTP');
 statement error
 SELECT * FROM read_blob('s3://transport-errors/head.bin?s3_secret_access_key=private-parameter');
 ----
-<REGEX>:.*IO Error: transport failure: .* error for HTTP HEAD to 's3://transport-errors/head.bin'.*
+<REGEX>:.*IO Error: .* error for HTTP HEAD to 's3://transport-errors/head.bin'.*
 
 query TI
 SELECT request.type, count(*) FROM duckdb_logs_parsed('HTTP')

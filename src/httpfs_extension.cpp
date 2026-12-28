@@ -1,4 +1,6 @@
 #include "httpfs_extension.hpp"
+#include "duckdb/common/virtual_file_system.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "http/httpfs_client.hpp"
 #include "http/http_settings.hpp"
 #include "create_secret_functions.hpp"
