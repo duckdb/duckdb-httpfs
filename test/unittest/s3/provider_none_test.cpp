@@ -30,7 +30,7 @@ static string ReadObject(Connection &con, const string &path, idx_t size) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
 	string result(size, '\0');
-	handle->Read(QueryContext(*con.context), &result[0], result.size(), 0);
+	handle->Read(*con.context, &result[0], result.size(), 0);
 	return result;
 }
 
