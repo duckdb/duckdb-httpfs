@@ -86,6 +86,8 @@ private:
 private:
 	//! Immutable object selection; response metadata cannot replace an explicit version
 	const HTTPObjectVersion requested_version;
+	//! Opened from listing metadata without a HEAD, directly or through a cache entry
+	bool opened_from_listing;
 
 	//! Upload lifetime and concurrent callers
 	annotated_mutex upload_lock;
@@ -156,6 +158,14 @@ private:
 	                       Context &context, const S3AuthResolveOptions &options);
 	S3RequestResult RunS3BulkDeleteRequest(HTTPRequestSession &session, const string &secret_lookup_url,
 	                                       const string &body, idx_t key_count);
+
+	static bool CanLearnListedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config);
+	//! Stores the version ID of a listed file's successful If-Match read for the file's later reads
+	static void LearnListedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config,
+	                               const HTTPResponse &response);
+	using RunRead = std::function<HTTPRequestResult(const HTTPReadConfig &read_config)>;
+	//! With s3_version_id_pinning, pins a listed file's reads to the version ID its first If-Match read returned
+	HTTPRequestResult ReadLearnedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config, const RunRead &run);
 
 	//! Database-owned buffer manager.
 	BufferManager &buffer_manager;

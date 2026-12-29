@@ -2,6 +2,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/string_util.hpp"
 
@@ -371,7 +372,7 @@ public:
 	}
 
 	explicit Impl(MockS3ServerConfig config_p)
-	    : config(std::move(config_p)), live_generation(config.object.generation),
+	    : config(std::move(config_p)), live_generation(config.object.generation), live_version(config.object.version),
 	      server_owner(CreateServer(config.use_ssl)), server(*server_owner) {
 		uploaded_object = config.upload.initial_published_object;
 		remaining_put_failures = config.failures.transient_put_failures;
@@ -497,6 +498,46 @@ public:
 			full_get_released = true;
 		}
 		full_get_release.notify_all();
+	}
+
+	void HoldNextObjectGet(MockS3GetHold point) DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_lock_guard<annotated_mutex> lock(held_get_lock);
+		held_get_point = point;
+		held_get_seen = false;
+		held_get_released = false;
+	}
+
+	//! Claims a hold armed by HoldNextObjectGet at this point
+	bool TakeObjectGetHold(MockS3GetHold point) DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_lock_guard<annotated_mutex> lock(held_get_lock);
+		if (!held_get_point || *held_get_point != point) {
+			return false;
+		}
+		held_get_point.reset();
+		return true;
+	}
+
+	//! Blocks a claimed GET until ReleaseObjectGet
+	void HoldObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_unique_lock<annotated_mutex> lock(held_get_lock);
+		held_get_seen = true;
+		held_get_started.notify_all();
+		held_get_release.wait_for(lock, std::chrono::seconds(5),
+		                          [this]() DUCKDB_REQUIRES(held_get_lock) { return held_get_released; });
+	}
+
+	bool WaitForObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_unique_lock<annotated_mutex> lock(held_get_lock);
+		return held_get_started.wait_for(lock, std::chrono::seconds(5),
+		                                 [this]() DUCKDB_REQUIRES(held_get_lock) { return held_get_seen; });
+	}
+
+	void ReleaseObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		{
+			annotated_lock_guard<annotated_mutex> lock(held_get_lock);
+			held_get_released = true;
+		}
+		held_get_release.notify_all();
 	}
 
 	bool MatchesRefreshTarget(const httplib::Request &request) const {
@@ -649,6 +690,102 @@ public:
 		for (const auto &header : config.metadata.response_headers) {
 			response.set_header(header.first, header.second);
 		}
+	}
+
+	bool IsVersioned() const {
+		return !config.object.versions.empty();
+	}
+
+	//! The S3 version selected by versionId, or the live one
+	string GetS3Version(const httplib::Request &request) const {
+		if (request.has_param("versionId")) {
+			return GetParameter(request, "versionId");
+		}
+		annotated_lock_guard<annotated_mutex> guard(generation_lock);
+		return live_version;
+	}
+
+	void SetVersionHeaders(httplib::Response &response, const string &version_id,
+	                       const MockS3ObjectVersion &version) const {
+		response.set_header("Accept-Ranges", "bytes");
+		response.set_header("ETag", version.etag);
+		response.set_header("x-amz-version-id", version_id);
+	}
+
+	void HandleVersionedObject(const httplib::Request &request, httplib::Response &response) {
+		auto version_id = GetS3Version(request);
+		auto entry = config.object.versions.find(version_id);
+		if (entry == config.object.versions.end()) {
+			response.status = 404;
+			Record(request, response.status);
+			return;
+		}
+		const auto &version = entry->second;
+		if (request.has_header("If-Match") && GetHeader(request, "If-Match") != version.etag) {
+			response.status = 412;
+			Record(request, response.status);
+			return;
+		}
+		SetVersionHeaders(response, version_id, version);
+		if (request.method == "HEAD") {
+			response.status = 200;
+			response.set_header("Content-Length", std::to_string(version.data.size()));
+			Record(request, response.status);
+			return;
+		}
+		auto range = GetHeader(request, "Range");
+		if (range.empty()) {
+			response.status = 200;
+			response.set_content(version.data, "application/octet-stream");
+			Record(request, response.status);
+			return;
+		}
+		idx_t range_start;
+		idx_t range_end;
+		if (!ParseRange(range, version.data.size(), range_start, range_end)) {
+			response.status = 416;
+			Record(request, response.status);
+			return;
+		}
+		// httplib applies the Range header to the full body
+		response.status = 206;
+		if (request.method == "GET" && TakeObjectGetHold(MockS3GetHold::AFTER_HEADERS)) {
+			// Clients see the headers once body bytes arrive, so send one before holding the rest
+			response.set_content_provider(version.data.size(), "application/octet-stream",
+			                              [this, &version](size_t offset, size_t length, httplib::DataSink &sink) {
+				                              if (!sink.write(version.data.data() + offset, 1)) {
+					                              return false;
+				                              }
+				                              HoldObjectGet();
+				                              return length == 1 ||
+				                                     sink.write(version.data.data() + offset + 1, length - 1);
+			                              });
+		} else {
+			response.set_content(version.data, "application/octet-stream");
+		}
+		Record(request, response.status);
+	}
+
+	void SendVersionedList(const httplib::Request &request, httplib::Response &response) const {
+		string live;
+		{
+			annotated_lock_guard<annotated_mutex> guard(generation_lock);
+			live = live_version;
+		}
+		const auto &live_object = config.object.versions.at(live);
+		response.status = 200;
+		response.set_content(StringUtil::Format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+		                                        "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+		                                        "<Name>%s</Name><IsTruncated>false</IsTruncated>"
+		                                        "<Contents><Key>%s</Key>"
+		                                        "<LastModified>2026-10-13T12:00:00.000Z</LastModified>"
+		                                        "<ETag>%s</ETag><Size>%llu</Size></Contents>"
+		                                        "</ListBucketResult>",
+		                                        config.object.bucket, config.object.key,
+		                                        StringUtil::Replace(live_object.etag, "\"", "&quot;"),
+		                                        static_cast<unsigned long long>(live_object.data.size())),
+		                     "application/xml");
+		Record(request, response.status);
 	}
 
 	string GetResponseETag() const {
@@ -1424,6 +1561,10 @@ public:
 				SendS3Error400(request, response, config.failures.failure_is_request_timeout);
 				return httplib::Server::HandlerResponse::Handled;
 			}
+			if (IsVersioned()) {
+				HandleVersionedObject(request, response);
+				return httplib::Server::HandlerResponse::Handled;
+			}
 			auto generation = GetGeneration(request);
 			auto data = GetObjectData(generation);
 			if (!data) {
@@ -1457,6 +1598,13 @@ public:
 			if (remaining_get_failures.load() > 0) {
 				remaining_get_failures--;
 				SendS3Error400(request, response, config.failures.failure_is_request_timeout);
+				return;
+			}
+			if (IsVersioned()) {
+				if (TakeObjectGetHold(MockS3GetHold::BEFORE_RESPONSE)) {
+					HoldObjectGet();
+				}
+				HandleVersionedObject(request, response);
 				return;
 			}
 			if (config.metadata.enforce_if_match && GetHeader(request, "If-Match") != GetResponseETag()) {
@@ -1665,6 +1813,10 @@ public:
 				SendMalformedListObjectsSuccess(request, response);
 				return;
 			}
+			if (IsVersioned()) {
+				SendVersionedList(request, response);
+				return;
+			}
 			SendListObjectsSuccess(request, response);
 		};
 		server.Get(bucket_path, list_objects);
@@ -1728,6 +1880,7 @@ public:
 	MockS3ServerConfig config;
 	mutable annotated_mutex generation_lock;
 	string live_generation DUCKDB_GUARDED_BY(generation_lock);
+	string live_version DUCKDB_GUARDED_BY(generation_lock);
 	unique_ptr<httplib::Server> server_owner;
 	httplib::Server &server;
 	std::thread server_thread;
@@ -1802,6 +1955,14 @@ public:
 	std::condition_variable full_get_release;
 	bool full_get_seen DUCKDB_GUARDED_BY(full_get_lock) = false;
 	bool full_get_released DUCKDB_GUARDED_BY(full_get_lock) = false;
+
+	//! Coordination for a GET held by HoldNextObjectGet
+	annotated_mutex held_get_lock;
+	std::condition_variable held_get_started;
+	std::condition_variable held_get_release;
+	optional<MockS3GetHold> held_get_point DUCKDB_GUARDED_BY(held_get_lock);
+	bool held_get_seen DUCKDB_GUARDED_BY(held_get_lock) = false;
+	bool held_get_released DUCKDB_GUARDED_BY(held_get_lock) = false;
 };
 
 MockS3Server::MockS3Server(MockS3ServerConfig config) : impl(make_uniq<Impl>(std::move(config))) {
@@ -1830,6 +1991,12 @@ void MockS3Server::SetObjectGeneration(const string &generation) {
 	D_ASSERT(impl->config.object.generations.count(generation));
 	annotated_lock_guard<annotated_mutex> guard(impl->generation_lock);
 	impl->live_generation = generation;
+}
+
+void MockS3Server::SetObjectVersion(const string &version_id) {
+	D_ASSERT(impl->config.object.versions.count(version_id));
+	annotated_lock_guard<annotated_mutex> guard(impl->generation_lock);
+	impl->live_version = version_id;
 }
 
 string MockS3Server::UploadedObject() const {
@@ -1874,6 +2041,22 @@ bool MockS3Server::WaitForFullGet() {
 
 void MockS3Server::ReleaseFullGet() {
 	impl->ReleaseFullGet();
+}
+
+void MockS3Server::FailNextObjectGets(idx_t count) {
+	impl->remaining_get_failures = count;
+}
+
+void MockS3Server::HoldNextObjectGet(MockS3GetHold point) {
+	impl->HoldNextObjectGet(point);
+}
+
+bool MockS3Server::WaitForObjectGet() {
+	return impl->WaitForObjectGet();
+}
+
+void MockS3Server::ReleaseObjectGet() {
+	impl->ReleaseObjectGet();
 }
 
 string MockS3DigestBody(const string &body) {

@@ -36,7 +36,7 @@ S3FileHandle::S3FileHandle(BaseFileSystem &fs, const OpenFileInfo &file, FileOpe
     : HTTPFileHandle(fs, file, flags, std::move(request_session_p),
                      file.extended_info ? auth_params_p.GetProvider().ReadObjectVersion(*file.extended_info)
                                         : HTTPObjectVersion()),
-      requested_version(S3Url::Parse(file.path, auth_params_p).GetObjectVersion()) {
+      requested_version(S3Url::Parse(file.path, auth_params_p).GetObjectVersion()), opened_from_listing(initialized) {
 	if (flags.OpenForWriting() && requested_version.IsSet()) {
 		throw NotImplementedException("%s is only supported for reading",
 		                              S3Provider::GetVersionParameterName(requested_version.GetType()));
@@ -232,6 +232,9 @@ void S3FileHandle::InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_
 	if (entry != cache_entry.properties.end()) {
 		SetRegion(entry->second);
 	}
+	if (cache_entry.properties.count("s3_from_listing")) {
+		opened_from_listing = true;
+	}
 }
 
 HTTPMetadataCacheEntry S3FileHandle::GetCacheEntry() const {
@@ -241,6 +244,9 @@ HTTPMetadataCacheEntry S3FileHandle::GetCacheEntry() const {
 	if (snapshot.region_redirected) {
 		D_ASSERT(!snapshot.auth_params.GetCredentials().region.empty());
 		result.properties["s3_region"] = snapshot.auth_params.GetCredentials().region;
+	}
+	if (opened_from_listing) {
+		result.properties["s3_from_listing"] = "true";
 	}
 	return result;
 }

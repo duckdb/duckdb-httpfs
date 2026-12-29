@@ -303,8 +303,10 @@ void S3Settings::Register(DBConfig &config) {
 	config.AddExtensionOption("s3_uploader_max_filesize", "Maximum size of an S3 upload", LogicalType::VARCHAR, "80GB");
 	config.AddExtensionOption("s3_uploader_max_parts_per_file", "Maximum number of parts in an S3 multipart upload",
 	                          LogicalType::UBIGINT, Value::UBIGINT(10000));
-	config.AddExtensionOption("s3_version_id_pinning", "Pin S3 reads to a specific object version for consistency",
-	                          LogicalType::BOOLEAN, Value(false));
+	config.AddExtensionOption(
+	    "s3_version_id_pinning",
+	    "Pin S3 reads to a specific object version for consistency; requires the s3:GetObjectVersion permission",
+	    LogicalType::BOOLEAN, Value(false));
 	config.AddExtensionOption("merge_http_secret_into_s3_request", "Merges HTTP secret parameters into S3 requests",
 	                          LogicalType::BOOLEAN, Value(true));
 	config.AddExtensionOption("httpfs_enable_credential_refresh", "Enable credential refresh for HTTPFS S3 secrets",

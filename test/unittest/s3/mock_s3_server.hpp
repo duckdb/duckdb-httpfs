@@ -45,6 +45,14 @@ enum class MockS3MultipartGeometry : uint8_t { FLEXIBLE, FIXED_EQUAL };
 
 enum class MockS3ETagBehavior : uint8_t { VALUE, EMPTY, OMIT };
 
+//! Where a held versioned GET waits: before any response, or after its headers and first body byte
+enum class MockS3GetHold : uint8_t { BEFORE_RESPONSE, AFTER_HEADERS };
+
+struct MockS3ObjectVersion {
+	string etag;
+	string data;
+};
+
 struct MockS3ObjectConfig {
 	string bucket = "refresh-bucket";
 	string key = "object.bin";
@@ -53,6 +61,10 @@ struct MockS3ObjectConfig {
 	unordered_map<string, string> generations;
 	//! Initial live generation; empty uses the unversioned data above
 	string generation;
+	//! S3 object versions by version ID; when set, they replace the data and metadata ETag above
+	unordered_map<string, MockS3ObjectVersion> versions;
+	//! Initial live S3 version ID
+	string version;
 };
 
 //! How a region redirect names the bucket's region: the x-amz-bucket-region header on a 301, or the Region in
@@ -326,6 +338,7 @@ public:
 	string S3Path() const;
 	const string &ObjectData() const;
 	void SetObjectGeneration(const string &generation);
+	void SetObjectVersion(const string &version_id);
 	string UploadedObject() const;
 	string CompletionBody() const;
 	vector<MockS3RequestObservation> Observations() const;
@@ -337,6 +350,12 @@ public:
 	void ReleaseMultipartInitialization();
 	bool WaitForFullGet();
 	void ReleaseFullGet();
+	//! Fail the next count object GETs with a 400
+	void FailNextObjectGets(idx_t count);
+	//! Hold the next versioned object GET until ReleaseObjectGet
+	void HoldNextObjectGet(MockS3GetHold point = MockS3GetHold::BEFORE_RESPONSE);
+	bool WaitForObjectGet();
+	void ReleaseObjectGet();
 
 private:
 	struct Impl;
