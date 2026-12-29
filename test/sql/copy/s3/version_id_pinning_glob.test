@@ -30,7 +30,7 @@ foreach name a b
 
 statement ok
 COPY (SELECT i, md5(i::VARCHAR) AS s FROM range(100000) tbl(i))
-TO 's3://test-bucket/root-dir/version_pinning_glob/${name}.parquet' (ROW_GROUP_SIZE 10000);
+TO 's3://test-bucket/root-dir/version_pinning_glob/{name}.parquet' (ROW_GROUP_SIZE 10000);
 
 endloop
 

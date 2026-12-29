@@ -499,6 +499,40 @@ public:
 		full_get_release.notify_all();
 	}
 
+	void HoldNextObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_lock_guard<annotated_mutex> lock(held_get_lock);
+		hold_next_get = true;
+		held_get_seen = false;
+		held_get_released = false;
+	}
+
+	//! Blocks a GET armed by HoldNextObjectGet until ReleaseObjectGet
+	void WaitIfObjectGetHeld() DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_unique_lock<annotated_mutex> lock(held_get_lock);
+		if (!hold_next_get) {
+			return;
+		}
+		hold_next_get = false;
+		held_get_seen = true;
+		held_get_started.notify_all();
+		held_get_release.wait_for(lock, std::chrono::seconds(5),
+		                          [this]() DUCKDB_REQUIRES(held_get_lock) { return held_get_released; });
+	}
+
+	bool WaitForObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_unique_lock<annotated_mutex> lock(held_get_lock);
+		return held_get_started.wait_for(lock, std::chrono::seconds(5),
+		                                 [this]() DUCKDB_REQUIRES(held_get_lock) { return held_get_seen; });
+	}
+
+	void ReleaseObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		{
+			annotated_lock_guard<annotated_mutex> lock(held_get_lock);
+			held_get_released = true;
+		}
+		held_get_release.notify_all();
+	}
+
 	bool MatchesRefreshTarget(const httplib::Request &request) const {
 		auto range = GetHeader(request, "Range");
 		switch (config.auth.refresh_target) {
@@ -713,11 +747,6 @@ public:
 	}
 
 	void SendVersionedList(const httplib::Request &request, httplib::Response &response) const {
-		if (request.target.find("list-type=2") == string::npos) {
-			response.status = 404;
-			Record(request, response.status);
-			return;
-		}
 		string live;
 		{
 			annotated_lock_guard<annotated_mutex> guard(generation_lock);
@@ -1501,10 +1530,6 @@ public:
 				SendAuthFailure(request, response);
 				return httplib::Server::HandlerResponse::Handled;
 			}
-			if (IsVersioned()) {
-				HandleVersionedObject(request, response);
-				return httplib::Server::HandlerResponse::Handled;
-			}
 			if (remaining_head_not_found.load() > 0) {
 				remaining_head_not_found--;
 				response.status = 404;
@@ -1514,6 +1539,10 @@ public:
 			if (remaining_head_failures.load() > 0) {
 				remaining_head_failures--;
 				SendS3Error400(request, response, config.failures.failure_is_request_timeout);
+				return httplib::Server::HandlerResponse::Handled;
+			}
+			if (IsVersioned()) {
+				HandleVersionedObject(request, response);
 				return httplib::Server::HandlerResponse::Handled;
 			}
 			auto generation = GetGeneration(request);
@@ -1530,10 +1559,6 @@ public:
 		});
 
 		server.Get(route_path, [this](const httplib::Request &request, httplib::Response &response) {
-			if (IsVersioned()) {
-				HandleVersionedObject(request, response);
-				return;
-			}
 			auto generation = GetGeneration(request);
 			auto object_data = GetObjectData(generation);
 			if (!object_data) {
@@ -1553,6 +1578,11 @@ public:
 			if (remaining_get_failures.load() > 0) {
 				remaining_get_failures--;
 				SendS3Error400(request, response, config.failures.failure_is_request_timeout);
+				return;
+			}
+			if (IsVersioned()) {
+				WaitIfObjectGetHeld();
+				HandleVersionedObject(request, response);
 				return;
 			}
 			if (config.metadata.enforce_if_match && GetHeader(request, "If-Match") != GetResponseETag()) {
@@ -1709,10 +1739,6 @@ public:
 		});
 
 		auto list_objects = [this](const httplib::Request &request, httplib::Response &response) {
-			if (IsVersioned()) {
-				SendVersionedList(request, response);
-				return;
-			}
 			if (request.target.find("list-type=2") == string::npos) {
 				response.status = 404;
 				Record(request, response.status);
@@ -1763,6 +1789,10 @@ public:
 			if (config.failures.malformed_success_lists > 0 &&
 			    malformed_success_lists_sent.fetch_add(1) < config.failures.malformed_success_lists) {
 				SendMalformedListObjectsSuccess(request, response);
+				return;
+			}
+			if (IsVersioned()) {
+				SendVersionedList(request, response);
 				return;
 			}
 			SendListObjectsSuccess(request, response);
@@ -1903,6 +1933,14 @@ public:
 	std::condition_variable full_get_release;
 	bool full_get_seen DUCKDB_GUARDED_BY(full_get_lock) = false;
 	bool full_get_released DUCKDB_GUARDED_BY(full_get_lock) = false;
+
+	//! Coordination for a GET held by HoldNextObjectGet
+	annotated_mutex held_get_lock;
+	std::condition_variable held_get_started;
+	std::condition_variable held_get_release;
+	bool hold_next_get DUCKDB_GUARDED_BY(held_get_lock) = false;
+	bool held_get_seen DUCKDB_GUARDED_BY(held_get_lock) = false;
+	bool held_get_released DUCKDB_GUARDED_BY(held_get_lock) = false;
 };
 
 MockS3Server::MockS3Server(MockS3ServerConfig config) : impl(make_uniq<Impl>(std::move(config))) {
@@ -1981,6 +2019,22 @@ bool MockS3Server::WaitForFullGet() {
 
 void MockS3Server::ReleaseFullGet() {
 	impl->ReleaseFullGet();
+}
+
+void MockS3Server::FailNextObjectGets(idx_t count) {
+	impl->remaining_get_failures = count;
+}
+
+void MockS3Server::HoldNextObjectGet() {
+	impl->HoldNextObjectGet();
+}
+
+bool MockS3Server::WaitForObjectGet() {
+	return impl->WaitForObjectGet();
+}
+
+void MockS3Server::ReleaseObjectGet() {
+	impl->ReleaseObjectGet();
 }
 
 string MockS3DigestBody(const string &body) {

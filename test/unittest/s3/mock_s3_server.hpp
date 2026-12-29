@@ -347,6 +347,12 @@ public:
 	void ReleaseMultipartInitialization();
 	bool WaitForFullGet();
 	void ReleaseFullGet();
+	//! Fail the next count object GETs with a 400
+	void FailNextObjectGets(idx_t count);
+	//! Hold the next versioned object GET until ReleaseObjectGet
+	void HoldNextObjectGet();
+	bool WaitForObjectGet();
+	void ReleaseObjectGet();
 
 private:
 	struct Impl;

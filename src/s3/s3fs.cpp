@@ -232,6 +232,9 @@ void S3FileHandle::InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_
 	if (entry != cache_entry.properties.end()) {
 		SetRegion(entry->second);
 	}
+	if (cache_entry.properties.count("s3_from_listing")) {
+		opened_from_listing = true;
+	}
 }
 
 HTTPMetadataCacheEntry S3FileHandle::GetCacheEntry() const {
@@ -241,6 +244,9 @@ HTTPMetadataCacheEntry S3FileHandle::GetCacheEntry() const {
 	if (snapshot.region_redirected) {
 		D_ASSERT(!snapshot.auth_params.GetCredentials().region.empty());
 		result.properties["s3_region"] = snapshot.auth_params.GetCredentials().region;
+	}
+	if (opened_from_listing) {
+		result.properties["s3_from_listing"] = "true";
 	}
 	return result;
 }

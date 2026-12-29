@@ -6,6 +6,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "http/httpfs.hpp"
 
+#include <thread>
+
 namespace duckdb {
 namespace {
 
@@ -33,7 +35,7 @@ static void ConfigurePinningTest(DuckDB &db, Connection &con, const MockS3Server
 }
 
 static OpenFileInfo ListObject(FileSystem &fs) {
-	auto files = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY, nullptr)->GetAllFiles();
+	auto files = fs.Glob("s3://refresh-bucket/*.bin", FileGlobOptions::ALLOW_EMPTY)->GetAllFiles();
 	REQUIRE(files.size() == 1);
 	REQUIRE(files[0].extended_info);
 	return files[0];
@@ -41,7 +43,7 @@ static OpenFileInfo ListObject(FileSystem &fs) {
 
 static string ReadAt(Connection &con, FileHandle &handle, idx_t offset, idx_t length) {
 	string data(length, '?');
-	handle.Read(QueryContext(*con.context), &data[0], length, offset);
+	handle.Read(*con.context, &data[0], length, offset);
 	return data;
 }
 
@@ -179,6 +181,154 @@ TEST_CASE("S3 listed files overwritten before the first read fail", "[httpfs][s3
 			REQUIRE(gets[0].version_id.empty());
 			REQUIRE(gets[0].status == 412);
 		}
+	}
+}
+
+TEST_CASE("S3 version pinning pins a listed file opened by its path", "[httpfs][s3][version-pinning]") {
+	for (const string client : {"curl", "httplib"}) {
+		CAPTURE(client);
+		MockS3Server server(VersionedConfig());
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigurePinningTest(db, con, server, client, true);
+		S3TestHelper::RequireQueryOk(con, "BEGIN");
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+		auto listed = fs.OpenFile(ListObject(fs), flags);
+		// Opened from the metadata the listed handle cached, so without a HEAD or version ID
+		auto by_path = fs.OpenFile(listed->path, flags);
+		REQUIRE(ReadAt(con, *by_path, 0, 5) == "aaaaa");
+		server.SetObjectVersion("v2");
+		REQUIRE(ReadAt(con, *by_path, 5, 5) == "aaaaa");
+		S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+		auto observations = server.Observations();
+		INFO(MockS3DescribeObservations(observations));
+		RequireNoHead(observations);
+		auto gets = ObjectGets(observations);
+		REQUIRE(gets.size() == 2);
+		REQUIRE(gets[0].if_match == LISTED_ETAG);
+		REQUIRE(gets[1].version_id == "v1");
+		REQUIRE(gets[1].status == 206);
+	}
+}
+
+TEST_CASE("S3 version pinning retries by version a read sent before the version was learned",
+          "[httpfs][s3][version-pinning]") {
+	for (const string client : {"curl", "httplib"}) {
+		CAPTURE(client);
+		MockS3Server server(VersionedConfig());
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigurePinningTest(db, con, server, client, true);
+		S3TestHelper::RequireQueryOk(con, "BEGIN");
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+		auto listed = ListObject(fs);
+		auto first = fs.OpenFile(listed, flags);
+		auto second = fs.OpenFile(listed, flags);
+
+		// The second handle's If-Match read is held while the first learns the version and the object is overwritten
+		server.HoldNextObjectGet();
+		string held_data;
+		string held_error;
+		std::thread held([&]() {
+			try {
+				held_data = ReadAt(con, *second, 5, 5);
+			} catch (const std::exception &ex) {
+				held_error = ex.what();
+			}
+		});
+		const auto held_started = server.WaitForObjectGet();
+		string first_data;
+		if (held_started) {
+			first_data = ReadAt(con, *first, 0, 5);
+			server.SetObjectVersion("v2");
+		}
+		server.ReleaseObjectGet();
+		held.join();
+		REQUIRE(held_started);
+		REQUIRE(first_data == "aaaaa");
+		INFO(held_error);
+		REQUIRE(held_error.empty());
+		REQUIRE(held_data == "aaaaa");
+		S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+		auto observations = server.Observations();
+		INFO(MockS3DescribeObservations(observations));
+		auto gets = ObjectGets(observations);
+		REQUIRE(gets.size() == 3);
+		idx_t rejected = 0;
+		idx_t pinned = 0;
+		for (const auto &get : gets) {
+			if (get.status == 412) {
+				REQUIRE(get.if_match == LISTED_ETAG);
+				rejected++;
+			} else if (!get.version_id.empty()) {
+				REQUIRE(get.version_id == "v1");
+				REQUIRE(get.if_match.empty());
+				REQUIRE(get.status == 206);
+				pinned++;
+			}
+		}
+		REQUIRE(rejected == 1);
+		REQUIRE(pinned == 1);
+	}
+}
+
+TEST_CASE("S3 version pinning retries a pinned read after an overwrite", "[httpfs][s3][version-pinning]") {
+	for (const string client : {"curl", "httplib"}) {
+		CAPTURE(client);
+		MockS3Server server(VersionedConfig());
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigurePinningTest(db, con, server, client, true);
+		S3TestHelper::RequireQueryOk(con, "BEGIN");
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		auto handle = fs.OpenFile(ListObject(fs), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		REQUIRE(ReadAt(con, *handle, 0, 5) == "aaaaa");
+		server.SetObjectVersion("v2");
+		server.FailNextObjectGets(1);
+		REQUIRE(ReadAt(con, *handle, 5, 5) == "aaaaa");
+		S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+		auto observations = server.Observations();
+		INFO(MockS3DescribeObservations(observations));
+		auto gets = ObjectGets(observations);
+		REQUIRE(gets.size() == 3);
+		REQUIRE(gets[0].if_match == LISTED_ETAG);
+		REQUIRE(gets[1].version_id == "v1");
+		REQUIRE(gets[1].status == 400);
+		REQUIRE(gets[2].version_id == "v1");
+		REQUIRE(gets[2].status == 206);
+	}
+}
+
+TEST_CASE("S3 listed files overwritten after the first read fail without version pinning",
+          "[httpfs][s3][version-pinning]") {
+	for (const string client : {"curl", "httplib"}) {
+		CAPTURE(client);
+		MockS3Server server(VersionedConfig());
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigurePinningTest(db, con, server, client, false);
+		S3TestHelper::RequireQueryOk(con, "BEGIN");
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		auto handle = fs.OpenFile(ListObject(fs), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		REQUIRE(ReadAt(con, *handle, 0, 5) == "aaaaa");
+		server.SetObjectVersion("v2");
+		REQUIRE_THROWS_WITH(ReadAt(con, *handle, 5, 5), Catch::Contains("changed after it was opened"));
+		S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+
+		auto observations = server.Observations();
+		INFO(MockS3DescribeObservations(observations));
+		auto gets = ObjectGets(observations);
+		REQUIRE(gets.size() == 2);
+		for (const auto &get : gets) {
+			REQUIRE(get.if_match == LISTED_ETAG);
+			REQUIRE(get.version_id.empty());
+		}
+		REQUIRE(gets[1].status == 412);
 	}
 }
 
