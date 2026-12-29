@@ -988,6 +988,7 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReq
 	}
 	if (!expected) {
 		HTTPFileSystem::ValidateResponseVersion(handle, target, read_config, response);
+		LearnListedVersion(handle.Cast<S3FileHandle>(), read_config, response);
 		return;
 	}
 	HTTPObjectVersion actual;
@@ -1055,19 +1056,35 @@ HTTPRequestResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HT
 	return ToHTTPRequestResult(std::move(result));
 }
 
-HTTPRequestResult S3FileSystem::ReadLearnedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config,
-                                                   const RunRead &run) {
+bool S3FileSystem::CanLearnListedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config) {
 	// A listed file is read with its ETag as an If-Match condition and no version ID
 	if (!handle.opened_from_listing || read_config.object_version.IsSet() ||
 	    read_config.condition.type != HTTPReadConditionType::ETAG || !handle.file_state) {
-		return run(read_config);
+		return false;
 	}
-	{
-		auto captured = handle.request_session->Capture();
-		if (!captured.snapshot->FileOptions().s3_version_id_pinning ||
-		    captured.snapshot->Cast<S3RequestSnapshot>().auth_params.GetProvider().GetType() == S3ProviderType::GCS) {
-			return run(read_config);
-		}
+	auto captured = handle.request_session->Capture();
+	return captured.snapshot->FileOptions().s3_version_id_pinning &&
+	       captured.snapshot->Cast<S3RequestSnapshot>().auth_params.GetProvider().GetType() != S3ProviderType::GCS;
+}
+
+void S3FileSystem::LearnListedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config,
+                                      const HTTPResponse &response) {
+	// Called on response headers, so parallel reads can pin before this body arrives
+	if (static_cast<int>(response.status) >= 300 || !CanLearnListedVersion(handle, read_config)) {
+		return;
+	}
+	// The If-Match succeeded, so this response's version ID is the one the ETag names
+	auto version = handle.ReadObjectVersion(response.headers);
+	// Suspended-versioning buckets report "null", which an overwrite replaces in place
+	if (version.GetType() == HTTPObjectVersionType::S3_VERSION_ID && version.GetValue() != "null") {
+		handle.file_state->SetLearnedVersion(read_config.condition.value, std::move(version));
+	}
+}
+
+HTTPRequestResult S3FileSystem::ReadLearnedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config,
+                                                   const RunRead &run) {
+	if (!CanLearnListedVersion(handle, read_config)) {
+		return run(read_config);
 	}
 	const auto &etag = read_config.condition.value;
 	auto run_pinned = [&](HTTPObjectVersion version) {
@@ -1082,24 +1099,13 @@ HTTPRequestResult S3FileSystem::ReadLearnedVersion(S3FileHandle &handle, const H
 	}
 	auto result = run(read_config);
 	auto &response = result.response;
-	if (!response || response->HasRequestError()) {
+	if (!response || response->HasRequestError() || response->status != HTTPStatusCode::PreconditionFailed_412) {
 		return result;
 	}
-	if (response->status == HTTPStatusCode::PreconditionFailed_412) {
-		// Another read may have learned the version while this one was in flight or being retried
-		learned = handle.file_state->GetLearnedVersion(etag);
-		if (learned.IsSet()) {
-			return run_pinned(std::move(learned));
-		}
-		return result;
-	}
-	if (static_cast<int>(response->status) < 300) {
-		// The If-Match succeeded, so this response's version ID is the one the ETag names
-		auto version = handle.ReadObjectVersion(response->headers);
-		// Suspended-versioning buckets report "null", which an overwrite replaces in place
-		if (version.GetType() == HTTPObjectVersionType::S3_VERSION_ID && version.GetValue() != "null") {
-			handle.file_state->SetLearnedVersion(etag, std::move(version));
-		}
+	// Another read may have learned the version while this one was in flight or being retried
+	learned = handle.file_state->GetLearnedVersion(etag);
+	if (learned.IsSet()) {
+		return run_pinned(std::move(learned));
 	}
 	return result;
 }

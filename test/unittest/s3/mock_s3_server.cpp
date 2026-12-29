@@ -2,6 +2,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/string_util.hpp"
 
@@ -499,20 +500,26 @@ public:
 		full_get_release.notify_all();
 	}
 
-	void HoldNextObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+	void HoldNextObjectGet(MockS3GetHold point) DUCKDB_EXCLUDES(held_get_lock) {
 		annotated_lock_guard<annotated_mutex> lock(held_get_lock);
-		hold_next_get = true;
+		held_get_point = point;
 		held_get_seen = false;
 		held_get_released = false;
 	}
 
-	//! Blocks a GET armed by HoldNextObjectGet until ReleaseObjectGet
-	void WaitIfObjectGetHeld() DUCKDB_EXCLUDES(held_get_lock) {
-		annotated_unique_lock<annotated_mutex> lock(held_get_lock);
-		if (!hold_next_get) {
-			return;
+	//! Claims a hold armed by HoldNextObjectGet at this point
+	bool TakeObjectGetHold(MockS3GetHold point) DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_lock_guard<annotated_mutex> lock(held_get_lock);
+		if (!held_get_point || *held_get_point != point) {
+			return false;
 		}
-		hold_next_get = false;
+		held_get_point.reset();
+		return true;
+	}
+
+	//! Blocks a claimed GET until ReleaseObjectGet
+	void HoldObjectGet() DUCKDB_EXCLUDES(held_get_lock) {
+		annotated_unique_lock<annotated_mutex> lock(held_get_lock);
 		held_get_seen = true;
 		held_get_started.notify_all();
 		held_get_release.wait_for(lock, std::chrono::seconds(5),
@@ -705,7 +712,7 @@ public:
 		response.set_header("x-amz-version-id", version_id);
 	}
 
-	void HandleVersionedObject(const httplib::Request &request, httplib::Response &response) const {
+	void HandleVersionedObject(const httplib::Request &request, httplib::Response &response) {
 		auto version_id = GetS3Version(request);
 		auto entry = config.object.versions.find(version_id);
 		if (entry == config.object.versions.end()) {
@@ -742,7 +749,20 @@ public:
 		}
 		// httplib applies the Range header to the full body
 		response.status = 206;
-		response.set_content(version.data, "application/octet-stream");
+		if (request.method == "GET" && TakeObjectGetHold(MockS3GetHold::AFTER_HEADERS)) {
+			// Clients see the headers once body bytes arrive, so send one before holding the rest
+			response.set_content_provider(version.data.size(), "application/octet-stream",
+			                              [this, &version](size_t offset, size_t length, httplib::DataSink &sink) {
+				                              if (!sink.write(version.data.data() + offset, 1)) {
+					                              return false;
+				                              }
+				                              HoldObjectGet();
+				                              return length == 1 ||
+				                                     sink.write(version.data.data() + offset + 1, length - 1);
+			                              });
+		} else {
+			response.set_content(version.data, "application/octet-stream");
+		}
 		Record(request, response.status);
 	}
 
@@ -1581,7 +1601,9 @@ public:
 				return;
 			}
 			if (IsVersioned()) {
-				WaitIfObjectGetHeld();
+				if (TakeObjectGetHold(MockS3GetHold::BEFORE_RESPONSE)) {
+					HoldObjectGet();
+				}
 				HandleVersionedObject(request, response);
 				return;
 			}
@@ -1938,7 +1960,7 @@ public:
 	annotated_mutex held_get_lock;
 	std::condition_variable held_get_started;
 	std::condition_variable held_get_release;
-	bool hold_next_get DUCKDB_GUARDED_BY(held_get_lock) = false;
+	optional<MockS3GetHold> held_get_point DUCKDB_GUARDED_BY(held_get_lock);
 	bool held_get_seen DUCKDB_GUARDED_BY(held_get_lock) = false;
 	bool held_get_released DUCKDB_GUARDED_BY(held_get_lock) = false;
 };
@@ -2025,8 +2047,8 @@ void MockS3Server::FailNextObjectGets(idx_t count) {
 	impl->remaining_get_failures = count;
 }
 
-void MockS3Server::HoldNextObjectGet() {
-	impl->HoldNextObjectGet();
+void MockS3Server::HoldNextObjectGet(MockS3GetHold point) {
+	impl->HoldNextObjectGet(point);
 }
 
 bool MockS3Server::WaitForObjectGet() {

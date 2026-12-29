@@ -276,6 +276,74 @@ TEST_CASE("S3 version pinning retries by version a read sent before the version 
 	}
 }
 
+TEST_CASE("S3 version pinning learns the version before the first read's body arrives",
+          "[httpfs][s3][version-pinning]") {
+	for (const string client : {"curl", "httplib"}) {
+		CAPTURE(client);
+		MockS3Server server(VersionedConfig());
+		DuckDB db(nullptr);
+		Connection con(db);
+		ConfigurePinningTest(db, con, server, client, true);
+		S3TestHelper::RequireQueryOk(con, "BEGIN");
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+		auto listed = ListObject(fs);
+		auto first = fs.OpenFile(listed, flags);
+		auto second = fs.OpenFile(listed, flags);
+
+		// The first read's body is held after its headers while the object is overwritten and the second read runs
+		server.HoldNextObjectGet(MockS3GetHold::AFTER_HEADERS);
+		string first_data;
+		string first_error;
+		std::thread held([&]() {
+			try {
+				first_data = ReadAt(con, *first, 0, 5);
+			} catch (const std::exception &ex) {
+				first_error = ex.what();
+			}
+		});
+		const auto held_started = server.WaitForObjectGet();
+		string second_data;
+		string second_error;
+		if (held_started) {
+			server.SetObjectVersion("v2");
+			try {
+				second_data = ReadAt(con, *second, 5, 5);
+			} catch (const std::exception &ex) {
+				second_error = ex.what();
+			}
+		}
+		server.ReleaseObjectGet();
+		held.join();
+		REQUIRE(held_started);
+		INFO(first_error);
+		REQUIRE(first_error.empty());
+		REQUIRE(first_data == "aaaaa");
+		INFO(second_error);
+		REQUIRE(second_error.empty());
+		REQUIRE(second_data == "aaaaa");
+		S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+		auto observations = server.Observations();
+		INFO(MockS3DescribeObservations(observations));
+		// The second read pins directly, or after a 412 if the client had not yet handled the first read's headers
+		auto gets = ObjectGets(observations);
+		REQUIRE((gets.size() == 2 || gets.size() == 3));
+		idx_t pinned = 0;
+		for (const auto &get : gets) {
+			if (get.version_id.empty()) {
+				REQUIRE(get.if_match == LISTED_ETAG);
+			} else {
+				REQUIRE(get.version_id == "v1");
+				REQUIRE(get.if_match.empty());
+				REQUIRE(get.status == 206);
+				pinned++;
+			}
+		}
+		REQUIRE(pinned == 1);
+	}
+}
+
 TEST_CASE("S3 version pinning retries a pinned read after an overwrite", "[httpfs][s3][version-pinning]") {
 	for (const string client : {"curl", "httplib"}) {
 		CAPTURE(client);

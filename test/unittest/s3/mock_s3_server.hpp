@@ -45,6 +45,9 @@ enum class MockS3MultipartGeometry : uint8_t { FLEXIBLE, FIXED_EQUAL };
 
 enum class MockS3ETagBehavior : uint8_t { VALUE, EMPTY, OMIT };
 
+//! Where a held versioned GET waits: before any response, or after its headers and first body byte
+enum class MockS3GetHold : uint8_t { BEFORE_RESPONSE, AFTER_HEADERS };
+
 struct MockS3ObjectVersion {
 	string etag;
 	string data;
@@ -350,7 +353,7 @@ public:
 	//! Fail the next count object GETs with a 400
 	void FailNextObjectGets(idx_t count);
 	//! Hold the next versioned object GET until ReleaseObjectGet
-	void HoldNextObjectGet();
+	void HoldNextObjectGet(MockS3GetHold point = MockS3GetHold::BEFORE_RESPONSE);
 	bool WaitForObjectGet();
 	void ReleaseObjectGet();
 
