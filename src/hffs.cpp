@@ -1,12 +1,13 @@
 #include "hffs.hpp"
 
 #include "duckdb/common/exception/http_exception.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
 
-#include <sstream>
 #include <string>
 
 namespace duckdb {
@@ -44,12 +45,10 @@ HFFileHandle::~HFFileHandle() = default;
 
 string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestSession &session,
                                             string &next_page_url) {
-	string link_header_result;
 	auto captured = session.Capture();
 	auto session_request = captured.snapshot->CreateRequest();
 	auto &http_params = *session_request.params;
 
-	std::stringstream response;
 	string fragment_next_page_url = next_page_url;
 	if (StringUtil::StartsWith(next_page_url, url.endpoint)) {
 		fragment_next_page_url = next_page_url.substr(url.endpoint.size());
@@ -57,41 +56,28 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	if (!StringUtil::StartsWith(fragment_next_page_url, "/")) {
 		fragment_next_page_url = "/" + fragment_next_page_url;
 	}
-	GetRequestInfo get_request(
-	    url.endpoint + fragment_next_page_url, session_request.headers, http_params,
-	    [&](const HTTPResponse &response) {
-		    if (static_cast<int>(response.status) >= 400) {
-			    throw HTTPFSUtil::GetHTTPStatusError(response, RequestType::GET_REQUEST, "listing", next_page_url);
-		    }
-		    if (response.HasHeader("Link")) {
-			    link_header_result = response.GetHeaderValue("Link");
-		    }
-		    return true;
-	    },
-	    [&](const_data_ptr_t data, idx_t data_length) {
-		    response << string(const_char_ptr_cast(data), data_length);
-		    return true;
-	    });
+	const HTTPRequestTarget target {url.endpoint + fragment_next_page_url, next_page_url};
+	GetRequestInfo get_request(target.http_url, session_request.headers, http_params, nullptr, nullptr);
+	// Return failed responses so the checks below can report a listing error.
+	get_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	auto res = session.Request(get_request);
-	if (res->HasRequestError()) {
-		throw IOException(res->GetRequestError() + " error for HTTP GET to '" + next_page_url + "'");
-	}
+	HTTPFSUtil::ThrowIfRequestError(*res, RequestType::GET_REQUEST, target.display_url);
 	if (res->status != HTTPStatusCode::OK_200) {
-		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", next_page_url);
+		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", target.display_url);
 	}
 
+	const auto link_header_result = res->HasHeader("Link") ? res->GetHeaderValue("Link") : string();
 	if (!link_header_result.empty()) {
 		next_page_url = ParseNextUrlFromLinkHeader(link_header_result);
 	} else {
 		next_page_url = "";
 	}
 
-	return response.str();
+	return std::move(res->body);
 }
 
 static bool Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
                   vector<string>::const_iterator pattern, vector<string>::const_iterator pattern_end) {
-
 	while (key != key_end && pattern != pattern_end) {
 		if (*pattern == "**") {
 			if (std::next(pattern) == pattern_end) {
@@ -230,7 +216,7 @@ void HuggingFaceFileSystem::ParseListResult(const string &input, vector<string> 
 // - hf://datasets/lhoestq/demo1/**/train/*.parquet
 // - hf://buckets/my-user/my-bucket/train-00000-of-00002.parquet
 // - hf://buckets/my-user/my-bucket/train-*.parquet
-vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener *opener) {
+vector<OpenFileInfo> HuggingFaceFileSystem::Glob(Context &context, const string &path) {
 	// Ensure the glob pattern is a valid HF url
 	auto parsed_glob_url = HFUrlParse(path);
 	auto first_wildcard_pos = parsed_glob_url.path.find_first_of("*[\\");
@@ -250,13 +236,14 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener 
 		shared_path = shared_path.substr(0, last_path_slash);
 	}
 
-	FileOpenerInfo info;
-	info.file_path = path;
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	FileLookupInfo info;
+	info.file.path = path;
+	auto request_session = HTTPRequestSession::Create(context, info);
 	auto captured = request_session->Capture();
 	auto http_params = captured.snapshot->Params();
-	SetParams(http_params, path, opener);
-	request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(http_params));
+	SetParams(http_params, path, context);
+	request_session->TryPublish(captured.snapshot,
+	                            make_shared_ptr<HTTPRequestSnapshot>(http_params, captured.snapshot->FileOptions()));
 	ParsedHFUrl curr_hf_path = parsed_glob_url;
 	curr_hf_path.path = shared_path;
 
@@ -270,7 +257,8 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener 
 			// Done with previous dir, load the next one
 			curr_hf_path.path = dirs.back();
 			dirs.pop_back();
-			next_page_url = HuggingFaceFileSystem::GetTreeUrl(curr_hf_path, http_params.hf_max_per_page);
+			next_page_url =
+			    HuggingFaceFileSystem::GetTreeUrl(curr_hf_path, captured.snapshot->FileOptions().hf_max_per_page);
 		} else if (next_page_url.empty()) {
 			// No more pages to read, also no more dirs
 			break;
@@ -283,7 +271,6 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener 
 	vector<string> pattern_splits = StringUtil::Split(parsed_glob_url.path, "/");
 	vector<OpenFileInfo> result;
 	for (const auto &file : files) {
-
 		vector<string> file_splits = StringUtil::Split(file, "/");
 		bool is_match = Match(file_splits.begin(), file_splits.end(), pattern_splits.begin(), pattern_splits.end());
 
@@ -297,61 +284,39 @@ vector<OpenFileInfo> HuggingFaceFileSystem::Glob(const string &path, FileOpener 
 	return result;
 }
 
-unique_ptr<HTTPResponse> HuggingFaceFileSystem::HeadRequest(FileHandle &handle, const string &hf_url,
-                                                            HTTPHeaders header_map) {
+HTTPRequestTarget HuggingFaceFileSystem::ResolveRequestTarget(FileHandle &handle, const string &url) {
 	auto &hf_handle = handle.Cast<HFFileHandle>();
-	auto http_url = HuggingFaceFileSystem::GetFileUrl(hf_handle.parsed_url);
-	return HTTPFileSystem::HeadRequest(handle, http_url, header_map);
-}
-
-unique_ptr<HTTPResponse> HuggingFaceFileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                                           const HTTPReadConfig &read_config,
-                                                           CachedFileDownload &download) {
-	auto &hf_handle = handle.Cast<HFFileHandle>();
-	auto http_url = HuggingFaceFileSystem::GetFileUrl(hf_handle.parsed_url);
-	return HTTPFileSystem::GetRequest(handle, http_url, header_map, read_config, download);
-}
-
-unique_ptr<HTTPResponse> HuggingFaceFileSystem::GetRangeRequest(FileHandle &handle, string s3_url,
-                                                                HTTPHeaders header_map,
-                                                                const HTTPReadConfig &read_config, idx_t file_offset,
-                                                                data_ptr_t buffer_out, idx_t buffer_out_len) {
-	auto &hf_handle = handle.Cast<HFFileHandle>();
-	auto http_url = HuggingFaceFileSystem::GetFileUrl(hf_handle.parsed_url);
-	return HTTPFileSystem::GetRangeRequest(handle, http_url, header_map, read_config, file_offset, buffer_out,
-	                                       buffer_out_len);
+	return {GetFileUrl(hf_handle.parsed_url), url};
 }
 
 unique_ptr<HTTPFileHandle> HuggingFaceFileSystem::CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-                                                               optional_ptr<FileOpener> opener) {
+                                                               Context &context) {
 	D_ASSERT(flags.Compression() == FileCompressionType::UNCOMPRESSED);
 
 	auto parsed_url = HFUrlParse(file.path);
 
-	FileOpenerInfo info;
-	info.file_path = file.path;
+	FileLookupInfo info;
+	info.file.path = file.path;
 
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	auto request_session = HTTPRequestSession::Create(context, info);
 	auto captured = request_session->Capture();
 	auto params = captured.snapshot->Params();
-	SetParams(params, file.path, opener);
-	request_session->TryPublish(captured.snapshot, make_shared_ptr<HTTPRequestSnapshot>(params));
+	SetParams(params, file.path, context);
+	request_session->TryPublish(captured.snapshot,
+	                            make_shared_ptr<HTTPRequestSnapshot>(params, captured.snapshot->FileOptions()));
 
 	return make_uniq<HFFileHandle>(*this, std::move(parsed_url), file, flags, std::move(request_session));
 }
 
-void HuggingFaceFileSystem::SetParams(HTTPFSParams &params, const string &path, optional_ptr<FileOpener> opener) {
+void HuggingFaceFileSystem::SetParams(HTTPFSParams &params, const string &path, Context &context) {
 	// the file access settings apply to the hf path, not to the HTTP url it is sent to
 	params.access_path = path;
-	auto secret_manager = FileOpener::TryGetSecretManager(opener);
-	auto transaction = FileOpener::TryGetCatalogTransaction(opener);
-	if (secret_manager && transaction) {
-		auto secret_match = secret_manager->LookupSecret(*transaction, path, "huggingface");
-
-		if (secret_match.HasMatch()) {
-			const auto &kv_secret = secret_match.secret_entry->secret->Cast<KeyValueSecret>();
-			params.bearer_token = kv_secret.TryGetValue("token", true).ToString();
-		}
+	auto &secret_manager = context.GetDatabase().GetSecretManager();
+	auto transaction = context.GetSystemCatalogTransaction();
+	auto secret_match = secret_manager.LookupSecret(transaction, path, "huggingface");
+	if (secret_match.HasMatch()) {
+		const auto &kv_secret = secret_match.secret_entry->secret->Cast<KeyValueSecret>();
+		params.bearer_token = kv_secret.TryGetValue("token", true).ToString();
 	}
 }
 

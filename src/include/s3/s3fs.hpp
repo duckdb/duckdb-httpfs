@@ -1,7 +1,8 @@
 #pragma once
 
 #include "duckdb/common/chrono.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/main/config.hpp"
@@ -58,19 +59,20 @@ private:
 	};
 
 public:
-	S3FileHandle(FileSystem &fs, const OpenFileInfo &file, FileOpenFlags flags,
+	S3FileHandle(BaseFileSystem &fs, const OpenFileInfo &file, FileOpenFlags flags,
 	             shared_ptr<HTTPRequestSession> request_session, const S3AuthParams &auth_params_p,
 	             const S3UploadConfig &upload_config, optional<S3MultipartUploadPolicy> multipart_upload_policy);
 	~S3FileHandle() override;
 
 public:
 	void Close() override;
-	void Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener) override;
+	void Initialize(const OpenFileInfo &file, Context &context) override;
 	void FinalizeUpload();
 	void AbortUpload();
 
 protected:
-	shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const override;
+	shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params,
+	                                                            const HTTPFileOptions &file_options) const override;
 	HTTPReadConfig BuildReadConfig() const override;
 	HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const override;
 	void InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_entry) override;
@@ -84,8 +86,8 @@ private:
 private:
 	//! Immutable object selection; response metadata cannot replace an explicit version
 	const HTTPObjectVersion requested_version;
-	//! Opened from listing metadata (ETag, size, last-modified) without a HEAD
-	const bool opened_from_listing;
+	//! Opened from listing metadata without a HEAD, directly or through a cache entry
+	bool opened_from_listing;
 
 	//! Upload lifetime and concurrent callers
 	annotated_mutex upload_lock;
@@ -105,26 +107,26 @@ public:
 	string GetVersionTag(FileHandle &handle) override;
 	bool CanHandleFile(const string &fpath) override;
 	bool OnDiskFile(FileHandle &handle) override;
-	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
-	void RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener = nullptr) override;
-	void RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	void RemoveFile(Context &context, const string &filename) override;
+	void RemoveFiles(Context &context, const vector<string> &filenames) override;
+	void RemoveDirectory(Context &context, const string &directory) override;
 	void FileSync(FileHandle &handle) override;
 	void AbortFileWrite(FileHandle &handle) override;
 	FileWriteMode GetWriteMode(FileHandle &) override;
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 
 	//! S3 is object storage so directories effectively always exist
-	bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	bool DirectoryExists(Context &context, const string &directory) override;
 
 	//! HTTP request overrides.
-	unique_ptr<HTTPResponse> HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
-	unique_ptr<HTTPResponse> GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
-	                                    const HTTPReadConfig &read_config, CachedFileDownload &download) override;
-	unique_ptr<HTTPResponse> GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-	                                         const HTTPReadConfig &read_config, idx_t file_offset,
-	                                         data_ptr_t buffer_out, idx_t buffer_out_len) override;
+	HTTPRequestResult HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
+	HTTPRequestResult GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
+	                             const HTTPReadConfig &read_config, CachedFileDownload &download) override;
+	HTTPRequestResult GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+	                                  const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
+	                                  idx_t buffer_out_len) override;
 	S3RequestResult PostRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
-	                            string &buffer_out, const_data_ptr_t buffer_in, idx_t buffer_in_len,
+	                            const_data_ptr_t buffer_in, idx_t buffer_in_len,
 	                            const S3RequestQuery &query = S3RequestQuery());
 	S3RequestResult PutRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
 	                           const_data_ptr_t buffer_in, idx_t buffer_in_len,
@@ -132,8 +134,7 @@ public:
 	S3RequestResult DeleteRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
 	                              const S3RequestQuery &query);
 	unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
-	HTTPException GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
-	                           const string &url) override;
+	HTTPException GetHTTPError(const HTTPRequestResult &result, RequestType request_type) override;
 
 	//! Database services used by S3 requests and uploads.
 	EncryptionUtil &GetEncryptionUtil();
@@ -141,28 +142,26 @@ public:
 
 protected:
 	//! FileSystem extension points for S3 reads, open/list/glob.
-	void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-	                             const HTTPResponse &response) override;
-	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener) override;
+	void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+	                             const HTTPReadConfig &read_config, const HTTPResponse &response) override;
+	bool ListFilesExtended(Context &context, const string &directory,
+	                       const std::function<void(OpenFileInfo &info)> &callback) override;
 	bool SupportsListFilesExtended() const override;
-	unique_ptr<MultiFileList> GlobFilesExtended(const string &path, const FileGlobInput &input,
-	                                            optional_ptr<FileOpener> opener) override;
+	unique_ptr<MultiFileList> GlobFilesExtended(Context &context, const string &path,
+	                                            const FileGlobInput &input) override;
 	bool SupportsGlobExtended() const override;
-	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener) override;
+	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags, Context &context) override;
 
 private:
-	void RemoveFiles(const vector<string> &paths, optional_ptr<FileOpener> opener, const S3AuthResolveOptions &options);
+	void RemoveFiles(const vector<string> &paths, Context &context, const S3AuthResolveOptions &options);
 	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener, const S3AuthResolveOptions &options);
+	                       Context &context, const S3AuthResolveOptions &options);
 	S3RequestResult RunS3BulkDeleteRequest(HTTPRequestSession &session, const string &secret_lookup_url,
-	                                       const string &body, idx_t key_count, string &result);
+	                                       const string &body, idx_t key_count);
 
-	using RunRead = std::function<unique_ptr<HTTPResponse>(const HTTPReadConfig &read_config)>;
-	//! With s3_version_id_pinning, pins a file opened from a listing (ETag but no version ID) to the listed version
-	unique_ptr<HTTPResponse> ReadListedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config,
-	                                           const RunRead &run);
+	using RunRead = std::function<HTTPRequestResult(const HTTPReadConfig &read_config)>;
+	//! With s3_version_id_pinning, pins a listed file's reads to the version ID its first If-Match read returned
+	HTTPRequestResult ReadLearnedVersion(S3FileHandle &handle, const HTTPReadConfig &read_config, const RunRead &run);
 
 	//! Database-owned buffer manager.
 	BufferManager &buffer_manager;

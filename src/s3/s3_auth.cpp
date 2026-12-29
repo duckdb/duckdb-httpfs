@@ -61,6 +61,7 @@ void AWSEnvironmentCredentialsProvider::SetAll() {
 	this->SetExtensionOptionValue("s3_use_ssl", DUCKDB_USE_SSL_ENV_VAR);
 	this->SetExtensionOptionValue("s3_kms_key_id", DUCKDB_KMS_KEY_ID_ENV_VAR);
 	this->SetExtensionOptionValue("s3_requester_pays", DUCKDB_REQUESTER_PAYS_ENV_VAR);
+	this->SetExtensionOptionValue("s3_url_style", DUCKDB_URL_STYLE_ENV_VAR);
 }
 
 S3AuthParams::S3AuthParams() = default;
@@ -83,9 +84,9 @@ bool S3AuthRequestOptions::operator==(const S3AuthRequestOptions &other) const {
 	       requester_pays == other.requester_pays && user_project == other.user_project;
 }
 
-S3AuthResolveOptions S3AuthResolveOptions::ForOperation(optional_ptr<FileOpener> opener) {
+S3AuthResolveOptions S3AuthResolveOptions::ForOperation(Context &context) {
 	S3AuthResolveOptions options;
-	options.enable_deprecated_url_parameters = S3Settings::URLParametersEnabled(opener);
+	options.enable_deprecated_url_parameters = S3Settings::URLParametersEnabled(context);
 	return options;
 }
 
@@ -103,24 +104,15 @@ void S3AuthResolveOptions::ApplyTo(S3AuthConfig &config) const {
 	}
 }
 
-S3AuthParams S3AuthResolver::Resolve(optional_ptr<FileOpener> opener, FileOpenerInfo &info) {
+S3AuthParams S3AuthResolver::Resolve(Context &context, FileLookupInfo &info) {
 	// Capture the database policy before looking up per-path configuration.
-	return Resolve(opener, info, S3AuthResolveOptions::ForOperation(opener));
+	return Resolve(context, info, S3AuthResolveOptions::ForOperation(context));
 }
 
-S3AuthParams S3AuthResolver::Resolve(optional_ptr<FileOpener> opener, FileOpenerInfo &info,
-                                     const S3AuthResolveOptions &options) {
-	// Without a FileOpener we cannot access settings or secrets.
-	if (!opener) {
-		S3AuthConfig config;
-		config.route = S3UrlScheme::MatchRoutedUrl(info.file_path);
-		options.ApplyTo(config);
-		return Resolve(std::move(config), info.file_path);
-	}
-
+S3AuthParams S3AuthResolver::Resolve(Context &context, FileLookupInfo &info, const S3AuthResolveOptions &options) {
 	auto secret_types = S3SecretConfig::SecretTypes();
-	S3KeyValueReader secret_reader(*opener, info, secret_types.data(), secret_types.size());
-	return Resolve(secret_reader, info.file_path, options);
+	S3KeyValueReader secret_reader(context, info, secret_types.data(), secret_types.size());
+	return Resolve(secret_reader, info.file.path, options);
 }
 
 S3AuthParams S3AuthResolver::Resolve(S3KeyValueReader &secret_reader, const string &file_path,
@@ -316,16 +308,17 @@ bool S3AuthParams::operator==(const S3AuthParams &other) const {
 	       request_options == other.request_options;
 }
 
-S3KeyValueReader::S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpenerInfo> info, const char **secret_types,
+S3KeyValueReader::S3KeyValueReader(Context &context_p, optional_ptr<FileLookupInfo> info, const char **secret_types,
                                    const idx_t secret_types_len)
-    : S3KeyValueReader(KeyValueSecretReader {opener_p, info, secret_types, secret_types_len}) {
+    : S3KeyValueReader(KeyValueSecretReader {context_p, info, secret_types, secret_types_len}) {
 }
 
 S3KeyValueReader::S3KeyValueReader(const KeyValueSecretReader &_reader) : reader(_reader) {
 	Value use_env_vars_for_secret_info_setting;
 	reader.TryGetSecretKeyOrSetting("enable_global_s3_configuration", "enable_global_s3_configuration",
 	                                use_env_vars_for_secret_info_setting);
-	use_env_variables_for_secret_settings = use_env_vars_for_secret_info_setting.GetValue<bool>();
+	use_env_variables_for_secret_settings =
+	    !use_env_vars_for_secret_info_setting.IsNull() && use_env_vars_for_secret_info_setting.GetValue<bool>();
 }
 
 } // namespace duckdb

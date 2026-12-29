@@ -6,6 +6,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "http/httpfs_client.hpp"
+#include "http/http_file_options.hpp"
 
 namespace duckdb {
 
@@ -27,7 +28,7 @@ struct HTTPSessionRequest {
 };
 
 struct HTTPRequestSnapshot {
-	explicit HTTPRequestSnapshot(const HTTPFSParams &params,
+	explicit HTTPRequestSnapshot(const HTTPFSParams &params, const HTTPFileOptions &file_options_p,
 	                             HTTPRequestSnapshotType type_p = HTTPRequestSnapshotType::HTTP);
 	virtual ~HTTPRequestSnapshot();
 
@@ -35,6 +36,9 @@ public:
 	HTTPSessionRequest CreateRequest(HTTPHeaders headers = {}) const;
 	const HTTPFSParams &Params() const {
 		return params;
+	}
+	const HTTPFileOptions &FileOptions() const {
+		return file_options;
 	}
 
 	template <class TARGET>
@@ -59,6 +63,8 @@ public:
 
 private:
 	const HTTPFSParams params;
+	//! Captured for the file or listing, unchanged by credential refresh.
+	const HTTPFileOptions file_options;
 };
 
 struct CapturedHTTPRequestSnapshot {
@@ -77,7 +83,7 @@ public:
 	                   shared_ptr<const HTTPRequestSnapshot> snapshot_p);
 
 public:
-	static shared_ptr<HTTPRequestSession> Create(optional_ptr<FileOpener> opener, optional_ptr<FileOpenerInfo> info);
+	static shared_ptr<HTTPRequestSession> Create(Context &context, optional_ptr<FileLookupInfo> info);
 
 public:
 	CapturedHTTPRequestSnapshot Capture() const DUCKDB_EXCLUDES(lock);

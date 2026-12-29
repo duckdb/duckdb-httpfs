@@ -3,7 +3,8 @@
 #include "http/http_metadata_cache.hpp"
 
 #include "duckdb/common/allocator.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -240,6 +241,7 @@ struct HTTPStateCounters {
 	idx_t get_count = 0;
 	idx_t put_count = 0;
 	idx_t post_count = 0;
+	idx_t patch_count = 0;
 	idx_t delete_count = 0;
 	idx_t options_count = 0;
 
@@ -267,7 +269,7 @@ public:
 
 	//! Helper functions to get the HTTP state
 	static shared_ptr<HTTPState> TryGetState(ClientContext &context);
-	static shared_ptr<HTTPState> TryGetState(optional_ptr<FileOpener> opener);
+	static shared_ptr<HTTPState> TryGetState(Context &context);
 
 	//! Called by the ClientContext when the current query ends
 	void QueryEnd(ClientContext &context) override {
@@ -282,6 +284,7 @@ private:
 	atomic<idx_t> get_count {0};
 	atomic<idx_t> put_count {0};
 	atomic<idx_t> post_count {0};
+	atomic<idx_t> patch_count {0};
 	atomic<idx_t> delete_count {0};
 	atomic<idx_t> options_count {0};
 	atomic<idx_t> total_bytes_received {0};

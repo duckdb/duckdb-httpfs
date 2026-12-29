@@ -1,4 +1,6 @@
 #include "httpfs_extension.hpp"
+#include "duckdb/common/virtual_file_system.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "http/httpfs_client.hpp"
 #include "http/http_settings.hpp"
 #include "create_secret_functions.hpp"
@@ -17,7 +19,7 @@ namespace duckdb {
 
 struct HTTPFSExtensionLoader {
 	static void RegisterFileSystems(DatabaseInstance &instance) {
-		auto &fs = instance.GetFileSystem();
+		auto &fs = VirtualFileSystem::Get(instance);
 		fs.RegisterSubSystem(make_uniq<HTTPFileSystem>());
 		fs.RegisterSubSystem(make_uniq<HuggingFaceFileSystem>());
 		fs.RegisterSubSystem(make_uniq<S3FileSystem>(BufferManager::GetBufferManager(instance)));

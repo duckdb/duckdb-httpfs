@@ -88,6 +88,40 @@ static ssize_t WriteMockResponseHeaders(httplib::Stream &stream, httplib::Header
 	return end_size < 0 ? end_size : total_size + end_size;
 }
 
+static void SetChunkedResponse(httplib::Response &response, const string &data,
+                               const vector<pair<string, string>> &response_trailers, bool truncate = false) {
+	httplib::Headers trailers;
+	string trailer_names;
+	for (const auto &trailer : response_trailers) {
+		if (trailers.count(trailer.first) == 0) {
+			trailer_names += (trailer_names.empty() ? "" : ", ") + trailer.first;
+		}
+		trailers.emplace(trailer.first, trailer.second);
+	}
+	if (!trailer_names.empty()) {
+		response.set_header("Trailer", trailer_names);
+	}
+	response.body.clear();
+	response.set_chunked_content_provider("application/octet-stream",
+	                                      [&data, trailers, truncate](size_t offset, httplib::DataSink &sink) {
+		                                      if (offset >= data.size()) {
+			                                      if (truncate) {
+				                                      return false;
+			                                      }
+			                                      sink.done_with_trailer(trailers);
+			                                      return true;
+		                                      }
+		                                      const auto length = MinValue<size_t>(7, data.size() - offset);
+		                                      if (!sink.write(data.data() + offset, length)) {
+			                                      return false;
+		                                      }
+		                                      if (offset + length == data.size() && !truncate) {
+			                                      sink.done_with_trailer(trailers);
+		                                      }
+		                                      return true;
+	                                      });
+}
+
 static string ExtractCredentialKey(const string &authorization) {
 	auto credential_pos = authorization.find("Credential=");
 	if (credential_pos == string::npos) {
@@ -349,6 +383,7 @@ public:
 		remaining_delete_disconnects = config.failures.transient_delete_disconnects;
 		remaining_post_failures = config.failures.transient_post_failures;
 		remaining_completion_faults = config.failures.completion_fault.count;
+		remaining_bulk_delete_failures = config.bulk_delete.transient_failures;
 		if (config.range.behavior == MockS3RangeBehavior::SHORT_SUCCESS && config.range.behavior_requests > 0) {
 			server.set_keep_alive_max_count(1);
 		}
@@ -490,7 +525,33 @@ public:
 		}
 	}
 
+	//! The bucket a path-style request names: the first path segment after the endpoint's base path,
+	//! or an empty string for a path outside the base path
+	string RequestBucket(const httplib::Request &request) const {
+		if (!StringUtil::StartsWith(request.path, config.endpoint_base_path + "/")) {
+			return string();
+		}
+		auto path = request.path.substr(config.endpoint_base_path.size());
+		auto bucket_end = path.find('/', 1);
+		return path.substr(1, bucket_end == string::npos ? string::npos : bucket_end - 1);
+	}
+
+	//! Whether the request's bucket answers only some key ids (`bucket_key_ids`) and the request is
+	//! signed with none of them
+	bool IsKeyRefusedForBucket(const httplib::Request &request) const {
+		auto entry = config.auth.bucket_key_ids.find(RequestBucket(request));
+		if (entry == config.auth.bucket_key_ids.end()) {
+			return false;
+		}
+		auto &allowed_keys = entry->second;
+		auto key_id = ExtractCredentialKey(GetHeader(request, "Authorization"));
+		return std::find(allowed_keys.begin(), allowed_keys.end(), key_id) == allowed_keys.end();
+	}
+
 	bool ShouldRejectStaleCredentials(const httplib::Request &request) const {
+		if (IsKeyRefusedForBucket(request)) {
+			return true;
+		}
 		auto authorization = GetHeader(request, "Authorization");
 		if (!config.auth.stale_authorization.empty()) {
 			return authorization == config.auth.stale_authorization && MatchesRefreshTarget(request);
@@ -702,6 +763,14 @@ public:
 		Record(request, response.status);
 	}
 
+	void SendInternalError(const httplib::Request &request, httplib::Response &response) const {
+		response.status = 500;
+		response.set_content(
+		    "<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>",
+		    "application/xml");
+		Record(request, response.status);
+	}
+
 	void SendDisconnectedResponse(const httplib::Request &request, httplib::Response &response,
 	                              int status = 200) const {
 		response.status = status;
@@ -714,6 +783,9 @@ public:
 		response.set_content(StringUtil::Format("<Error><Code>%s</Code><Message>stale credentials</Message></Error>",
 		                                        config.auth.stale_error_code),
 		                     "application/xml");
+		for (const auto &header : config.auth.response_headers) {
+			response.set_header(header.first, header.second);
+		}
 		Record(request, response.status);
 	}
 
@@ -771,6 +843,14 @@ public:
 			response.set_content("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 			                     "<Error><Code>InvalidRequest</Code><Message>malformed request</Message></Error>",
 			                     "application/xml");
+		}
+		if (config.failures.truncate_failure_transfer) {
+			response.set_content_provider(response.body.size(), "application/xml",
+			                              [](size_t, size_t, httplib::DataSink &sink) {
+				                              sink.write("<", 1);
+				                              return false;
+			                              });
+			response.body.clear();
 		}
 		Record(request, response.status);
 	}
@@ -959,6 +1039,15 @@ public:
 	}
 
 	void SendBulkDeleteResponse(const httplib::Request &request, httplib::Response &response) const {
+		if (remaining_bulk_delete_failures.load() > 0) {
+			remaining_bulk_delete_failures--;
+			response.status = config.bulk_delete.transient_failure_status;
+			response.set_content("<Error><Code>" + config.bulk_delete.transient_failure_code +
+			                         "</Code><Message>Injected bulk delete failure</Message></Error>",
+			                     "application/xml");
+			Record(request, response.status);
+			return;
+		}
 		auto key_count = CountDeleteKeys(request.body);
 		if (config.bulk_delete.maximum_key_count.IsValid() &&
 		    key_count > config.bulk_delete.maximum_key_count.GetIndex()) {
@@ -1006,6 +1095,8 @@ public:
 		}
 		const auto end = MinValue<idx_t>(offset + config.list.tree_page_size, entries.size());
 		const bool truncated = end < entries.size();
+		bool unconvertible = !continuation_token.empty() && config.list.tree_unconvertible_later_pages > 0 &&
+		                     tree_unconvertible_pages_sent.fetch_add(1) < config.list.tree_unconvertible_later_pages;
 		string body = StringUtil::Format(
 		    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 		    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
@@ -1021,8 +1112,10 @@ public:
 			if (entries[i].second) {
 				body += StringUtil::Format("<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", entries[i].first);
 			} else {
-				body += StringUtil::Format(
-				    "<Contents><Key>%s</Key><ETag>&quot;tree&quot;</ETag><Size>1</Size></Contents>", entries[i].first);
+				body +=
+				    StringUtil::Format("<Contents><Key>%s</Key><ETag>&quot;tree&quot;</ETag><Size>%s</Size></Contents>",
+				                       entries[i].first, unconvertible ? "not-a-size" : "1");
+				unconvertible = false;
 			}
 		}
 		body += "</ListBucketResult>";
@@ -1126,9 +1219,13 @@ public:
 				SendS3Error400(request, response, config.failures.failure_is_request_timeout);
 			} else {
 				response.status = config.failures.transient_post_status;
-				response.set_content(
-				    "<Error><Code>TooManyRequests</Code><Message>Injected initialization throttle</Message></Error>",
-				    "application/xml");
+				if (!config.failures.transient_post_code.empty()) {
+					response.set_content("<Error><Code>" + config.failures.transient_post_code +
+					                         "</Code><Message>Injected initialization failure</Message></Error>",
+					                     "application/xml");
+				} else if (!config.failures.transient_post_body.empty()) {
+					response.set_content(config.failures.transient_post_body, "text/html");
+				}
 				Record(request, response.status);
 			}
 			return;
@@ -1190,6 +1287,142 @@ public:
 		Record(request, response.status);
 	}
 
+	//! The extra object served at this request path, or nullptr when the path names none of them
+	optional_ptr<const MockS3ObjectConfig> FindExtraObject(const string &request_path) const {
+		for (auto &object : config.extra_objects) {
+			if (request_path == ExtraObjectPath(object)) {
+				return object;
+			}
+		}
+		return nullptr;
+	}
+
+	string ExtraObjectPath(const MockS3ObjectConfig &object) const {
+		return config.endpoint_base_path + StringUtil::Format("/%s/%s", object.bucket, object.key);
+	}
+
+	//! Send a region redirect or an auth failure when the request gets one, and return whether it did
+	bool SendRegionRedirectOrAuthFailure(const httplib::Request &request, httplib::Response &response) const {
+		if (ShouldRedirectRegion(request)) {
+			SendRegionRedirect(request, response);
+			return true;
+		}
+		if (ShouldRejectStaleCredentials(request)) {
+			SendAuthFailure(request, response);
+			return true;
+		}
+		return false;
+	}
+
+	//! Answer HEAD, GET and ListObjectsV2 for every extra object, with the credential and region
+	//! checks of the configured object and none of its injected failures
+	void RegisterExtraObjectRoutes() {
+		set<string> extra_buckets;
+		for (idx_t index = 0; index < config.extra_objects.size(); index++) {
+			auto &object = config.extra_objects[index];
+			if (object.bucket == config.object.bucket) {
+				// the routes of the two would collide, and the release build these tests run in
+				// compiles an assertion out
+				throw InternalException("MockS3Server: extra object bucket \"%s\" is the configured object's bucket",
+				                        object.bucket);
+			}
+			extra_buckets.insert(object.bucket);
+			const auto object_path = ExtraObjectPath(object);
+			auto get_object = [this, index](const httplib::Request &request, httplib::Response &response) {
+				HandleExtraObjectGet(request, response, index);
+			};
+			server.Get(object_path, get_object);
+			server.Get("https?://[^/]+" + object_path, get_object);
+		}
+		for (auto &bucket : extra_buckets) {
+			auto list_extra_objects = [this, bucket](const httplib::Request &request, httplib::Response &response) {
+				HandleExtraObjectList(request, response, bucket);
+			};
+			const auto bucket_path = config.endpoint_base_path + StringUtil::Format("/%s", bucket);
+			server.Get(bucket_path, list_extra_objects);
+			server.Get(bucket_path + "/", list_extra_objects);
+		}
+	}
+
+	//! GET of the extra object at `index`: the whole object, or the requested range of it
+	void HandleExtraObjectGet(const httplib::Request &request, httplib::Response &response, idx_t index) {
+		if (SendRegionRedirectOrAuthFailure(request, response)) {
+			return;
+		}
+		auto &data = config.extra_objects[index].data;
+		auto range = GetHeader(request, "Range");
+		if (range.empty()) {
+			response.status = 200;
+			SetGetHeaders(response, string());
+			response.set_content(data, "application/octet-stream");
+			Record(request, response.status);
+			return;
+		}
+		idx_t range_start;
+		idx_t range_end;
+		if (!ParseRange(range, data.size(), range_start, range_end)) {
+			response.status = 416;
+			Record(request, response.status);
+			return;
+		}
+		response.status = 206;
+		response.set_header("Accept-Ranges", "bytes");
+		SetGetHeaders(response, string());
+		// the whole object: the HTTP server answers the request's range from it
+		response.set_content(data, "application/octet-stream");
+		Record(request, response.status);
+	}
+
+	//! ListObjectsV2 of a bucket that holds extra objects; any other GET of the bucket gets a 404
+	void HandleExtraObjectList(const httplib::Request &request, httplib::Response &response, const string &bucket) {
+		if (request.target.find("list-type=2") == string::npos) {
+			response.status = 404;
+			Record(request, response.status);
+			return;
+		}
+		if (SendRegionRedirectOrAuthFailure(request, response)) {
+			return;
+		}
+		SendExtraObjectListSuccess(request, response, bucket);
+	}
+
+	//! One <Contents> element of a ListObjectsV2 result
+	static string ListObjectsContents(const string &key, const string &unquoted_etag, idx_t size) {
+		return StringUtil::Format("<Contents><Key>%s</Key><ETag>&quot;%s&quot;</ETag><Size>%llu</Size></Contents>", key,
+		                          unquoted_etag, static_cast<unsigned long long>(size));
+	}
+
+	//! A ListObjectsV2 result of one page that is not truncated, around `entries`, the page's <Contents> elements
+	static string ListObjectsBody(const string &bucket, const string &prefix, idx_t key_count, const string &entries) {
+		//! The MaxKeys S3 reports when the request sets none
+		static constexpr idx_t DEFAULT_MAX_KEYS = 1000;
+		return StringUtil::Format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+		                          "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+		                          "<Name>%s</Name><Prefix>%s</Prefix><KeyCount>%llu</KeyCount>"
+		                          "<MaxKeys>%llu</MaxKeys><IsTruncated>false</IsTruncated>%s</ListBucketResult>",
+		                          bucket, prefix, static_cast<unsigned long long>(key_count),
+		                          static_cast<unsigned long long>(DEFAULT_MAX_KEYS), entries);
+	}
+
+	//! List every extra object of one bucket whose key starts with the requested prefix
+	void SendExtraObjectListSuccess(const httplib::Request &request, httplib::Response &response,
+	                                const string &bucket) const {
+		auto prefix = GetParameter(request, "prefix");
+		auto unquoted_etag = StringUtil::Replace(config.metadata.etag, "\"", "");
+		string entries;
+		idx_t key_count = 0;
+		for (auto &object : config.extra_objects) {
+			if (object.bucket != bucket || !StringUtil::StartsWith(object.key, prefix)) {
+				continue;
+			}
+			key_count++;
+			entries += ListObjectsContents(object.key, unquoted_etag, object.data.size());
+		}
+		response.status = 200;
+		response.set_content(ListObjectsBody(bucket, prefix, key_count, entries), "application/xml");
+		Record(request, response.status);
+	}
+
 	void RegisterRoutes() {
 		D_ASSERT(config.endpoint_base_path.empty() ||
 		         (config.endpoint_base_path[0] == '/' && config.endpoint_base_path.back() != '/'));
@@ -1218,6 +1451,16 @@ public:
 			}
 			auto omitted_bytes = MinValue<idx_t>(config.range.truncated_bytes, response.body.size());
 			response.body.resize(response.body.size() - omitted_bytes);
+			// Use chunked framing so httplib does not restore Content-Length.
+			auto body = std::move(response.body);
+			response.set_chunked_content_provider(
+			    "application/octet-stream", [body](size_t offset, httplib::DataSink &sink) {
+				    if (offset < body.size() && !sink.write(body.data() + offset, body.size() - offset)) {
+					    return false;
+				    }
+				    sink.done();
+				    return true;
+			    });
 			auto content_length = response.headers.equal_range("Content-Length");
 			response.headers.erase(content_length.first, content_length.second);
 			auto marker = response.headers.equal_range("X-Mock-Successful-Short-Response");
@@ -1225,8 +1468,21 @@ public:
 		});
 
 		server.set_pre_routing_handler([this, path](const httplib::Request &request, httplib::Response &response) {
-			if (request.method != "HEAD" || request.path != path) {
+			if (request.method != "HEAD") {
 				return httplib::Server::HandlerResponse::Unhandled;
+			}
+			if (request.path != path) {
+				auto extra = FindExtraObject(request.path);
+				if (!extra) {
+					return httplib::Server::HandlerResponse::Unhandled;
+				}
+				if (SendRegionRedirectOrAuthFailure(request, response)) {
+					return httplib::Server::HandlerResponse::Handled;
+				}
+				response.status = 200;
+				SetObjectHeaders(response, extra->data, string());
+				Record(request, response.status);
+				return httplib::Server::HandlerResponse::Handled;
 			}
 			if (config.metadata.redirect_head && !request.has_param("redirected")) {
 				response.set_redirect(config.metadata.redirect_location.empty() ? path + "?redirected=true"
@@ -1314,8 +1570,12 @@ public:
 
 			auto range = GetHeader(request, "Range");
 			if (range.empty()) {
-				response.status = 200;
+				response.status = config.full_get.status;
 				SetGetHeaders(response, generation);
+				for (const auto &header : config.full_get.response_headers) {
+					response.headers.erase(header.first);
+					response.set_header(header.first, header.second);
+				}
 				if (config.full_get.block_until_released) {
 					response.set_content_provider(
 					    data.size(), "application/octet-stream",
@@ -1336,21 +1596,8 @@ public:
 					return;
 				}
 				if (config.full_get.chunked) {
-					response.set_chunked_content_provider(
-					    "application/octet-stream", [this, &data](size_t offset, httplib::DataSink &sink) {
-						    if (offset >= data.size()) {
-							    sink.done();
-							    return true;
-						    }
-						    const auto length = MinValue<size_t>(7, data.size() - offset);
-						    if (!sink.write(data.data() + offset, length)) {
-							    return false;
-						    }
-						    if (offset + length == data.size()) {
-							    sink.done();
-						    }
-						    return true;
-					    });
+					SetChunkedResponse(response, data, config.full_get.response_trailers,
+					                   config.full_get.truncate_chunked);
 					Record(request, response.status);
 					return;
 				}
@@ -1495,6 +1742,12 @@ public:
 				SendSlowDown(request, response);
 				return;
 			}
+			if (config.failures.internal_error_prefix_lists > 0 &&
+			    StringUtil::StartsWith(GetParameter(request, "prefix"), config.failures.internal_error_list_prefix) &&
+			    internal_error_prefix_lists_sent.fetch_add(1) < config.failures.internal_error_prefix_lists) {
+				SendInternalError(request, response);
+				return;
+			}
 			if (config.failures.max_concurrent_lists > 0 && in_flight.count > config.failures.max_concurrent_lists) {
 				SendSlowDown(request, response);
 				return;
@@ -1516,12 +1769,19 @@ public:
 		};
 		server.Get(bucket_path, list_objects);
 		server.Get(bucket_path_with_slash, list_objects);
+		RegisterExtraObjectRoutes();
 
 		server.Put(route_path, [this](const httplib::Request &request, httplib::Response &response) {
 			HandleObjectPut(request, response);
 		});
 		server.Put(proxy_path, [this](const httplib::Request &request, httplib::Response &response) {
 			HandleObjectPut(request, response);
+		});
+
+		server.Patch(route_path, [this](const httplib::Request &request, httplib::Response &response) {
+			response.status = 200;
+			response.set_content(request.body, "application/octet-stream");
+			Record(request, response.status);
 		});
 
 		server.Post(route_path, [this](const httplib::Request &request, httplib::Response &response) {
@@ -1554,6 +1814,10 @@ public:
 			server.Options(route_path, [this](const httplib::Request &request, httplib::Response &response) {
 				response.status = 200;
 				response.set_content(config.http_response.options_body, "application/octet-stream");
+				if (!config.http_response.options_trailers.empty()) {
+					SetChunkedResponse(response, config.http_response.options_body,
+					                   config.http_response.options_trailers);
+				}
 				Record(request, response.status);
 			});
 		}
@@ -1585,8 +1849,10 @@ public:
 	//! Injected request failures
 	mutable atomic<idx_t> transient_503_lists_sent {0};
 	mutable atomic<idx_t> transient_503_prefix_lists_sent {0};
+	mutable atomic<idx_t> internal_error_prefix_lists_sent {0};
 	mutable atomic<idx_t> transient_400_lists_sent {0};
 	mutable atomic<idx_t> malformed_success_lists_sent {0};
+	mutable atomic<idx_t> tree_unconvertible_pages_sent {0};
 	mutable atomic<idx_t> remaining_put_failures {0};
 	mutable atomic<idx_t> remaining_get_failures {0};
 	mutable atomic<idx_t> remaining_range_behavior_requests {0};
@@ -1596,6 +1862,7 @@ public:
 	mutable atomic<idx_t> remaining_delete_disconnects {0};
 	mutable atomic<idx_t> remaining_post_failures {0};
 	mutable atomic<idx_t> remaining_completion_faults {0};
+	mutable atomic<idx_t> remaining_bulk_delete_failures {0};
 
 	//! Request observations
 	mutable annotated_mutex observation_lock;
