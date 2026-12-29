@@ -69,6 +69,9 @@ struct S3AuthRequestOptions {
 	string kms_key_id;
 	optional<S3SSECustomerKey> sse_customer_key;
 
+	//! Canned ACL (x-amz-acl) for the objects that writes create
+	string acl;
+
 	//! Request billing
 	bool requester_pays = false;
 	string user_project;
