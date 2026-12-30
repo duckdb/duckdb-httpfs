@@ -14,6 +14,9 @@ struct CreateS3SecretFunctions {
 public:
 	//! Register all CreateSecretFunctions
 	static void Register(ExtensionLoader &loader);
+	//! Register the "none" provider for a type. Not called at load yet: duckdb-aws still registers 'none'
+	//! for the same types with ERROR_ON_CONFLICT, and a LOAD aws after httpfs would then throw
+	static void RegisterNoneProvider(DatabaseInstance &db, string type);
 
 	//! Secret refreshing mechanisms
 	static CreateSecretInput GenerateRefreshSecretInfo(const SecretEntry &secret_entry, Value &refresh_info);

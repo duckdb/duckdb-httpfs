@@ -326,15 +326,22 @@ void CreateS3SecretFunctions::RegisterCreateSecretFunction(ExtensionLoader &load
 	SetBaseNamedParams(from_empty_config_fun2, type);
 	loader.RegisterFunction(from_empty_config_fun2);
 
+	// httpfs ships a 'none' provider for the s3, r2 and gcs types (RegisterNoneProvider), but does not
+	// register it at load yet: duckdb-aws still registers 'none' for the same types with ERROR_ON_CONFLICT,
+	// so a LOAD aws after httpfs would throw. The call moves here once duckdb-aws drops its registration
+	// and DuckDB's autoload tables point these providers at httpfs.
+}
+
+void CreateS3SecretFunctions::RegisterNoneProvider(DatabaseInstance &db, string type) {
 	if (type == S3SecretConfig::AWS_SECRET_TYPE) {
 		// The aws type is an SDK identity; its 'none' provider stays with the aws extension
 		return;
 	}
 	CreateSecretFunction none_fun = {type, "none", CreateS3SecretFromNone};
 	SetNoneProviderNamedParams(none_fun, type);
-	// duckdb-aws also registers a 'none' provider for these types; a second registration must not throw, and
-	// this implementation wins: it is the one that stores explicit empty credentials
-	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	// A 'none' provider registered earlier loses: this implementation is the one that stores explicit
+	// empty credentials
+	auto &config = DBConfig::GetConfig(db);
 	config.secret_manager->RegisterSecretFunction(std::move(none_fun), OnCreateConflict::REPLACE_ON_CONFLICT);
 }
 
