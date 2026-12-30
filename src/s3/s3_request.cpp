@@ -162,6 +162,11 @@ private:
 	}
 };
 
+// S3 Tables buckets (reserved suffix --table-s3) reject x-amz-request-payer with 400 S3TablesUnsupportedHeader.
+static bool IsS3TablesBucket(const string &bucket) {
+	return StringUtil::CIEndsWith(bucket, "--table-s3");
+}
+
 struct S3HeaderBuilder {
 	struct CanonicalHeader {
 		string name;
@@ -170,9 +175,9 @@ struct S3HeaderBuilder {
 
 public:
 	S3HeaderBuilder(EncryptionUtil &encryption_util_p, string encoded_url_p, const S3RequestQuery &query_p,
-	                string host_p, string service_p, S3RequestOperation operation_p, const S3AuthParams &auth_params_p,
-	                string date_now_p, string datetime_now_p, string payload_hash_p, string content_type_p,
-	                string content_md5_p, HTTPHeaders &headers_p)
+	                string host_p, const string &bucket, string service_p, S3RequestOperation operation_p,
+	                const S3AuthParams &auth_params_p, string date_now_p, string datetime_now_p, string payload_hash_p,
+	                string content_type_p, string content_md5_p, HTTPHeaders &headers_p)
 	    : encryption_util(encryption_util_p), encoded_url(std::move(encoded_url_p)), query(query_p.CanonicalQuery()),
 	      host(std::move(host_p)), service(std::move(service_p)),
 	      method(HTTPFSUtil::GetRequestMethod(S3RequestUtil::GetOperationInfo(operation_p).request_type)),
@@ -183,6 +188,8 @@ public:
 	                  S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
 	      use_sse_customer(auth_params.GetRequestOptions().sse_customer_key.has_value() &&
 	                       S3RequestUtil::GetOperationInfo(operation_p).uses_sse_customer_headers),
+	      use_requester_pays(auth_params.GetRequestOptions().requester_pays &&
+	                         auth_params.GetProvider().GetType() != S3ProviderType::GCS && !IsS3TablesBucket(bucket)),
 	      headers(headers_p) {
 	}
 
@@ -230,7 +237,7 @@ private:
 			headers.Set("x-amz-server-side-encryption-customer-key", sse_customer_key.GetKey());
 			headers.Set("x-amz-server-side-encryption-customer-key-md5", sse_customer_key.GetKeyMD5());
 		}
-		if (request_options.requester_pays && auth_params.GetProvider().GetType() != S3ProviderType::GCS) {
+		if (use_requester_pays) {
 			headers.Set("x-amz-request-payer", "requester");
 		}
 		if (!content_md5.empty()) {
@@ -332,6 +339,7 @@ private:
 	const string content_md5;
 	const bool use_sse_kms;
 	const bool use_sse_customer;
+	const bool use_requester_pays;
 	HTTPHeaders &headers;
 };
 
@@ -423,9 +431,9 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 		return headers;
 	}
 	case S3AuthType::SIGV4: {
-		S3HeaderBuilder(encryption_util, encoded_path, query, host, "s3", operation, auth_params, std::move(date_now),
-		                std::move(datetime_now), std::move(payload_hash), std::move(content_type),
-		                std::move(content_md5), headers)
+		S3HeaderBuilder(encryption_util, encoded_path, query, host, parsed_url.GetBucket(), "s3", operation,
+		                auth_params, std::move(date_now), std::move(datetime_now), std::move(payload_hash),
+		                std::move(content_type), std::move(content_md5), headers)
 		    .Create();
 		return headers;
 	}
