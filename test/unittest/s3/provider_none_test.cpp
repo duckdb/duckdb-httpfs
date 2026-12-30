@@ -138,6 +138,8 @@ TEST_CASE("gcs and r2 PROVIDER none secrets reach a custom endpoint unsigned", "
 	// stray credentials in the global configuration must not reach these requests either
 	S3TestHelper::RequireQueryOk(con, "SET s3_access_key_id='BOGUS_KEY'");
 	S3TestHelper::RequireQueryOk(con, "SET s3_secret_access_key='BOGUS_SECRET'");
+	// and neither must the global billing project: it only works on signed requests
+	S3TestHelper::RequireQueryOk(con, "SET gcs_user_project='billing-project'");
 
 	S3TestHelper::RequireQueryOk(
 	    con, StringUtil::Format(
@@ -161,6 +163,9 @@ TEST_CASE("gcs and r2 PROVIDER none secrets reach a custom endpoint unsigned", "
 	for (auto &observation : observations) {
 		REQUIRE(observation.authorization.empty());
 		REQUIRE(observation.status < 400);
+		for (auto &header : observation.headers) {
+			REQUIRE(StringUtil::CIEquals(header.first, "x-goog-user-project") == false);
+		}
 	}
 }
 
@@ -276,6 +281,12 @@ TEST_CASE("PROVIDER none validates its options and stores explicit empty credent
 	REQUIRE(QueryValue("SELECT contains(secret_string, ';key_id=;') AND NOT contains(secret_string, 'BOGUS') "
 	                   "AND contains(secret_string, 'requester_pays=false') "
 	                   "FROM duckdb_secrets() WHERE name = 's3_none'")
+	            .GetValue<bool>());
+
+	// the gcs secret pins the signed-request options too; the last map entry has no trailing ';'
+	REQUIRE(QueryValue("SELECT regexp_matches(secret_string, ';bearer_token=(;|$)') "
+	                   "AND regexp_matches(secret_string, ';user_project=(;|$)') "
+	                   "FROM duckdb_secrets() WHERE name = 'gcs_none'")
 	            .GetValue<bool>());
 
 	// ACCOUNT_ID keeps its config-provider meaning: it is the bucket address, not a credential

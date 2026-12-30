@@ -241,6 +241,7 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateS3SecretFromNone(ClientCon
 	kv_secret.secret_map["requester_pays"] = Value::BOOLEAN(false);
 	if (input.type == S3SecretConfig::GCS_SECRET_TYPE) {
 		kv_secret.secret_map["bearer_token"] = Value("");
+		kv_secret.secret_map["user_project"] = Value("");
 	}
 	return secret;
 }
