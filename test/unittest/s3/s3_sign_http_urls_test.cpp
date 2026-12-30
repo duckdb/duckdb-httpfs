@@ -66,7 +66,7 @@ CREATE SECRET %s (
 
 } // namespace
 
-TEST_CASE("An http url inside an s3 secret's http scope is signed as an S3 request", "[s3][sign_http_urls]") {
+TEST_CASE("An http url inside an s3 secret's http scope is signed as an S3 request", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
 
@@ -93,7 +93,7 @@ TEST_CASE("An http url inside an s3 secret's http scope is signed as an S3 reque
 	REQUIRE(saw_range_get);
 }
 
-TEST_CASE("A default-scoped s3 secret never touches http urls", "[s3][sign_http_urls]") {
+TEST_CASE("A default-scoped s3 secret never touches http urls", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	// no SCOPE: the default s3://-style scopes apply, so the http url stays a plain unsigned request
 	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
@@ -119,7 +119,7 @@ CREATE SECRET default_scoped (
 	}
 }
 
-TEST_CASE("A secret scoped to another http prefix does not sign", "[s3][sign_http_urls]") {
+TEST_CASE("A secret scoped to another http prefix does not sign", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	f.CreateSecret("other_host", "http://other.example/");
 	f.CreateSecret("other_bucket", "http://" + f.server.Endpoint() + "/another-bucket/");
@@ -135,7 +135,7 @@ TEST_CASE("A secret scoped to another http prefix does not sign", "[s3][sign_htt
 	}
 }
 
-TEST_CASE("A raw transport-manager session to a scoped http url is signed", "[s3][sign_http_urls]") {
+TEST_CASE("A raw transport-manager session to a scoped http url is signed", "[httpfs][s3][sign_http_urls]") {
 	// core's extension installer fetches over GetHTTPTransportManager().CreateSession(context, url), never through
 	// the file system; this is the path that makes INSTALL from a private repository work
 	SignHttpUrlsFixture f;
@@ -161,7 +161,7 @@ TEST_CASE("A raw transport-manager session to a scoped http url is signed", "[s3
 	REQUIRE(!MockS3HeaderValues(observations[0], "x-amz-date").empty());
 }
 
-TEST_CASE("Every attempt of a retried request is signed", "[s3][sign_http_urls]") {
+TEST_CASE("Every attempt of a retried request is signed", "[httpfs][s3][sign_http_urls]") {
 	auto config = SignHttpUrlsFixture::MakeConfig();
 	config.failures.transient_get_failures = 1;
 	config.failures.failure_is_request_timeout = true;
@@ -186,7 +186,7 @@ TEST_CASE("Every attempt of a retried request is signed", "[s3][sign_http_urls]"
 	REQUIRE(get_attempts >= 2);
 }
 
-TEST_CASE("A bearer-only GCS secret scoped to an http url sends its bearer token", "[s3][sign_http_urls]") {
+TEST_CASE("A bearer-only GCS secret scoped to an http url sends its bearer token", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
 CREATE SECRET gcs_bearer (
@@ -218,7 +218,7 @@ CREATE SECRET gcs_bearer (
 	}
 }
 
-TEST_CASE("An https amazonaws url resolves its region from its host", "[s3][sign_http_urls]") {
+TEST_CASE("An https amazonaws url resolves its region from its host", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	// the secret names no ENDPOINT and a different REGION; the AWS host is fully determined and wins
 	S3TestHelper::RequireQueryOk(f.con, R"(
@@ -245,7 +245,7 @@ CREATE SECRET aws_regional (
 	REQUIRE(f.server.Observations().empty());
 }
 
-TEST_CASE("A path-style amazonaws url reads its region off the host", "[s3][sign_http_urls]") {
+TEST_CASE("A path-style amazonaws url reads its region off the host", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET aws_path (
@@ -267,7 +267,7 @@ CREATE SECRET aws_path (
 	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/dir/file.csv");
 }
 
-TEST_CASE("The legacy global amazonaws endpoint takes the region from the secret", "[s3][sign_http_urls]") {
+TEST_CASE("The legacy global amazonaws endpoint takes the region from the secret", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET aws_legacy (
@@ -290,7 +290,7 @@ CREATE SECRET aws_legacy (
 	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/key.csv");
 }
 
-TEST_CASE("A non-AWS host that is not the secret's endpoint is not refused", "[s3][sign_http_urls]") {
+TEST_CASE("A non-AWS host that is not the secret's endpoint is not refused", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	// the user named the host in the scope, so it is signed like any other
 	S3TestHelper::RequireQueryOk(f.con, R"(
@@ -315,7 +315,8 @@ CREATE SECRET own_host (
 	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/a/b.parquet");
 }
 
-TEST_CASE("A virtual-hosted bucket below the secret's endpoint signs the url's own path", "[s3][sign_http_urls]") {
+TEST_CASE("A virtual-hosted bucket below the secret's endpoint signs the url's own path",
+          "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET vhost_endpoint (
@@ -339,7 +340,7 @@ CREATE SECRET vhost_endpoint (
 	REQUIRE(parsed.GetHost() == "my-bucket.storage.example.org");
 }
 
-TEST_CASE("A scope entry signs only urls on its own host", "[s3][sign_http_urls]") {
+TEST_CASE("A scope entry signs only urls on its own host", "[httpfs][s3][sign_http_urls]") {
 	// a broad entry ('' or 'https:') makes core match the secret for every url; the http entry must then
 	// match the url's whole host, or a lookalike host ('https://my-host.com.other.example/...' below the
 	// entry 'https://my-host.com') would receive a signed request
@@ -371,7 +372,7 @@ CREATE SECRET lookalike (
 	}
 }
 
-TEST_CASE("A presigned url below a signing scope is sent unchanged", "[s3][sign_http_urls]") {
+TEST_CASE("A presigned url below a signing scope is sent unchanged", "[httpfs][s3][sign_http_urls]") {
 	// the query already carries the url's one authentication mechanism; an Authorization header would
 	// add a second one, which S3 refuses
 	SignHttpUrlsFixture f;
@@ -388,7 +389,7 @@ TEST_CASE("A presigned url below a signing scope is sent unchanged", "[s3][sign_
 	}
 }
 
-TEST_CASE("A signing secret wins over an http secret's bearer token on the same url", "[s3][sign_http_urls]") {
+TEST_CASE("A signing secret wins over an http secret's bearer token on the same url", "[httpfs][s3][sign_http_urls]") {
 	// the signature owns the Authorization header: the http secret's bearer token must not ride along
 	// as a second one
 	SignHttpUrlsFixture f;
@@ -409,7 +410,7 @@ TEST_CASE("A signing secret wins over an http secret's bearer token on the same 
 	}
 }
 
-TEST_CASE("A gcs secret's USER_PROJECT reaches signed http urls", "[s3][sign_http_urls]") {
+TEST_CASE("A gcs secret's USER_PROJECT reaches signed http urls", "[httpfs][s3][sign_http_urls]") {
 	// requester-pays buckets need x-goog-user-project on every request, over gcs:// and http(s) alike
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
@@ -437,7 +438,7 @@ CREATE SECRET gcs_hmac (
 	}
 }
 
-TEST_CASE("Deprecated s3 url parameters do not apply to signed http urls", "[s3][sign_http_urls]") {
+TEST_CASE("Deprecated s3 url parameters do not apply to signed http urls", "[httpfs][s3][sign_http_urls]") {
 	// an http(s) url's query belongs to the server; reading it as S3 configuration refused ordinary
 	// parameters and let s3_access_key_id replace the secret's key
 	SignHttpUrlsFixture f;
@@ -457,7 +458,7 @@ TEST_CASE("Deprecated s3 url parameters do not apply to signed http urls", "[s3]
 	}
 }
 
-TEST_CASE("A virtual-hosted gcs url reaches a top-level object without an ENDPOINT", "[s3][sign_http_urls]") {
+TEST_CASE("A virtual-hosted gcs url reaches a top-level object without an ENDPOINT", "[httpfs][s3][sign_http_urls]") {
 	// signing needs only the url's host, encoded path and query; a bucket/key split mistook the
 	// filename of a virtual-hosted bucket's top-level object for the bucket
 	SignHttpUrlsFixture f;
@@ -486,7 +487,7 @@ CREATE SECRET gcs_vhost (
 	REQUIRE(listing.GetQueryString() == "list-type=2");
 }
 
-TEST_CASE("An http url below a signing scope refuses the customer encryption key", "[s3][sign_http_urls]") {
+TEST_CASE("An http url below a signing scope refuses the customer encryption key", "[httpfs][s3][sign_http_urls]") {
 	// the ENDPOINT resolves to https and would pass an endpoint-only check, while the request itself
 	// goes to the url's plain http host, which would carry the key unencrypted
 	SignHttpUrlsFixture f;
@@ -521,7 +522,7 @@ CREATE SECRET sse_signer (
 	REQUIRE(observations.empty());
 }
 
-TEST_CASE("A signed http read does not follow a redirect", "[s3][sign_http_urls]") {
+TEST_CASE("A signed http read does not follow a redirect", "[httpfs][s3][sign_http_urls]") {
 	// a followed redirect would carry the session token (and a customer encryption key) to a host the
 	// secret's scope never covered, and a same-host redirect would carry the old path's signature
 	MockS3Server other_server(SignHttpUrlsFixture::MakeConfig());
@@ -565,7 +566,7 @@ CREATE SECRET signer (
 	}
 }
 
-TEST_CASE("The signed canonical path is the request path re-encoded the S3 way", "[s3][sign_http_urls]") {
+TEST_CASE("The signed canonical path is the request path re-encoded the S3 way", "[httpfs][s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET encoder (
