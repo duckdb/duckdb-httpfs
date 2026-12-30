@@ -44,6 +44,7 @@ public:
 	explicit S3SecretBuilder(CreateSecretInput &input_p) : input(input_p) {
 		auto scope = input.scope.empty() ? S3SecretConfig::DefaultSecretScope(static_cast<const string &>(input.type))
 		                                 : input.scope;
+		S3SecretConfig::ValidateScope(static_cast<const string &>(input.type), scope);
 		secret = make_uniq<KeyValueSecret>(std::move(scope), input.type, input.provider, input.name);
 		secret->redact_keys = {"secret", "session_token"};
 	}

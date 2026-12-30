@@ -103,6 +103,25 @@ void S3AuthResolveOptions::ApplyTo(S3AuthConfig &config) const {
 	}
 }
 
+bool S3NamedSecretReader::HasHostedHttpScopeFor(const string &url) const {
+	if (!secret) {
+		return false;
+	}
+	for (const auto &entry : secret->GetScope()) {
+		if (!S3UrlScheme::IsHttpUrl(entry) || !StringUtil::CIStartsWith(url, entry)) {
+			continue;
+		}
+		// the prefix check alone would accept a lookalike host below a pathless entry
+		// ('https://my-host.com.other.example/...' starts with 'https://my-host.com'), so the entry
+		// must also name the url's whole host
+		auto entry_host = S3UrlScheme::HttpUrlHost(entry);
+		if (!entry_host.empty() && StringUtil::CIEquals(entry_host, S3UrlScheme::HttpUrlHost(url))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 S3AuthParams S3AuthResolver::Resolve(optional_ptr<FileOpener> opener, FileOpenerInfo &info) {
 	// Capture the database policy before looking up per-path configuration.
 	return Resolve(opener, info, S3AuthResolveOptions::ForOperation(opener));
@@ -146,6 +165,12 @@ static void SetEndpoint(S3AuthConfig &config, string endpoint) {
 S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const string &file_path) {
 	S3AuthConfig config;
 	config.route = S3UrlScheme::MatchRoutedUrl(file_path);
+	if (S3UrlScheme::IsHttpUrl(file_path)) {
+		// a plain http(s) url keeps its scheme for transport; the provider comes from the matched secret's type
+		auto scheme = StringUtil::Lower(file_path.substr(0, file_path.find("://") + 3));
+		config.route = {S3SecretConfig::ProviderTypeOf(secret_reader.GetSecretType()), std::move(scheme),
+		                S3UrlSchemeOrigin::HTTP};
+	}
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
 	secret_reader.TryGetSecretKeyOrSetting("region", "s3_region", credentials.region);
@@ -216,9 +241,29 @@ static string GetLegacyURLParameterHint(const S3AuthConfig &config, const string
 }
 
 S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_path) {
-	S3Url::ApplyAuthQueryParameters(file_path, config);
+	if (!S3UrlScheme::IsHttpUrl(file_path)) {
+		// an http(s) url's query belongs to the server it names, it is not S3 configuration
+		S3Url::ApplyAuthQueryParameters(file_path, config);
+	}
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
+
+	if (config.route.origin == S3UrlSchemeOrigin::HTTP) {
+		auto host_info = S3Url::ParseHttpHost(file_path);
+		if (host_info.is_aws) {
+			// an AWS host fully determines bucket and region; a configured region cannot redirect the url
+			if (!host_info.region.empty()) {
+				credentials.region = host_info.region;
+			}
+		} else if (EndpointIsUnresolved(config.endpoint)) {
+			// the url names its own host; without an ENDPOINT in the secret that host is the endpoint
+			SetEndpoint(config, config.route.prefix + host_info.host);
+		}
+		if (config.url_style.empty()) {
+			// on a non-endpoint host the first path segment is the bucket unless URL_STYLE says otherwise
+			config.url_style = "path";
+		}
+	}
 
 	if (config.route.type == S3ProviderType::GCS) {
 		if (EndpointIsUnresolved(config.endpoint)) {
@@ -297,7 +342,13 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 		if (!result.provider.SupportsSSECustomerKey()) {
 			throw InvalidInputException("SSE_C_KEY is only supported for S3-compatible endpoints");
 		}
-		if (!result.url.endpoint.UsesSSL()) {
+		if (result.provider.GetRoute().origin == S3UrlSchemeOrigin::HTTP) {
+			// the request goes to the url's own host as written, not to the endpoint, so the url's scheme
+			// decides whether the key would travel encrypted
+			if (!StringUtil::CIEquals(result.provider.GetRoute().prefix, "https://")) {
+				throw InvalidInputException("SSE_C_KEY requires an https:// url");
+			}
+		} else if (!result.url.endpoint.UsesSSL()) {
 			throw InvalidInputException("SSE_C_KEY requires an HTTPS endpoint");
 		}
 		if (result.credentials.access_key_id.empty() || result.credentials.secret_access_key.empty()) {

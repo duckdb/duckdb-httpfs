@@ -1,5 +1,7 @@
 #include "s3/s3_url.hpp"
+#include "s3/s3_provider.hpp"
 
+#include "duckdb/common/helper.hpp"
 #include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
@@ -172,11 +174,76 @@ string S3Url::GetDisplayUrl(const string &url, const S3AuthParams &params) {
 	return query_position == string::npos ? url : url.substr(0, query_position);
 }
 
+S3HttpHostInfo S3Url::ParseHttpHost(const string &url) {
+	D_ASSERT(S3UrlScheme::IsHttpUrl(url));
+	S3HttpHostInfo result;
+	result.host = S3UrlScheme::HttpUrlHost(url);
+
+	static const string AWS_SUFFIX = ".amazonaws.com";
+	auto host = StringUtil::Lower(result.host);
+	// AWS endpoints carry no port; a host with one is some other server
+	if (!StringUtil::EndsWith(host, AWS_SUFFIX) || host.find(':') != string::npos) {
+		return result;
+	}
+	auto labels = host.substr(0, host.size() - AWS_SUFFIX.size());
+	string region;
+	if (labels == "s3") {
+		// path style on the legacy global endpoint: s3.amazonaws.com/bucket
+		result.is_aws = true;
+	} else if (StringUtil::StartsWith(labels, "s3.")) {
+		// path style on a regional endpoint: s3.<region>.amazonaws.com/bucket
+		region = labels.substr(3);
+	} else if (StringUtil::EndsWith(labels, ".s3")) {
+		// virtual-hosted on the legacy global endpoint: <bucket>.s3.amazonaws.com
+		result.is_aws = true;
+		result.bucket = result.host.substr(0, labels.size() - 3);
+	} else {
+		auto separator = labels.find(".s3.");
+		if (separator == string::npos || separator == 0) {
+			return result;
+		}
+		// virtual-hosted on a regional endpoint: <bucket>.s3.<region>.amazonaws.com
+		region = labels.substr(separator + 4);
+		result.bucket = result.host.substr(0, separator);
+	}
+	if (!region.empty()) {
+		// a region is a single label; anything else (dualstack, accesspoint, ...) is out of scope
+		if (region.find('.') != string::npos) {
+			return S3HttpHostInfo {result.host, false, "", ""};
+		}
+		result.is_aws = true;
+		result.region = std::move(region);
+	}
+	return result;
+}
+
+//! A plain http(s) url an s3-type secret signs names the request target directly: the signature covers the
+//! url's host, its path and its query, so no bucket/key split is needed, and a virtual-hosted bucket's
+//! top-level object or a bucket listing of the root path sign like any other read. The path arrives
+//! percent-encoded; decoding and re-encoding yields the canonical form S3-compatible servers recompute.
+//! '+' stays itself: in a path it is a literal character, not an encoded space.
+ParsedS3Url S3Url::ParseHttpUrl(const string &url, const string &prefix) {
+	D_ASSERT(StringUtil::CIStartsWith(url, prefix));
+	auto host_end = MinValue(url.find_first_of("/?", prefix.size()), url.size());
+	auto query_start = MinValue(url.find('?', host_end), url.size());
+	ParsedS3Url result;
+	result.prefix = prefix;
+	result.host = url.substr(prefix.size(), host_end - prefix.size());
+	auto path = url.substr(host_end, query_start - host_end);
+	result.encoded_path = path.empty() ? "/" : Encode(StringUtil::URLDecode(path, false), S3URLEncodeMode::PATH);
+	result.query_string = query_start < url.size() ? url.substr(query_start + 1) : string();
+	result.use_ssl = StringUtil::CIEquals(prefix, "https://");
+	return result;
+}
+
 ParsedS3Url S3Url::Parse(const string &url, const S3AuthParams &params) {
 	string prefix, host, bucket, key, encoded_path, encoded_bucket_path, query_string;
 
 	auto &route = params.GetProvider().GetRoute();
 	prefix = route.prefix;
+	if (route.origin == S3UrlSchemeOrigin::HTTP) {
+		return ParseHttpUrl(url, prefix);
+	}
 	D_ASSERT(StringUtil::CIStartsWith(url, prefix));
 	auto prefix_end_pos = url.find("//") + 2;
 	auto slash_pos = url.find('/', prefix_end_pos);

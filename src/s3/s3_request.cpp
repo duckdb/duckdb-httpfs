@@ -391,6 +391,14 @@ static void VerifyCopySourceAccess(optional_ptr<DatabaseInstance> database, cons
 	}
 }
 
+//! Headers the provider needs on every request, whatever its authentication type
+static void AddProviderRequestHeaders(const S3AuthParams &auth_params, HTTPHeaders &headers) {
+	auto &request_options = auth_params.GetRequestOptions();
+	if (auth_params.GetProvider().GetType() == S3ProviderType::GCS && !request_options.user_project.empty()) {
+		headers["x-goog-user-project"] = request_options.user_project;
+	}
+}
+
 HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const ParsedS3Url &parsed_url,
                                          S3RequestOperation operation, const S3RequestQuery &query,
                                          const S3AuthParams &auth_params, string date_now, string datetime_now,
@@ -404,7 +412,6 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 	                                                                            : parsed_url.GetEncodedPath();
 	auto &provider = auth_params.GetProvider();
 	auto &credentials = auth_params.GetCredentials();
-	auto &request_options = auth_params.GetRequestOptions();
 	auto headers = CreateConfiguredS3Headers(configured_headers, provider.GetType());
 	VerifyCopySourceAccess(database, auth_params, headers);
 	auto auth_type = provider.GetAuthType(auth_params);
@@ -413,9 +420,7 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 	if (provider.GetType() != S3ProviderType::GCS || auth_type != S3AuthType::SIGV4) {
 		provider.ApplyReadCondition(read_condition, headers);
 	}
-	if (provider.GetType() == S3ProviderType::GCS && !request_options.user_project.empty()) {
-		headers["x-goog-user-project"] = request_options.user_project;
-	}
+	AddProviderRequestHeaders(auth_params, headers);
 	switch (auth_type) {
 	case S3AuthType::ANONYMOUS: {
 		headers["Host"] = host;
@@ -439,6 +444,57 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 		}
 		return headers;
 	}
+	}
+	throw InternalException("Unknown S3 authentication type");
+}
+
+void S3RequestUtil::SignHttpRequest(EncryptionUtil &encryption_util, BaseRequest &request,
+                                    const S3AuthParams &auth_params) {
+	S3RequestOperation operation;
+	switch (request.type) {
+	case RequestType::GET_REQUEST:
+		operation = S3RequestOperation::GET_OBJECT;
+		break;
+	case RequestType::HEAD_REQUEST:
+		operation = S3RequestOperation::HEAD_OBJECT;
+		break;
+	default:
+		throw NotImplementedException("Cannot sign HTTP %s to '%s': an S3 secret scoped to an http(s) url signs "
+		                              "reads only (GET and HEAD)",
+		                              HTTPFSUtil::GetRequestMethod(request.type), request.url);
+	}
+	auto parsed_url = S3Url::Parse(request.url, auth_params);
+	vector<pair<string, string>> query_parameters;
+	if (!parsed_url.GetQueryString().empty()) {
+		auto parsed_parameters = S3Url::ParseQueryParameters(parsed_url.GetQueryString());
+		for (const auto presigned : {"X-Amz-Signature", "X-Goog-Signature", "Signature"}) {
+			if (parsed_parameters.find(presigned) != parsed_parameters.end()) {
+				// the query already carries the url's one authentication mechanism; adding a second one
+				// would get the request refused
+				return;
+			}
+		}
+		for (auto &entry : parsed_parameters) {
+			query_parameters.emplace_back(entry.first, entry.second);
+		}
+	}
+	S3RequestQuery query(std::move(query_parameters));
+	auto &provider = auth_params.GetProvider();
+	auto &credentials = auth_params.GetCredentials();
+	AddProviderRequestHeaders(auth_params, request.headers);
+	switch (provider.GetAuthType(auth_params)) {
+	case S3AuthType::ANONYMOUS:
+		// no credentials resolve: the request stays a plain unsigned http(s) request
+		return;
+	case S3AuthType::BEARER:
+		request.headers["Authorization"] = "Bearer " + credentials.oauth2_bearer_token;
+		request.headers["Host"] = parsed_url.GetHost();
+		return;
+	case S3AuthType::SIGV4:
+		S3HeaderBuilder(encryption_util, parsed_url.GetEncodedPath(), query, parsed_url.GetHost(), "s3", operation,
+		                auth_params, "", "", "", "", "", request.headers)
+		    .Create();
+		return;
 	}
 	throw InternalException("Unknown S3 authentication type");
 }

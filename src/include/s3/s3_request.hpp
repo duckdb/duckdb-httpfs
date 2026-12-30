@@ -178,6 +178,10 @@ struct S3RequestUtil {
 	                                 const HTTPConfiguredHeaders &configured_headers = {},
 	                                 const HTTPReadCondition &read_condition = {},
 	                                 optional_ptr<DatabaseInstance> database = nullptr);
+	//! Sign a plain http(s) request in place with the auth material of the s3-type secret scoped to its url.
+	//! Runs per attempt, right before the request is handed to the HTTP client, so every attempt carries a fresh
+	//! x-amz-date over the headers it actually sends. Reads only: GET and HEAD; any other verb is refused.
+	static void SignHttpRequest(EncryptionUtil &encryption_util, BaseRequest &request, const S3AuthParams &auth_params);
 	static string GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len);
 	static bool IsRequestTimeout(const HTTPResponse &response);
 	static bool IsRetryableReceivedResponse(const HTTPResponse &response);
