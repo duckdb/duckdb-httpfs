@@ -111,6 +111,9 @@ private:
 		if (result->http_url_signing) {
 			// the signature owns the Authorization header; a bearer token would make the client send a second one
 			result->bearer_token.clear();
+			// a followed redirect would carry the signed headers (the session token, a customer encryption key) to
+			// a target the secret's scope never checked, and a same-host redirect would keep the old signature
+			result->follow_location = false;
 		}
 		return std::move(result);
 	}

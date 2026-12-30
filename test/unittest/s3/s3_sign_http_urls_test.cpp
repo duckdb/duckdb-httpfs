@@ -343,6 +343,50 @@ CREATE SECRET vhost_endpoint (
 	REQUIRE(parsed.GetHost() == "my-bucket.storage.example.org");
 }
 
+TEST_CASE("A signed http read does not follow a redirect", "[s3][sign_http_urls]") {
+	// a followed redirect would carry the session token (and a customer encryption key) to a host the
+	// secret's scope never covered, and a same-host redirect would carry the old path's signature
+	MockS3Server other_server(SignHttpUrlsFixture::MakeConfig());
+	auto config = SignHttpUrlsFixture::MakeConfig();
+	config.metadata.redirect_head = true;
+	config.metadata.redirect_location =
+	    "http://" + other_server.Endpoint() + "/" + S3TestHelper::BUCKET + "/" + S3TestHelper::OBJECT_KEY;
+	SignHttpUrlsFixture f(std::move(config));
+	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
+CREATE SECRET signer (
+	TYPE S3,
+	SCOPE 'http://%s/',
+	KEY_ID '%s',
+	SECRET '%s',
+	SESSION_TOKEN 'session-token-for-this-host-only',
+	REGION 'us-east-1',
+	ENDPOINT '%s',
+	USE_SSL false,
+	URL_STYLE 'path'
+))",
+	                                                       f.server.Endpoint(), S3TestHelper::FRESH_KEY_ID,
+	                                                       S3TestHelper::FRESH_SECRET, f.server.Endpoint()));
+	for (const auto client : {"curl", "httplib"}) {
+		S3TestHelper::RequireQueryOk(f.con, StringUtil::Format("SET httpfs_client_implementation='%s'", client));
+		S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+		REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+		S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	}
+	auto redirected = other_server.Observations();
+	INFO(MockS3DescribeObservations(redirected));
+	for (auto &observation : redirected) {
+		REQUIRE(MockS3HeaderValues(observation, "x-amz-security-token").empty());
+		REQUIRE(observation.authorization.empty());
+	}
+	REQUIRE(redirected.empty());
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(StringUtil::Contains(observation.authorization, "Credential=" + string(S3TestHelper::FRESH_KEY_ID)));
+	}
+}
+
 TEST_CASE("The signed canonical path is the request path re-encoded the S3 way", "[s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
