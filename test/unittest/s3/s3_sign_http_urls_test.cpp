@@ -386,6 +386,26 @@ TEST_CASE("A presigned url below a signing scope is sent unchanged", "[s3][sign_
 	}
 }
 
+TEST_CASE("Deprecated s3 url parameters do not apply to signed http urls", "[s3][sign_http_urls]") {
+	// an http(s) url's query belongs to the server; reading it as S3 configuration refused ordinary
+	// parameters and let s3_access_key_id replace the secret's key
+	SignHttpUrlsFixture f;
+	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
+	S3TestHelper::RequireQueryOk(f.con, "SET s3_enable_deprecated_url_parameters=true");
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl() + "?response-content-type=text%2Fcsv") ==
+	        f.server.ObjectData().substr(0, 1));
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl() + "?s3_access_key_id=EVIL_KEY&s3_secret_access_key=EVIL_SECRET") ==
+	        f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.key_id == S3TestHelper::FRESH_KEY_ID);
+	}
+}
+
 TEST_CASE("A virtual-hosted gcs url reaches a top-level object without an ENDPOINT", "[s3][sign_http_urls]") {
 	// signing needs only the url's host, encoded path and query; a bucket/key split mistook the
 	// filename of a virtual-hosted bucket's top-level object for the bucket

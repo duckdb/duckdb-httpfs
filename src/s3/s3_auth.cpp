@@ -241,7 +241,10 @@ static string GetLegacyURLParameterHint(const S3AuthConfig &config, const string
 }
 
 S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_path) {
-	S3Url::ApplyAuthQueryParameters(file_path, config);
+	if (!S3UrlScheme::IsHttpUrl(file_path)) {
+		// an http(s) url's query belongs to the server it names, it is not S3 configuration
+		S3Url::ApplyAuthQueryParameters(file_path, config);
+	}
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
 
