@@ -108,8 +108,14 @@ bool S3NamedSecretReader::HasHostedHttpScopeFor(const string &url) const {
 		return false;
 	}
 	for (const auto &entry : secret->GetScope()) {
-		if (StringUtil::CIStartsWith(url, entry) && S3UrlScheme::IsHttpUrl(entry) &&
-		    !S3UrlScheme::HttpUrlHost(entry).empty()) {
+		if (!S3UrlScheme::IsHttpUrl(entry) || !StringUtil::CIStartsWith(url, entry)) {
+			continue;
+		}
+		// the prefix check alone would accept a lookalike host below a pathless entry
+		// ('https://my-host.com.other.example/...' starts with 'https://my-host.com'), so the entry
+		// must also name the url's whole host
+		auto entry_host = S3UrlScheme::HttpUrlHost(entry);
+		if (!entry_host.empty() && StringUtil::CIEquals(entry_host, S3UrlScheme::HttpUrlHost(url))) {
 			return true;
 		}
 	}

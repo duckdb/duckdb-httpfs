@@ -337,6 +337,38 @@ CREATE SECRET vhost_endpoint (
 	REQUIRE(parsed.GetHost() == "my-bucket.storage.example.org");
 }
 
+TEST_CASE("A scope entry signs only urls on its own host", "[s3][sign_http_urls]") {
+	// a broad entry ('' or 'https:') makes core match the secret for every url; the http entry must then
+	// match the url's whole host, or a lookalike host ('https://my-host.com.other.example/...' below the
+	// entry 'https://my-host.com') would receive a signed request
+	SignHttpUrlsFixture f;
+	auto endpoint = f.server.Endpoint();
+	// the entry is a strict prefix of the server's host:port, so a prefix check alone accepts it
+	auto truncated = endpoint.substr(0, endpoint.size() - 1);
+	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
+CREATE SECRET lookalike (
+	TYPE S3,
+	SCOPE ['', 'http://%s'],
+	KEY_ID '%s',
+	SECRET '%s',
+	REGION 'us-east-1',
+	ENDPOINT '%s',
+	USE_SSL false,
+	URL_STYLE 'path'
+))",
+	                                                       truncated, S3TestHelper::FRESH_KEY_ID,
+	                                                       S3TestHelper::FRESH_SECRET, endpoint));
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.authorization.empty());
+	}
+}
+
 TEST_CASE("A virtual-hosted gcs url reaches a top-level object without an ENDPOINT", "[s3][sign_http_urls]") {
 	// signing needs only the url's host, encoded path and query; a bucket/key split mistook the
 	// filename of a virtual-hosted bucket's top-level object for the bucket
