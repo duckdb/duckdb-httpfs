@@ -209,7 +209,7 @@ TEST_CASE("an extension registering 'none' with ERROR_ON_CONFLICT still loads af
 	// and that registration is the one that answers CREATE SECRET
 	Connection con(db);
 	S3TestHelper::RequireQueryOk(con, "CREATE SECRET pub (TYPE s3, PROVIDER none, SCOPE 's3://somewhere')");
-	auto result = con.Query("SELECT contains(secret_string, 'key_id=') FROM duckdb_secrets()");
+	auto result = con.Query("SELECT contains(secret_string, ';key_id=;') FROM duckdb_secrets()");
 	REQUIRE_FALSE(result->HasError());
 	REQUIRE_FALSE(result->Collection().GetValue(0, 0).GetValue<bool>());
 }
@@ -232,7 +232,7 @@ TEST_CASE("the 'none' registration replaces a provider registered before it", "[
 	Connection con(db);
 	S3TestHelper::RequireQueryOk(con, "CREATE SECRET dup (TYPE s3, PROVIDER none, SCOPE 's3://somewhere')");
 	auto result = con.Query(
-	    "SELECT contains(secret_string, 'DUPLICATE_PROVIDER'), contains(secret_string, 'key_id=') "
+	    "SELECT contains(secret_string, 'DUPLICATE_PROVIDER'), contains(secret_string, ';key_id=;') "
 	    "FROM duckdb_secrets()");
 	REQUIRE_FALSE(result->HasError());
 	REQUIRE_FALSE(result->Collection().GetValue(0, 0).GetValue<bool>());
@@ -272,7 +272,8 @@ TEST_CASE("PROVIDER none validates its options and stores explicit empty credent
 
 	// the credentials are stored as explicit empty strings: a matched secret that lacked the key would fall
 	// through to the bogus settings above
-	REQUIRE(QueryValue("SELECT contains(secret_string, 'key_id=') AND NOT contains(secret_string, 'BOGUS') "
+	// ';key_id=;' and not 'key_id=': the latter also matches kms_key_id, so it passes with no key_id at all
+	REQUIRE(QueryValue("SELECT contains(secret_string, ';key_id=;') AND NOT contains(secret_string, 'BOGUS') "
 	                   "AND contains(secret_string, 'requester_pays=false') "
 	                   "FROM duckdb_secrets() WHERE name = 's3_none'")
 	            .GetValue<bool>());
