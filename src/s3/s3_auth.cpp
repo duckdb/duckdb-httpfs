@@ -132,24 +132,34 @@ static void SetEndpoint(S3AuthConfig &config, string endpoint) {
 S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const string &file_path) {
 	S3AuthConfig config;
 	config.route = S3UrlScheme::MatchRoutedUrl(file_path);
+	auto matched_secret = secret_reader.GetMatchedSecret();
+	if (matched_secret) {
+		config.matched_secret_name = matched_secret->GetName().GetIdentifierName();
+		config.matched_secret_provider = matched_secret->GetProvider().GetIdentifierName();
+	}
+	// PROVIDER none reads no credentials or signed-request options, whichever extension created the secret:
+	// a 'none' secret that stores no keys may not fall through to the s3_* settings
+	const bool anonymous_secret = StringUtil::CIEquals(config.matched_secret_provider, "none");
 	auto &credentials = config.credentials;
 	auto &request_options = config.request_options;
 	secret_reader.TryGetSecretKeyOrSetting("region", "s3_region", credentials.region);
-	secret_reader.TryGetSecretKeyOrSetting("key_id", "s3_access_key_id", credentials.access_key_id);
-	secret_reader.TryGetSecretKeyOrSetting("secret", "s3_secret_access_key", credentials.secret_access_key);
-	secret_reader.TryGetSecretKeyOrSetting("session_token", "s3_session_token", credentials.session_token);
+	if (!anonymous_secret) {
+		secret_reader.TryGetSecretKeyOrSetting("key_id", "s3_access_key_id", credentials.access_key_id);
+		secret_reader.TryGetSecretKeyOrSetting("secret", "s3_secret_access_key", credentials.secret_access_key);
+		secret_reader.TryGetSecretKeyOrSetting("session_token", "s3_session_token", credentials.session_token);
+		secret_reader.TryGetSecretKeyOrSetting("kms_key_id", "s3_kms_key_id", request_options.kms_key_id);
+		string sse_c_key;
+		if (secret_reader.TryGetSecretKey("sse_c_key", sse_c_key)) {
+			request_options.sse_customer_key = S3SSECustomerKey::Create(sse_c_key);
+		}
+		secret_reader.TryGetSecretKeyOrSetting("requester_pays", "s3_requester_pays", request_options.requester_pays);
+	}
 	secret_reader.TryGetSecretKeyOrSetting("use_ssl", "s3_use_ssl", config.use_ssl);
 	// a setting only, like enable_global_s3_configuration: it chooses an endpoint, it is not part of a credential
 	secret_reader.TryGetSecretKeyOrSetting("s3_use_global_endpoint", "s3_use_global_endpoint",
 	                                       config.use_global_endpoint);
-	secret_reader.TryGetSecretKeyOrSetting("kms_key_id", "s3_kms_key_id", request_options.kms_key_id);
-	string sse_c_key;
-	if (secret_reader.TryGetSecretKey("sse_c_key", sse_c_key)) {
-		request_options.sse_customer_key = S3SSECustomerKey::Create(sse_c_key);
-	}
 	secret_reader.TryGetSecretKeysOrSetting("url_compatibility_mode", "s3_url_compatibility_mode",
 	                                        "s3_url_compatibility_mode", config.compatibility_mode);
-	secret_reader.TryGetSecretKeyOrSetting("requester_pays", "s3_requester_pays", request_options.requester_pays);
 
 	string endpoint;
 	auto endpoint_result = secret_reader.TryGetSecretKeyOrSetting("endpoint", "s3_endpoint", endpoint);
@@ -161,8 +171,10 @@ S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const s
 		if (config.url_style.empty() || !url_style_result || url_style_result.GetScope() != SettingScope::SECRET) {
 			config.url_style = "path";
 		}
-		secret_reader.TryGetSecretKeyOrSetting("user_project", "gcs_user_project", request_options.user_project);
-		secret_reader.TryGetSecretKey("bearer_token", credentials.oauth2_bearer_token);
+		if (!anonymous_secret) {
+			secret_reader.TryGetSecretKeyOrSetting("user_project", "gcs_user_project", request_options.user_project);
+			secret_reader.TryGetSecretKey("bearer_token", credentials.oauth2_bearer_token);
+		}
 	} else {
 		SetEndpoint(config, std::move(endpoint));
 	}
@@ -276,6 +288,8 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 	              config.use_global_endpoint};
 	result.request_options = std::move(request_options);
 	result.refresh_identity = {config.use_ssl};
+	result.matched_secret_name = std::move(config.matched_secret_name);
+	result.matched_secret_provider = std::move(config.matched_secret_provider);
 	if (result.request_options.sse_customer_key) {
 		if (!result.request_options.kms_key_id.empty()) {
 			throw InvalidInputException("SSE_C_KEY and KMS_KEY_ID cannot be configured together");
@@ -291,6 +305,11 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 		}
 	}
 	return result;
+}
+
+bool S3AuthParams::IsAnonymousBySecret() const {
+	return StringUtil::CIEquals(matched_secret_provider, "none") &&
+	       provider.GetAuthType(*this) == S3AuthType::ANONYMOUS;
 }
 
 S3AuthParams S3AuthParams::WithRegion(string region) const {
@@ -313,10 +332,10 @@ S3KeyValueReader::S3KeyValueReader(Context &context_p, optional_ptr<FileLookupIn
     : S3KeyValueReader(KeyValueSecretReader {context_p, info, secret_types, secret_types_len}) {
 }
 
-S3KeyValueReader::S3KeyValueReader(const KeyValueSecretReader &_reader) : reader(_reader) {
+S3KeyValueReader::S3KeyValueReader(const KeyValueSecretReader &_reader) : KeyValueSecretReader(_reader) {
 	Value use_env_vars_for_secret_info_setting;
-	reader.TryGetSecretKeyOrSetting("enable_global_s3_configuration", "enable_global_s3_configuration",
-	                                use_env_vars_for_secret_info_setting);
+	KeyValueSecretReader::TryGetSecretKeyOrSetting("enable_global_s3_configuration", "enable_global_s3_configuration",
+	                                               use_env_vars_for_secret_info_setting);
 	use_env_variables_for_secret_settings =
 	    !use_env_vars_for_secret_info_setting.IsNull() && use_env_vars_for_secret_info_setting.GetValue<bool>();
 }

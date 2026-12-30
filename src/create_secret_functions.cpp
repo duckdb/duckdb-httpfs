@@ -3,6 +3,7 @@
 #include "s3/s3_provider.hpp"
 #include "s3/s3fs.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/file_system.hpp"
 
@@ -206,6 +207,52 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateS3SecretFromConfig(ClientC
 	return CreateSecretFunctionInternal(context, input);
 }
 
+static bool IsCredentialOption(const string &name) {
+	return name == "key_id" || name == "secret" || name == "session_token" || name == "bearer_token";
+}
+
+static bool IsSignedRequestOption(const string &name) {
+	return name == "requester_pays" || name == "kms_key_id" || name == "sse_c_key" || name == "user_project";
+}
+
+unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateS3SecretFromNone(ClientContext &context,
+                                                                       CreateSecretInput &input) {
+	for (const auto &option : input.options) {
+		auto name = StringUtil::Lower(option.first);
+		if (IsCredentialOption(name)) {
+			throw InvalidInputException("PROVIDER none takes no credentials: '%s' cannot be set. Requests matched by "
+			                            "this secret are sent unsigned; use PROVIDER config to pass credentials.",
+			                            StringUtil::Upper(name));
+		}
+		if (IsSignedRequestOption(name)) {
+			throw InvalidInputException("PROVIDER none sends unsigned requests, and '%s' requires signed requests; "
+			                            "use PROVIDER config with credentials.",
+			                            StringUtil::Upper(name));
+		}
+	}
+	auto secret = CreateSecretFunctionInternal(context, input);
+	auto &kv_secret = secret->Cast<KeyValueSecret>();
+	// Store the credentials as explicit empty strings: a matched secret that lacks a credential key falls
+	// through to the s3_* settings, which environment variables fill at load
+	kv_secret.secret_map["key_id"] = Value("");
+	kv_secret.secret_map["secret"] = Value("");
+	kv_secret.secret_map["session_token"] = Value("");
+	kv_secret.secret_map["kms_key_id"] = Value("");
+	kv_secret.secret_map["requester_pays"] = Value::BOOLEAN(false);
+	if (input.type == S3SecretConfig::GCS_SECRET_TYPE) {
+		kv_secret.secret_map["bearer_token"] = Value("");
+		kv_secret.secret_map["user_project"] = Value("");
+	}
+	return secret;
+}
+
+void CreateS3SecretFunctions::SetNoneProviderNamedParams(CreateSecretFunction &function, string &type) {
+	// The credential options stay registered so that CreateS3SecretFromNone can reject them with a clear message
+	SetBaseNamedParams(function, type);
+	function.named_parameters.erase("refresh");
+	function.named_parameters.erase("refresh_info");
+}
+
 void CreateS3SecretFunctions::SetBaseNamedParams(CreateSecretFunction &function, string &type) {
 	function.named_parameters["key_id"] = LogicalType::VARCHAR;
 	function.named_parameters["secret"] = LogicalType::VARCHAR;
@@ -255,6 +302,24 @@ void CreateS3SecretFunctions::RegisterCreateSecretFunction(ExtensionLoader &load
 	CreateSecretFunction from_empty_config_fun2 = {type, "config", CreateS3SecretFromConfig};
 	SetBaseNamedParams(from_empty_config_fun2, type);
 	loader.RegisterFunction(from_empty_config_fun2);
+
+	// httpfs ships a 'none' provider for the s3, r2 and gcs types (RegisterNoneProvider), but does not
+	// register it at load yet: duckdb-aws still registers 'none' for the same types with ERROR_ON_CONFLICT,
+	// so a LOAD aws after httpfs would throw. The call moves here once duckdb-aws drops its registration
+	// and DuckDB's autoload tables point these providers at httpfs.
+}
+
+void CreateS3SecretFunctions::RegisterNoneProvider(DatabaseInstance &db, string type) {
+	if (type == S3SecretConfig::AWS_SECRET_TYPE) {
+		// The aws type is an SDK identity; its 'none' provider stays with the aws extension
+		return;
+	}
+	CreateSecretFunction none_fun = {type, "none", CreateS3SecretFromNone};
+	SetNoneProviderNamedParams(none_fun, type);
+	// A 'none' provider registered earlier loses: this implementation is the one that stores explicit
+	// empty credentials
+	auto &config = DBConfig::GetConfig(db);
+	config.secret_manager->RegisterSecretFunction(std::move(none_fun), OnCreateConflict::REPLACE_ON_CONFLICT);
 }
 
 void CreateBearerTokenFunctions::Register(ExtensionLoader &loader) {
