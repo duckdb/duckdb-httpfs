@@ -34,7 +34,48 @@ static string ReadObject(Connection &con, const string &path, idx_t size) {
 	return result;
 }
 
+//! What duckdb-aws's 'none' provider registers: a secret that stores no keys at all
+static CreateSecretFunction KeylessNoneFunction(const string &type) {
+	return {type, "none", [](ClientContext &, CreateSecretInput &input) {
+		        auto secret = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+		        return unique_ptr<BaseSecret>(std::move(secret));
+	        }};
+}
+
 } // namespace
+
+TEST_CASE("a 'none' secret that stores no credentials still sends unsigned requests",
+          "[httpfs][s3][provider_none]") {
+	MockS3ServerConfig config;
+	config.object.bucket = "public-bucket";
+	config.object.key = "object.bin";
+	auto object_data = config.object.data;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::LoadExtension(db);
+	ConfigureBogusGlobalCredentials(con, server);
+
+	// duckdb-aws answers CREATE SECRET (TYPE s3, PROVIDER none) in a fresh session (the autoload tables
+	// point s3/none at it) and stores no keys, so the credential lookups may not fall through to the
+	// s3_* settings that stray AWS_* environment variables fill at load
+	auto &secret_manager = db.instance->GetSecretManager();
+	secret_manager.RegisterSecretFunction(KeylessNoneFunction("s3"), OnCreateConflict::REPLACE_ON_CONFLICT);
+
+	S3TestHelper::RequireQueryOk(con, "CREATE SECRET pub (TYPE s3, PROVIDER none, SCOPE 's3://public-bucket')");
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	REQUIRE(ReadObject(con, "s3://public-bucket/object.bin", object_data.size()) == object_data);
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.authorization.empty());
+		REQUIRE(observation.status < 400);
+	}
+}
 
 TEST_CASE("PROVIDER none sends unsigned requests despite configured credentials", "[httpfs][s3][provider_none]") {
 	MockS3ServerConfig config;
