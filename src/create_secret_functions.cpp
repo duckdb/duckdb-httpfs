@@ -246,35 +246,11 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateS3SecretFromNone(ClientCon
 	return secret;
 }
 
-void CreateS3SecretFunctions::SetNoneProviderNamedParams(CreateSecretFunction &function, const string &type) {
-	// The consumer-side options of the config provider: where the bucket is and how to talk to it
-	function.named_parameters["region"] = LogicalType::VARCHAR;
-	function.named_parameters["endpoint"] = LogicalType::VARCHAR;
-	function.named_parameters["url_style"] = LogicalType::VARCHAR;
-	function.named_parameters["use_ssl"] = LogicalType::BOOLEAN;
-	function.named_parameters["verify_ssl"] = LogicalType::BOOLEAN;
-	function.named_parameters["url_compatibility_mode"] = LogicalType::BOOLEAN;
-	function.named_parameters["http_proxy"] = LogicalType::VARCHAR;
-	function.named_parameters["http_proxy_password"] = LogicalType::VARCHAR;
-	function.named_parameters["http_proxy_username"] = LogicalType::VARCHAR;
-	function.named_parameters["extra_http_headers"] = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
-	if (type == S3SecretConfig::R2_SECRET_TYPE) {
-		function.named_parameters["account_id"] = LogicalType::VARCHAR;
-	}
-
-	// Accepted by the binder so that CreateS3SecretFromNone can reject them with a clear message
-	function.named_parameters["key_id"] = LogicalType::VARCHAR;
-	function.named_parameters["secret"] = LogicalType::VARCHAR;
-	function.named_parameters["session_token"] = LogicalType::VARCHAR;
-	function.named_parameters["requester_pays"] = LogicalType::BOOLEAN;
-	function.named_parameters["kms_key_id"] = LogicalType::VARCHAR;
-	if (type == S3SecretConfig::S3_SECRET_TYPE) {
-		function.named_parameters["sse_c_key"] = LogicalType::VARCHAR;
-	}
-	if (type == S3SecretConfig::GCS_SECRET_TYPE) {
-		function.named_parameters["bearer_token"] = LogicalType::VARCHAR;
-		function.named_parameters["user_project"] = LogicalType::VARCHAR;
-	}
+void CreateS3SecretFunctions::SetNoneProviderNamedParams(CreateSecretFunction &function, string &type) {
+	// The credential options stay registered so that CreateS3SecretFromNone can reject them with a clear message
+	SetBaseNamedParams(function, type);
+	function.named_parameters.erase("refresh");
+	function.named_parameters.erase("refresh_info");
 }
 
 void CreateS3SecretFunctions::SetBaseNamedParams(CreateSecretFunction &function, string &type) {

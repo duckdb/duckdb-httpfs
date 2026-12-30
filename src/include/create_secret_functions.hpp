@@ -36,7 +36,7 @@ protected:
 	//! Helper function to set named params of secret function
 	static void SetBaseNamedParams(CreateSecretFunction &function, string &type);
 	//! Helper function to set named params of the "none" provider
-	static void SetNoneProviderNamedParams(CreateSecretFunction &function, const string &type);
+	static void SetNoneProviderNamedParams(CreateSecretFunction &function, string &type);
 	//! Helper function to create secret types s3/r2/gcs
 	static void RegisterCreateSecretFunction(ExtensionLoader &loader, string type);
 };
