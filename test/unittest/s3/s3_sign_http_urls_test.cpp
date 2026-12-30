@@ -193,6 +193,7 @@ CREATE SECRET gcs_bearer (
 	TYPE GCS,
 	SCOPE 'http://%s/',
 	BEARER_TOKEN 'gcs-bearer-token',
+	USER_PROJECT 'bearer-billing',
 	ENDPOINT '%s',
 	USE_SSL false,
 	URL_STYLE 'path'
@@ -213,6 +214,7 @@ CREATE SECRET gcs_bearer (
 	REQUIRE(!observations.empty());
 	for (auto &observation : observations) {
 		REQUIRE(observation.authorization == "Bearer gcs-bearer-token");
+		REQUIRE(MockS3HeaderValues(observation, "x-goog-user-project") == vector<string> {"bearer-billing"});
 	}
 }
 
@@ -383,6 +385,34 @@ TEST_CASE("A presigned url below a signing scope is sent unchanged", "[s3][sign_
 	REQUIRE(!observations.empty());
 	for (auto &observation : observations) {
 		REQUIRE(observation.authorization.empty());
+	}
+}
+
+TEST_CASE("A gcs secret's USER_PROJECT reaches signed http urls", "[s3][sign_http_urls]") {
+	// requester-pays buckets need x-goog-user-project on every request, over gcs:// and http(s) alike
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
+CREATE SECRET gcs_hmac (
+	TYPE GCS,
+	SCOPE 'http://%s/',
+	KEY_ID '%s',
+	SECRET '%s',
+	USER_PROJECT 'billing-project',
+	ENDPOINT '%s',
+	USE_SSL false,
+	URL_STYLE 'path'
+))",
+	                                                       f.server.Endpoint(), S3TestHelper::FRESH_KEY_ID,
+	                                                       S3TestHelper::FRESH_SECRET, f.server.Endpoint()));
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(MockS3HeaderValues(observation, "x-goog-user-project") == vector<string> {"billing-project"});
+		REQUIRE(StringUtil::Contains(observation.authorization, "AWS4-HMAC-SHA256"));
 	}
 }
 
