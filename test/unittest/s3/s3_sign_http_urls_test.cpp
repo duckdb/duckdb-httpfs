@@ -216,7 +216,7 @@ CREATE SECRET gcs_bearer (
 	}
 }
 
-TEST_CASE("An https amazonaws url resolves bucket and region from its host", "[s3][sign_http_urls]") {
+TEST_CASE("An https amazonaws url resolves its region from its host", "[s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	// the secret names no ENDPOINT and a different REGION; the AWS host is fully determined and wins
 	S3TestHelper::RequireQueryOk(f.con, R"(
@@ -238,14 +238,12 @@ CREATE SECRET aws_regional (
 	REQUIRE(params.GetURLParams().endpoint_mode == S3EndpointMode::AUTOMATIC);
 	REQUIRE(params.GetURLParams().endpoint.GetHost() == "s3.eu-west-1.amazonaws.com");
 	auto parsed = S3Url::Parse(url, params);
-	REQUIRE(parsed.GetBucket() == "my-bucket");
-	REQUIRE(parsed.GetKey() == "some/key.parquet");
 	REQUIRE(parsed.GetHost() == "my-bucket.s3.eu-west-1.amazonaws.com");
 	REQUIRE(parsed.GetEncodedPath() == "/some/key.parquet");
 	REQUIRE(f.server.Observations().empty());
 }
 
-TEST_CASE("A path-style amazonaws url reads bucket off the path and region off the host", "[s3][sign_http_urls]") {
+TEST_CASE("A path-style amazonaws url reads its region off the host", "[s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET aws_path (
@@ -263,8 +261,7 @@ CREATE SECRET aws_path (
 	f.con.Rollback();
 	REQUIRE(params.GetCredentials().region == "eu-central-1");
 	auto parsed = S3Url::Parse(url, params);
-	REQUIRE(parsed.GetBucket() == "my-bucket");
-	REQUIRE(parsed.GetKey() == "dir/file.csv");
+	REQUIRE(parsed.GetHost() == "s3.eu-central-1.amazonaws.com");
 	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/dir/file.csv");
 }
 
@@ -287,13 +284,13 @@ CREATE SECRET aws_legacy (
 	f.con.Rollback();
 	REQUIRE(params.GetCredentials().region == "ap-southeast-2");
 	auto parsed = S3Url::Parse(url, params);
-	REQUIRE(parsed.GetBucket() == "my-bucket");
-	REQUIRE(parsed.GetKey() == "key.csv");
+	REQUIRE(parsed.GetHost() == "s3.amazonaws.com");
+	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/key.csv");
 }
 
 TEST_CASE("A non-AWS host that is not the secret's endpoint is not refused", "[s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
-	// the user named the host in the scope; without URL_STYLE the first path segment is the bucket
+	// the user named the host in the scope, so it is signed like any other
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET own_host (
 	TYPE S3,
@@ -309,15 +306,14 @@ CREATE SECRET own_host (
 	info.file.path = url;
 	auto params = S3AuthResolver::Resolve(&opener, info);
 	f.con.Rollback();
-	// the url's own host becomes the endpoint, so the first path segment is the bucket
+	// the url's own host becomes the endpoint
 	REQUIRE(params.GetURLParams().endpoint.GetHost() == "storage.example.org");
 	auto parsed = S3Url::Parse(url, params);
-	REQUIRE(parsed.GetBucket() == "my-bucket");
-	REQUIRE(parsed.GetKey() == "a/b.parquet");
+	REQUIRE(parsed.GetHost() == "storage.example.org");
 	REQUIRE(parsed.GetEncodedPath() == "/my-bucket/a/b.parquet");
 }
 
-TEST_CASE("A virtual-hosted bucket below the secret's endpoint parses vhost-style", "[s3][sign_http_urls]") {
+TEST_CASE("A virtual-hosted bucket below the secret's endpoint signs the url's own path", "[s3][sign_http_urls]") {
 	SignHttpUrlsFixture f;
 	S3TestHelper::RequireQueryOk(f.con, R"(
 CREATE SECRET vhost_endpoint (
@@ -336,11 +332,38 @@ CREATE SECRET vhost_endpoint (
 	auto params = S3AuthResolver::Resolve(&opener, info);
 	f.con.Rollback();
 	auto parsed = S3Url::Parse(url, params);
-	REQUIRE(parsed.GetBucket() == "my-bucket");
-	REQUIRE(parsed.GetKey() == "a/b.parquet");
-	// a virtual-hosted request's path carries only the key
+	// the signed path is the url's own path, whatever the host names
 	REQUIRE(parsed.GetEncodedPath() == "/a/b.parquet");
 	REQUIRE(parsed.GetHost() == "my-bucket.storage.example.org");
+}
+
+TEST_CASE("A virtual-hosted gcs url reaches a top-level object without an ENDPOINT", "[s3][sign_http_urls]") {
+	// signing needs only the url's host, encoded path and query; a bucket/key split mistook the
+	// filename of a virtual-hosted bucket's top-level object for the bucket
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, R"(
+CREATE SECRET gcs_vhost (
+	TYPE GCS,
+	KEY_ID 'id',
+	SECRET 'secret',
+	SCOPE 'https://my-bucket.storage.googleapis.com'
+))");
+	f.con.BeginTransaction();
+	ClientContextFileOpener opener(*f.con.context);
+	FileOpenerInfo info;
+	info.file.path = "https://my-bucket.storage.googleapis.com/data.csv";
+	auto params = S3AuthResolver::Resolve(&opener, info);
+	f.con.Rollback();
+	auto parsed = S3Url::Parse(info.file.path, params);
+	REQUIRE(parsed.GetHost() == "my-bucket.storage.googleapis.com");
+	REQUIRE(parsed.GetEncodedPath() == "/data.csv");
+	REQUIRE(parsed.GetQueryString().empty());
+
+	// a bucket listing's path is the root, which needs no key either
+	auto listing = S3Url::Parse("https://my-bucket.storage.googleapis.com/?list-type=2", params);
+	REQUIRE(listing.GetHost() == "my-bucket.storage.googleapis.com");
+	REQUIRE(listing.GetEncodedPath() == "/");
+	REQUIRE(listing.GetQueryString() == "list-type=2");
 }
 
 TEST_CASE("An http url below a signing scope refuses the customer encryption key", "[s3][sign_http_urls]") {
@@ -439,6 +462,5 @@ CREATE SECRET encoder (
 	f.con.Rollback();
 	auto parsed = S3Url::Parse(info.file.path, params);
 	// '+' in a path is a literal plus, not an encoded space, and spaces encode as %20
-	REQUIRE(parsed.GetKey() == "with space/a+b.csv");
 	REQUIRE(parsed.GetEncodedPath() == "/b/with%20space/a%2Bb.csv");
 }

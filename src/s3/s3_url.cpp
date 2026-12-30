@@ -1,6 +1,7 @@
 #include "s3/s3_url.hpp"
 #include "s3/s3_provider.hpp"
 
+#include "duckdb/common/helper.hpp"
 #include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
@@ -218,86 +219,22 @@ S3HttpHostInfo S3Url::ParseHttpHost(const string &url) {
 	return result;
 }
 
-//! A plain http(s) url an s3-type secret signs names the request target directly: the host is used as written, and
-//! bucket and key are read off it. Path style when the host is the secret's endpoint (http://endpoint/bucket/key),
-//! virtual-hosted when the host is a bucket below it (http://bucket.endpoint/key); an AWS host carries the style in
-//! its shape. Any other host was named on purpose (the user scoped a secret to it), so it is not refused: the first
-//! path segment is the bucket, unless URL_STYLE says the bucket is the host's first label.
-ParsedS3Url S3Url::ParseHttpUrl(const string &url, const S3AuthParams &params, const string &prefix) {
+//! A plain http(s) url an s3-type secret signs names the request target directly: the signature covers the
+//! url's host, its path and its query, so no bucket/key split is needed, and a virtual-hosted bucket's
+//! top-level object or a bucket listing of the root path sign like any other read. The path arrives
+//! percent-encoded; decoding and re-encoding yields the canonical form S3-compatible servers recompute.
+//! '+' stays itself: in a path it is a literal character, not an encoded space.
+ParsedS3Url S3Url::ParseHttpUrl(const string &url, const string &prefix) {
 	D_ASSERT(StringUtil::CIStartsWith(url, prefix));
-	auto host_start = prefix.size();
-	auto path_start = url.find('/', host_start);
-	if (path_start == string::npos) {
-		throw IOException("URL needs to contain a '/' after the host");
-	}
-	auto request_host = url.substr(host_start, path_start - host_start);
-	auto rest = url.substr(path_start);
-	string query_string;
-	auto question_pos = rest.find('?');
-	if (question_pos != string::npos) {
-		query_string = rest.substr(question_pos + 1);
-		rest = rest.substr(0, question_pos);
-	}
-	// The path arrives percent-encoded; decoding and re-encoding below yields the canonical form the signature
-	// covers, which is how S3-compatible servers recompute it. '+' stays itself: in a path it is a literal
-	// character, not an encoded space.
-	auto path = StringUtil::URLDecode(rest, false);
-
-	auto host = StringUtil::Lower(request_host);
-	auto endpoint = StringUtil::Lower(params.GetURLParams().endpoint.GetAuthority());
-	auto host_info = ParseHttpHost(url);
-	string bucket;
-	string key;
-	bool use_path = false;
-	auto take_bucket_from_path = [&]() {
-		auto bucket_end = path.find('/', 1);
-		bucket = path.substr(1, bucket_end == string::npos ? string::npos : bucket_end - 1);
-		key = bucket_end == string::npos ? string() : path.substr(bucket_end);
-		use_path = true;
-	};
-	if (host == endpoint) {
-		take_bucket_from_path();
-	} else if (StringUtil::EndsWith(host, "." + endpoint)) {
-		bucket = request_host.substr(0, host.size() - endpoint.size() - 1);
-		key = path;
-	} else if (host_info.is_aws && host_info.bucket.empty()) {
-		take_bucket_from_path();
-	} else if (host_info.is_aws) {
-		bucket = host_info.bucket;
-		key = path;
-	} else if (params.GetURLParams().style == S3URLStyle::VIRTUAL_HOSTED && host.find('.') != string::npos) {
-		bucket = request_host.substr(0, host.find('.'));
-		key = path;
-	} else {
-		take_bucket_from_path();
-	}
-	if (bucket.empty()) {
-		throw IOException("URL needs to contain a bucket name");
-	}
-	if (key.empty() || key == "/") {
-		throw IOException("URL needs to contain key");
-	}
-
-	string encoded_path;
-	if (use_path) {
-		encoded_path = "/" + Encode(bucket, S3URLEncodeMode::PATH);
-	}
-	auto encoded_bucket_path = encoded_path.empty() ? "/" : encoded_path + "/";
-	encoded_path += Encode(key, S3URLEncodeMode::PATH);
-
+	auto host_end = MinValue(url.find_first_of("/?", prefix.size()), url.size());
+	auto query_start = MinValue(url.find('?', host_end), url.size());
 	ParsedS3Url result;
-	if (!query_string.empty()) {
-		auto query_params = ParseQueryParameters(query_string);
-		result.object_version = S3Provider::ParseObjectVersion(params.GetProvider().GetType(), query_params);
-	}
 	result.prefix = prefix;
-	result.bucket = std::move(bucket);
-	result.key = key.substr(1);
-	result.query_string = std::move(query_string);
-	result.host = std::move(request_host);
-	result.encoded_path = std::move(encoded_path);
-	result.encoded_bucket_path = std::move(encoded_bucket_path);
-	result.use_ssl = StringUtil::CIStartsWith(prefix, "https://");
+	result.host = url.substr(prefix.size(), host_end - prefix.size());
+	auto path = url.substr(host_end, query_start - host_end);
+	result.encoded_path = path.empty() ? "/" : Encode(StringUtil::URLDecode(path, false), S3URLEncodeMode::PATH);
+	result.query_string = query_start < url.size() ? url.substr(query_start + 1) : string();
+	result.use_ssl = StringUtil::CIEquals(prefix, "https://");
 	return result;
 }
 
@@ -307,7 +244,7 @@ ParsedS3Url S3Url::Parse(const string &url, const S3AuthParams &params) {
 	auto &route = params.GetProvider().GetRoute();
 	prefix = route.prefix;
 	if (route.origin == S3UrlSchemeOrigin::HTTP) {
-		return ParseHttpUrl(url, params, prefix);
+		return ParseHttpUrl(url, prefix);
 	}
 	D_ASSERT(StringUtil::CIStartsWith(url, prefix));
 	auto prefix_end_pos = url.find("//") + 2;
