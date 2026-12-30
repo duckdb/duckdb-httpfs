@@ -198,11 +198,7 @@ void S3FileHandle::AbortUpload() {
 }
 
 EncryptionUtil &S3FileSystem::GetEncryptionUtil() {
-	auto &config = DBConfig::GetConfig(GetBufferManager().GetDatabase());
-	if (!config.encryption_util) {
-		throw InternalException("HTTPFS encryption util has not been initialized");
-	}
-	return *config.encryption_util;
+	return HTTPFSUtil::GetEncryptionUtil(GetBufferManager().GetDatabase());
 }
 
 BufferManager &S3FileSystem::GetBufferManager() {

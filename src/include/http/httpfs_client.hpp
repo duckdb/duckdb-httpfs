@@ -114,6 +114,7 @@ public:
 
 	static HTTPUtil &GetHTTPUtil(optional_ptr<FileOpener> opener);
 	//! The encryption util registered on the database, which the SigV4 signature needs
+	static EncryptionUtil &GetEncryptionUtil(DatabaseInstance &db);
 	EncryptionUtil &GetEncryptionUtil() const;
 	//! Signs the attempt when the url is covered by an s3-type secret's http(s) scope
 	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;

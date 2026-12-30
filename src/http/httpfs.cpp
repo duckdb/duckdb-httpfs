@@ -63,15 +63,20 @@ bool HTTPFSUtil::ShouldRetry(const BaseRequest &request, const HTTPResponse &res
 	return HTTPUtil::ShouldRetry(request, response) || S3RequestUtil::IsRequestTimeout(response);
 }
 
-EncryptionUtil &HTTPFSUtil::GetEncryptionUtil() const {
-	if (!db) {
-		throw InternalException("HTTPFS provider has no database to read the encryption util from");
-	}
-	auto &config = DBConfig::GetConfig(*db);
+EncryptionUtil &HTTPFSUtil::GetEncryptionUtil(DatabaseInstance &db) {
+	auto &config = DBConfig::GetConfig(db);
 	if (!config.encryption_util) {
 		throw InternalException("HTTPFS encryption util has not been initialized");
 	}
 	return *config.encryption_util;
+}
+
+EncryptionUtil &HTTPFSUtil::GetEncryptionUtil() const {
+	auto database = TryGetDatabase();
+	if (!database) {
+		throw InternalException("HTTPFS provider has no database to read the encryption util from");
+	}
+	return GetEncryptionUtil(*database);
 }
 
 void HTTPFSUtil::PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) {

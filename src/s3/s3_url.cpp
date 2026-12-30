@@ -175,11 +175,9 @@ string S3Url::GetDisplayUrl(const string &url, const S3AuthParams &params) {
 }
 
 S3HttpHostInfo S3Url::ParseHttpHost(const string &url) {
+	D_ASSERT(S3UrlScheme::IsHttpUrl(url));
 	S3HttpHostInfo result;
-	auto scheme_end = url.find("://");
-	auto host_start = scheme_end == string::npos ? 0 : scheme_end + 3;
-	auto host_end = url.find('/', host_start);
-	result.host = url.substr(host_start, host_end == string::npos ? string::npos : host_end - host_start);
+	result.host = S3UrlScheme::HttpUrlHost(url);
 
 	static const string AWS_SUFFIX = ".amazonaws.com";
 	auto host = StringUtil::Lower(result.host);

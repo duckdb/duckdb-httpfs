@@ -118,10 +118,6 @@ public:
 	explicit S3NamedSecretReader(const KeyValueSecretReader &reader) : KeyValueSecretReader(reader) {
 	}
 
-	string GetSecretName() const {
-		return secret ? secret->GetName().GetIdentifierName() : string();
-	}
-
 	string GetSecretType() const {
 		return secret ? secret->GetType().GetIdentifierName() : string();
 	}
@@ -153,11 +149,6 @@ public:
 	template <class TYPE>
 	SettingLookupResult TryGetSecretKey(const Identifier &secret_key, TYPE &value_out) {
 		return reader.TryGetSecretKey(secret_key, value_out);
-	}
-
-	//! The name of the secret the path matched; empty when no secret matched
-	string GetSecretName() const {
-		return reader.GetSecretName();
 	}
 
 	//! The type of the secret the path matched; empty when no secret matched
