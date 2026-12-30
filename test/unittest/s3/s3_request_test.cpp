@@ -2740,6 +2740,41 @@ TEST_CASE("S3 request signing includes optional headers", "[httpfs][s3][signing]
 	}
 }
 
+TEST_CASE("Requester pays header is not sent to S3 Tables buckets", "[httpfs][s3][signing][requester-pays]") {
+	::AESStateSSLFactory encryption_util;
+	auto config = TestAuthConfig();
+	config.credentials.region = "us-east-1";
+	config.credentials.access_key_id = "key";
+	config.credentials.secret_access_key = "secret";
+	config.request_options.requester_pays = true;
+	auto auth_params = ResolveTestAuth(std::move(config));
+	const array<S3RequestOperation, 4> operations {S3RequestOperation::HEAD_OBJECT, S3RequestOperation::GET_OBJECT,
+	                                               S3RequestOperation::LIST_OBJECTS, S3RequestOperation::PUT_OBJECT};
+
+	auto require_header = [&](const string &url, bool expected) {
+		for (const auto &url_style : {"vhost", "path"}) {
+			auto parsed_url = ParseTestS3Url(url, "", url_style);
+			for (const auto operation : operations) {
+				INFO(url << " " << url_style << " " << static_cast<int>(operation));
+				auto headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(),
+				                                            auth_params, "20261229", "20261229T120000Z");
+				REQUIRE(headers.HasHeader("x-amz-request-payer") == expected);
+				REQUIRE(StringUtil::Contains(headers.GetHeaderValue("Authorization"), "x-amz-request-payer") ==
+				        expected);
+			}
+		}
+	};
+
+	require_header("s3://1a2b3c4d-5e6f-7a8b-9c0d1e2f3a4b5c6d--table-s3/data/file.parquet", false);
+	require_header("s3://my-bucket--table-s3/metadata/00000-abc.metadata.json", false);
+	require_header("s3://My-Bucket--TABLE-S3/data/file.parquet", false);
+	// near misses keep the header: general purpose buckets and access point aliases
+	require_header("s3://requester-pays-bucket/data/file.parquet", true);
+	require_header("s3://my-ap-abcdefghijklmnopqrstuvwxyz0123-s3alias/data/file.parquet", true);
+	require_header("s3://bucket--table-s3x/data/file.parquet", true);
+	require_header("s3://requester-pays-bucket/prefix--table-s3/file.parquet", true);
+}
+
 TEST_CASE("GCS billing projects are applied across authentication modes", "[httpfs][s3][gcs][requester-pays]") {
 	::AESStateSSLFactory encryption_util;
 	auto parsed_url = ParseTestS3Url("s3://bucket/key", "storage.googleapis.com", "path");
