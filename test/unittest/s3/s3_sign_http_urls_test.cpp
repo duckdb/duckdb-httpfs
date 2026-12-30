@@ -136,8 +136,9 @@ TEST_CASE("A secret scoped to another http prefix does not sign", "[httpfs][s3][
 }
 
 TEST_CASE("A raw transport-manager session to a scoped http url is signed", "[httpfs][s3][sign_http_urls]") {
-	// core's extension installer fetches over GetHTTPTransportManager().CreateSession(context, url), never through
-	// the file system; this is the path that makes INSTALL from a private repository work
+	// core's extension installer fetches http:// paths and repositories over
+	// GetHTTPTransportManager().CreateSession(context, url); https:// installs go through the file system,
+	// whose reads the same hook signs. Both make INSTALL from a private repository work
 	SignHttpUrlsFixture f;
 	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
 
