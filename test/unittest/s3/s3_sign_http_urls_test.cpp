@@ -369,6 +369,23 @@ CREATE SECRET lookalike (
 	}
 }
 
+TEST_CASE("A presigned url below a signing scope is sent unchanged", "[s3][sign_http_urls]") {
+	// the query already carries the url's one authentication mechanism; an Authorization header would
+	// add a second one, which S3 refuses
+	SignHttpUrlsFixture f;
+	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
+	auto url = f.HttpObjectUrl() + "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&X-Amz-Signature=0";
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(url) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(observation.authorization.empty());
+	}
+}
+
 TEST_CASE("A virtual-hosted gcs url reaches a top-level object without an ENDPOINT", "[s3][sign_http_urls]") {
 	// signing needs only the url's host, encoded path and query; a bucket/key split mistook the
 	// filename of a virtual-hosted bucket's top-level object for the bucket

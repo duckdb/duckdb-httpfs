@@ -461,7 +461,15 @@ void S3RequestUtil::SignHttpRequest(EncryptionUtil &encryption_util, BaseRequest
 	auto parsed_url = S3Url::Parse(request.url, auth_params);
 	vector<pair<string, string>> query_parameters;
 	if (!parsed_url.GetQueryString().empty()) {
-		for (auto &entry : S3Url::ParseQueryParameters(parsed_url.GetQueryString())) {
+		auto parsed_parameters = S3Url::ParseQueryParameters(parsed_url.GetQueryString());
+		for (const auto presigned : {"X-Amz-Signature", "X-Goog-Signature", "Signature"}) {
+			if (parsed_parameters.find(presigned) != parsed_parameters.end()) {
+				// the query already carries the url's one authentication mechanism; adding a second one
+				// would get the request refused
+				return;
+			}
+		}
+		for (auto &entry : parsed_parameters) {
 			query_parameters.emplace_back(entry.first, entry.second);
 		}
 	}
