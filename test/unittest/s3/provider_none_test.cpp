@@ -52,8 +52,7 @@ static CreateSecretFunction KeylessNoneFunction(const string &type) {
 
 } // namespace
 
-TEST_CASE("a 'none' secret that stores no credentials still sends unsigned requests",
-          "[httpfs][s3][provider_none]") {
+TEST_CASE("a 'none' secret that stores no credentials still sends unsigned requests", "[httpfs][s3][provider_none]") {
 	MockS3ServerConfig config;
 	config.object.bucket = "public-bucket";
 	config.object.key = "object.bin";
@@ -142,10 +141,9 @@ TEST_CASE("gcs and r2 PROVIDER none secrets reach a custom endpoint unsigned", "
 	S3TestHelper::RequireQueryOk(con, "SET gcs_user_project='billing-project'");
 
 	S3TestHelper::RequireQueryOk(
-	    con, StringUtil::Format(
-	             "CREATE SECRET pub_gcs (TYPE gcs, PROVIDER none, ENDPOINT '%s', USE_SSL false, "
-	             "SCOPE 'gcs://public-bucket')",
-	             server.Endpoint()));
+	    con, StringUtil::Format("CREATE SECRET pub_gcs (TYPE gcs, PROVIDER none, ENDPOINT '%s', USE_SSL false, "
+	                            "SCOPE 'gcs://public-bucket')",
+	                            server.Endpoint()));
 	S3TestHelper::RequireQueryOk(
 	    con, StringUtil::Format(
 	             "CREATE SECRET pub_r2 (TYPE r2, PROVIDER none, ENDPOINT '%s', URL_STYLE 'path', USE_SSL false, "
@@ -207,8 +205,8 @@ TEST_CASE("an extension registering 'none' with ERROR_ON_CONFLICT still loads af
 	// what LOAD aws does after httpfs: duckdb-aws registers 'none' for these types with ERROR_ON_CONFLICT,
 	// so httpfs may not hold the provider at load
 	for (const char *type : {"s3", "r2", "gcs"}) {
-		REQUIRE_NOTHROW(secret_manager.RegisterSecretFunction(KeylessNoneFunction(type),
-		                                                      OnCreateConflict::ERROR_ON_CONFLICT));
+		REQUIRE_NOTHROW(
+		    secret_manager.RegisterSecretFunction(KeylessNoneFunction(type), OnCreateConflict::ERROR_ON_CONFLICT));
 	}
 
 	// and that registration is the one that answers CREATE SECRET
@@ -236,16 +234,15 @@ TEST_CASE("the 'none' registration replaces a provider registered before it", "[
 
 	Connection con(db);
 	S3TestHelper::RequireQueryOk(con, "CREATE SECRET dup (TYPE s3, PROVIDER none, SCOPE 's3://somewhere')");
-	auto result = con.Query(
-	    "SELECT contains(secret_string, 'DUPLICATE_PROVIDER'), contains(secret_string, ';key_id=;') "
-	    "FROM duckdb_secrets()");
+	auto result =
+	    con.Query("SELECT contains(secret_string, 'DUPLICATE_PROVIDER'), contains(secret_string, ';key_id=;') "
+	              "FROM duckdb_secrets()");
 	REQUIRE_FALSE(result->HasError());
 	REQUIRE_FALSE(result->Collection().GetValue(0, 0).GetValue<bool>());
 	REQUIRE(result->Collection().GetValue(1, 0).GetValue<bool>());
 }
 
-TEST_CASE("PROVIDER none validates its options and stores explicit empty credentials",
-          "[httpfs][s3][provider_none]") {
+TEST_CASE("PROVIDER none validates its options and stores explicit empty credentials", "[httpfs][s3][provider_none]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	S3TestHelper::LoadExtension(db);
@@ -315,10 +312,8 @@ TEST_CASE("PROVIDER none validates its options and stores explicit empty credent
 	// credential options are an error
 	RequireError("CREATE SECRET bad (TYPE s3, PROVIDER none, KEY_ID 'k')", "PROVIDER none takes no credentials");
 	RequireError("CREATE SECRET bad (TYPE s3, PROVIDER none, SECRET 's')", "PROVIDER none takes no credentials");
-	RequireError("CREATE SECRET bad (TYPE s3, PROVIDER none, SESSION_TOKEN 't')",
-	             "PROVIDER none takes no credentials");
-	RequireError("CREATE SECRET bad (TYPE gcs, PROVIDER none, BEARER_TOKEN 'b')",
-	             "PROVIDER none takes no credentials");
+	RequireError("CREATE SECRET bad (TYPE s3, PROVIDER none, SESSION_TOKEN 't')", "PROVIDER none takes no credentials");
+	RequireError("CREATE SECRET bad (TYPE gcs, PROVIDER none, BEARER_TOKEN 'b')", "PROVIDER none takes no credentials");
 
 	// options that only work on signed requests are an error
 	RequireError("CREATE SECRET bad (TYPE s3, PROVIDER none, REQUESTER_PAYS true)", "requires signed requests");
