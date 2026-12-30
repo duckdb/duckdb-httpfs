@@ -114,7 +114,9 @@ struct S3AuthConfig {
 	S3AuthRequestOptions request_options;
 };
 
-class S3KeyValueReader : public KeyValueSecretReader {
+//! Private inheritance: the raw lookups skip the filter below that drops global settings when
+//! enable_global_s3_configuration is off, so they stay inaccessible from the outside
+class S3KeyValueReader : private KeyValueSecretReader {
 public:
 	S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpenerInfo> info, const char **secret_types,
 	                 idx_t secret_types_len);
