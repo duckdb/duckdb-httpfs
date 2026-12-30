@@ -333,7 +333,13 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 		if (!result.provider.SupportsSSECustomerKey()) {
 			throw InvalidInputException("SSE_C_KEY is only supported for S3-compatible endpoints");
 		}
-		if (!result.url.endpoint.UsesSSL()) {
+		if (result.provider.GetRoute().origin == S3UrlSchemeOrigin::HTTP) {
+			// the request goes to the url's own host as written, not to the endpoint, so the url's scheme
+			// decides whether the key would travel encrypted
+			if (!StringUtil::CIEquals(result.provider.GetRoute().prefix, "https://")) {
+				throw InvalidInputException("SSE_C_KEY requires an https:// url");
+			}
+		} else if (!result.url.endpoint.UsesSSL()) {
 			throw InvalidInputException("SSE_C_KEY requires an HTTPS endpoint");
 		}
 		if (result.credentials.access_key_id.empty() || result.credentials.secret_access_key.empty()) {

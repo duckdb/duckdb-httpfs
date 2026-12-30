@@ -343,6 +343,41 @@ CREATE SECRET vhost_endpoint (
 	REQUIRE(parsed.GetHost() == "my-bucket.storage.example.org");
 }
 
+TEST_CASE("An http url below a signing scope refuses the customer encryption key", "[s3][sign_http_urls]") {
+	// the ENDPOINT resolves to https and would pass an endpoint-only check, while the request itself
+	// goes to the url's plain http host, which would carry the key unencrypted
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(f.con, StringUtil::Format(R"(
+CREATE SECRET sse_signer (
+	TYPE S3,
+	SCOPE 'http://%s/',
+	KEY_ID '%s',
+	SECRET '%s',
+	REGION 'us-east-1',
+	ENDPOINT 'https://%s',
+	URL_STYLE 'path',
+	SSE_C_KEY 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+))",
+	                                                       f.server.Endpoint(), S3TestHelper::FRESH_KEY_ID,
+	                                                       S3TestHelper::FRESH_SECRET, f.server.Endpoint()));
+	f.con.BeginTransaction();
+	string error;
+	try {
+		f.ReadFirstByte(f.HttpObjectUrl());
+	} catch (std::exception &ex) {
+		error = ex.what();
+	}
+	f.con.Rollback();
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	for (auto &observation : observations) {
+		REQUIRE_FALSE(observation.has_sse_customer_key);
+	}
+	INFO(error);
+	REQUIRE(StringUtil::Contains(error, "SSE_C_KEY"));
+	REQUIRE(observations.empty());
+}
+
 TEST_CASE("A signed http read does not follow a redirect", "[s3][sign_http_urls]") {
 	// a followed redirect would carry the session token (and a customer encryption key) to a host the
 	// secret's scope never covered, and a same-host redirect would carry the old path's signature
