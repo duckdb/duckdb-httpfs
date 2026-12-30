@@ -388,6 +388,27 @@ TEST_CASE("A presigned url below a signing scope is sent unchanged", "[s3][sign_
 	}
 }
 
+TEST_CASE("A signing secret wins over an http secret's bearer token on the same url", "[s3][sign_http_urls]") {
+	// the signature owns the Authorization header: the http secret's bearer token must not ride along
+	// as a second one
+	SignHttpUrlsFixture f;
+	S3TestHelper::RequireQueryOk(
+	    f.con, StringUtil::Format("CREATE SECRET http_bearer (TYPE HTTP, BEARER_TOKEN 'http-bearer-token', "
+	                              "SCOPE 'http://%s')",
+	                              f.server.Endpoint()));
+	f.CreateSecret("signer", "http://" + f.server.Endpoint() + "/");
+	S3TestHelper::RequireQueryOk(f.con, "BEGIN TRANSACTION");
+	REQUIRE(f.ReadFirstByte(f.HttpObjectUrl()) == f.server.ObjectData().substr(0, 1));
+	S3TestHelper::RequireQueryOk(f.con, "COMMIT");
+	auto observations = f.server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(!observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(MockS3HeaderValues(observation, "Authorization").size() == 1);
+		REQUIRE(StringUtil::StartsWith(observation.authorization, "AWS4-HMAC-SHA256"));
+	}
+}
+
 TEST_CASE("A gcs secret's USER_PROJECT reaches signed http urls", "[s3][sign_http_urls]") {
 	// requester-pays buckets need x-goog-user-project on every request, over gcs:// and http(s) alike
 	SignHttpUrlsFixture f;
