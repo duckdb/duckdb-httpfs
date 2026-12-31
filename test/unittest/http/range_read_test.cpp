@@ -4,6 +4,7 @@
 #include "hffs.hpp"
 #include "http/http_test_helper.hpp"
 #include "http/httpfs.hpp"
+#include "s3/s3_test_helper.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/file_lookup_info.hpp"
@@ -949,6 +950,550 @@ TEST_CASE("HTTP full-download fallback rejects HEAD and GET length mismatches", 
 
 	HTTPTestHelper::RequireQueryOk(con, "SET force_download=true");
 	REQUIRE(HTTPTestHelper::ReadRange(con, server.HTTPPath(), 0, 2) == "AB");
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+struct RangeRetryRead {
+	HTTPReadOutcome outcome;
+	//! Statuses of the range GETs in order; a dropped transfer counts as 206
+	vector<int> range_statuses;
+	idx_t full_gets = 0;
+	idx_t bytes_received = 0;
+	vector<MockS3RequestObservation> observations;
+};
+
+static void ConfigureRangeRetry(const MockS3Server &server, DuckDB &db, Connection &con, const string &client,
+                                idx_t retries) {
+	HTTPTestHelper::Configure(db, con, retries, client);
+	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET range_retry (TYPE S3, KEY_ID 'test-key', SECRET 'test-secret', "
+	                                    "REGION 'us-east-1', ENDPOINT '" +
+	                                        server.Endpoint() + "', URL_STYLE 'path', USE_SSL false)");
+}
+
+//! An object large enough to retry an ignored range before a full download
+static MockS3ServerConfig RangeRetryConfig() {
+	static const string LARGE_OBJECT = HTTPTestHelper::CreateObjectData(17ULL * 1024 * 1024);
+	MockS3ServerConfig config;
+	config.object.data = LARGE_OBJECT;
+	return config;
+}
+
+//! Reads one range of an object from a new server, and checks the data of a successful read
+static RangeRetryRead ReadWithRangeRetries(MockS3ServerConfig config, const string &client, idx_t retries,
+                                           bool s3 = false, bool auto_fallback = true) {
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureRangeRetry(server, db, con, client, retries);
+	HTTPTestHelper::RequireQueryOk(
+	    con, StringUtil::Format("SET auto_fallback_to_full_download=%s", auto_fallback ? "true" : "false"));
+
+	RangeRetryRead result;
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	result.outcome = HTTPTestHelper::TryReadRange(con, s3 ? server.S3Path() : server.HTTPPath(), 3, 16);
+	result.bytes_received = HTTPState::TryGetState(*con.context)->GetCounters().total_bytes_received;
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	REQUIRE_FALSE(result.outcome.internal_error);
+	if (!result.outcome.failed) {
+		REQUIRE(result.outcome.data == server.ObjectData().substr(3, 16));
+	}
+	result.observations = server.Observations();
+	for (const auto &observation : result.observations) {
+		if (observation.method != "GET") {
+			continue;
+		}
+		if (observation.range.empty()) {
+			result.full_gets++;
+		} else {
+			result.range_statuses.push_back(observation.status);
+		}
+	}
+	return result;
+}
+
+TEST_CASE("Range requests answered with the full body are retried", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	const bool advertise = GENERATE(false, true);
+	CAPTURE(client, s3, advertise);
+	auto config = RangeRetryConfig();
+	config.range.advertise = advertise;
+	config.range.script = {200};
+	auto read = ReadWithRangeRetries(std::move(config), client, 1, s3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {200, 206});
+	REQUIRE(read.full_gets == 0);
+}
+
+TEST_CASE("HTTP falls back to a full download once range retries are exhausted", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool advertise = GENERATE(false, true);
+	const idx_t retries = GENERATE(0, 3);
+	CAPTURE(client, advertise, retries);
+	auto config = RangeRetryConfig();
+	config.range.advertise = advertise;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	auto read = ReadWithRangeRetries(std::move(config), client, retries);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	// One retry while range support is unknown, http_retries once the server advertised it
+	REQUIRE(read.range_statuses == vector<int>(1 + (advertise ? retries : MinValue<idx_t>(retries, 1)), 200));
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("Ignored ranges are not retried when the full download is small", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool auto_fallback = GENERATE(false, true);
+	const bool at_threshold = GENERATE(false, true);
+	CAPTURE(client, auto_fallback, at_threshold);
+	MockS3ServerConfig config;
+	// The read asks for 16 bytes
+	config.object.data = HTTPTestHelper::CreateObjectData(16 + 16ULL * 1024 * 1024 - (at_threshold ? 0 : 1));
+	config.range.script = {200};
+	auto read = ReadWithRangeRetries(std::move(config), client, 3, false, auto_fallback);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	const bool retried = !auto_fallback || at_threshold;
+	REQUIRE(read.range_statuses == (retried ? vector<int> {200, 206} : vector<int> {200}));
+	REQUIRE(read.full_gets == (retried ? 0 : 1));
+}
+
+TEST_CASE("A full body shorter than the requested range is not retried", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	// The read asks for 16 bytes
+	config.object.data = HTTPTestHelper::CreateObjectData(8);
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE(read.range_statuses == vector<int> {200});
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("The single retry of an ignored range does not use up the retry quota of the host", "[httpfs][range-retry]") {
+	static constexpr idx_t READS = 5;
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	auto config = RangeRetryConfig();
+	config.range.advertise = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 3, client);
+	for (idx_t i = 0; i < READS; i++) {
+		HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+		auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 3, 16);
+		HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+		INFO(outcome.error);
+		REQUIRE_FALSE(outcome.failed);
+	}
+	REQUIRE(HTTPTestHelper::CountRangeRequests(server.Observations(), 200) == 2 * READS);
+	auto quota = db.instance->config.GetHTTPUtil().GetRetryQuota("http://" + server.Endpoint());
+	REQUIRE(quota->Available() == HTTPRetryQuota::INITIAL_CAPACITY);
+}
+
+TEST_CASE("Ignored ranges leave the host's retries to real failures", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool large = GENERATE(false, true);
+	CAPTURE(client, large);
+	auto config = RangeRetryConfig();
+	if (!large) {
+		config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	}
+	config.range.advertise = false;
+	// Ranges are ignored, then one request fails, then they are honoured
+	config.range.script = vector<int>(200, 200);
+	config.range.script.push_back(500);
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 3, client);
+	while (HTTPTestHelper::CountRangeRequests(server.Observations(), 206) == 0) {
+		HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+		auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 113, 1024);
+		HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+		INFO(outcome.error);
+		REQUIRE_FALSE(outcome.failed);
+	}
+	REQUIRE(HTTPTestHelper::CountRangeRequests(server.Observations(), 500) == 1);
+}
+
+TEST_CASE("S3 reports the status of a retried range request", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.range.script = vector<int>(101, 403);
+	config.range.script[0] = 200;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureRangeRetry(server, db, con, client, 2);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto outcome = HTTPTestHelper::TryReadRange(con, server.S3Path(), 113, 1024);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	INFO(outcome.error);
+	REQUIRE(StringUtil::Contains(outcome.error, "403"));
+}
+
+TEST_CASE("Ignored ranges are not retried once the retry quota of the host is used up", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	auto config = RangeRetryConfig();
+	config.range.script = {200};
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 3, client);
+	auto quota = db.instance->config.GetHTTPUtil().GetRetryQuota("http://" + server.Endpoint());
+	quota->AcquireUpTo(HTTPRetryQuota::INITIAL_CAPACITY);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 3, 16);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	INFO(outcome.error);
+	REQUIRE_FALSE(outcome.failed);
+	REQUIRE(HTTPTestHelper::CountRangeRequests(server.Observations(), 200) == 1);
+	REQUIRE(HTTPTestHelper::CountRangeRequests(server.Observations(), 206) == 0);
+}
+
+TEST_CASE("Failed requests do not use up the retry of an ignored range", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const int failure = GENERATE(503, 0);
+	CAPTURE(client, failure);
+	auto config = RangeRetryConfig();
+	config.range.advertise = false;
+	config.range.script = {failure, 200};
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {failure == 0 ? 206 : failure, 200, 206});
+	REQUIRE(read.full_gets == 0);
+}
+
+TEST_CASE("An honoured range allows more retries of ignored ranges", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	CAPTURE(client, s3);
+	auto config = RangeRetryConfig();
+	config.range.advertise = false;
+	// The dropped 206 shows that the server supports ranges
+	config.range.script = {0, 200, 200};
+	auto read = ReadWithRangeRetries(std::move(config), client, 3, s3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {206, 200, 200, 206});
+	REQUIRE(read.full_gets == 0);
+}
+
+TEST_CASE("A range request in flight learns range support from another one", "[httpfs][range-retry]") {
+	RangeRequestState state;
+	// Without a fallback, requests do not wait for each other
+	auto in_flight = state.BeginRequest(false);
+	REQUIRE(in_flight.Support() == RangeRequestSupport::UNKNOWN);
+	state.BeginRequest(false).MarkSupported();
+	REQUIRE(in_flight.Support() == RangeRequestSupport::SUPPORTED);
+	// The other request can also give up on ranges
+	auto supported = state.BeginRequest();
+	state.BeginRequest().MarkNotSupported();
+	REQUIRE(supported.Support() == RangeRequestSupport::NOT_SUPPORTED);
+}
+
+TEST_CASE("HTTP falls back to a full download when the retry of an ignored range fails", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool advertise = GENERATE(false, true);
+	const int failure = GENERATE(500, 0);
+	CAPTURE(client, advertise, failure);
+	auto config = RangeRetryConfig();
+	config.range.advertise = advertise;
+	config.range.script = {200, failure, failure, failure};
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	const int status = failure == 0 ? 206 : failure;
+	REQUIRE(read.range_statuses == vector<int> {200, status, status, status});
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("Ignored ranges without a Content-Length are retried", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	const bool first_has_length = GENERATE(false, true);
+	CAPTURE(client, s3, first_has_length);
+	auto config = RangeRetryConfig();
+	if (first_has_length) {
+		config.range.script = {200};
+	}
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.full_get.chunked = true;
+	auto read = ReadWithRangeRetries(std::move(config), client, 2, s3);
+	INFO(read.outcome.error);
+	REQUIRE(read.outcome.failed == s3);
+	REQUIRE(StringUtil::Contains(read.outcome.error, "may not support range requests") == s3);
+	REQUIRE(read.range_statuses == vector<int>(3, 200));
+	REQUIRE(read.full_gets == (s3 ? 0 : 1));
+}
+
+TEST_CASE("A retry without a body does not return the data of the ignored range", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	// The first chunk has the length of the range
+	config.object.data = HTTPTestHelper::CreateObjectData(64 * 16);
+	config.range.script = {-200, 304};
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {200, 304});
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("HTTP falls back to a full download when the retry of an ignored range is short", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	auto config = RangeRetryConfig();
+	config.range.script = {200};
+	config.range.behavior = MockS3RangeBehavior::SHORT_SUCCESS;
+	config.range.behavior_requests = 1;
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {200, 206});
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("A partial response of another length is not retried", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	CAPTURE(client, s3);
+	MockS3ServerConfig config;
+	config.object.data = "x";
+	// HEAD fails without being retried, so the open asks for bytes=0-1 of the one byte
+	config.failures.transient_head_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	ConfigureRangeRetry(server, db, con, client, 3);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	if (s3) {
+		// Without a fallback the open fails
+		REQUIRE_THROWS(HTTPTestHelper::TryReadRange(con, server.S3Path(), 0, 1));
+	} else {
+		auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 0, 1);
+		INFO(outcome.error);
+		REQUIRE_FALSE(outcome.failed);
+	}
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	INFO(MockS3DescribeObservations(server.Observations()));
+	REQUIRE(HTTPTestHelper::CountRequests(server.Observations(), "GET", 206, "bytes=0-1") == 1);
+}
+
+TEST_CASE("HTTP reports a changed file when the retry of an ignored range is rejected", "[httpfs][range-retry][etag]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	auto config = RangeRetryConfig();
+	config.range.script = {200, 412};
+	config.full_get.status = 412;
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE(read.outcome.failed);
+	REQUIRE(StringUtil::Contains(read.outcome.error, "changed after it was opened"));
+	REQUIRE(read.range_statuses == vector<int> {200, 412});
+	REQUIRE(read.full_gets == 1);
+	REQUIRE_FALSE(read.observations.back().if_match.empty());
+}
+
+TEST_CASE("Range reads without a fallback report why the retry of an ignored range failed", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	const int failure = GENERATE(403, 404, 500);
+	CAPTURE(client, s3, failure);
+	auto config = RangeRetryConfig();
+	config.range.script = {200, failure, failure, failure};
+	auto read = ReadWithRangeRetries(std::move(config), client, 2, s3, false);
+	INFO(read.outcome.error);
+	REQUIRE(read.outcome.failed);
+	REQUIRE(StringUtil::Contains(read.outcome.error, StringUtil::Format("(HTTP %d", failure)));
+	REQUIRE_FALSE(StringUtil::Contains(read.outcome.error, "force_download"));
+	// Ignored ranges and failed requests share http_retries
+	REQUIRE(read.range_statuses == (failure == 500 ? vector<int> {200, 500, 500} : vector<int> {200, failure}));
+	REQUIRE(read.full_gets == 0);
+}
+
+TEST_CASE("Range reads without a fallback fail once range retries are exhausted", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	const bool advertise = GENERATE(false, true);
+	CAPTURE(client, s3, advertise);
+	auto config = RangeRetryConfig();
+	config.range.advertise = advertise;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	auto read = ReadWithRangeRetries(std::move(config), client, 2, s3, false);
+	INFO(read.outcome.error);
+	REQUIRE(read.outcome.failed);
+	REQUIRE(StringUtil::Contains(read.outcome.error, "may not support range requests"));
+	REQUIRE(read.range_statuses == vector<int>(advertise ? 3 : 2, 200));
+	REQUIRE(read.full_gets == 0);
+}
+
+TEST_CASE("S3 refreshes credentials rejected by the retry of an ignored range", "[httpfs][range-retry][refresh]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.object.bucket = S3TestHelper::BUCKET;
+	config.object.key = S3TestHelper::OBJECT_KEY;
+	// The script rejects the credentials, not the key
+	config.auth.stale_key_id = "unused";
+	config.range.script = {200, 403};
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, client, false);
+	HTTPTestHelper::RequireQueryOk(con, "SET http_retry_wait_ms=1");
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto outcome = HTTPTestHelper::TryReadRange(con, S3TestHelper::S3_PATH, 3, 16);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	INFO(outcome.error);
+	INFO(MockS3DescribeObservations(server.Observations()));
+	REQUIRE_FALSE(outcome.failed);
+	REQUIRE(outcome.data == server.ObjectData().substr(3, 16));
+	S3TestHelper::AssertSingleRefresh(test_id);
+	REQUIRE(MockS3HasObservation(server.Observations(), "GET", S3TestHelper::FRESH_KEY_ID, 206, "bytes=3-18"));
+}
+
+TEST_CASE("HTTP retries the size probe the server answered with the full body", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	auto config = RangeRetryConfig();
+	// HEAD fails without being retried, so the open learns the size from a bytes=0-1 GET
+	config.failures.transient_head_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	// Also without a Content-Length
+	config.range.script = {GENERATE(200, -200)};
+	auto read = ReadWithRangeRetries(std::move(config), client, 1);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(HTTPTestHelper::CountRequests(read.observations, "GET", 200, "bytes=0-1") == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(read.observations, "GET", 206, "bytes=0-1") == 1);
+	REQUIRE(read.range_statuses == vector<int> {200, 206, 206});
+	REQUIRE(read.full_gets == 0);
+}
+
+TEST_CASE("A size probe always answered with the full body without its length downloads the file once",
+          "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const bool s3 = GENERATE(false, true);
+	const bool auto_fallback = GENERATE(false, true);
+	CAPTURE(client, s3, auto_fallback);
+	auto config = RangeRetryConfig();
+	const auto object_size = config.object.data.size();
+	config.range.advertise = false;
+	config.failures.transient_head_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.full_get.chunked = true;
+	auto read = ReadWithRangeRetries(std::move(config), client, 3, s3, auto_fallback);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	// Without a fallback, the ignored range is not noticed
+	REQUIRE(read.range_statuses == vector<int>(!s3 && auto_fallback ? 2 : 1, 200));
+	REQUIRE(read.full_gets == 1);
+	// Retrying the size probe does not read the file once more
+	REQUIRE(read.bytes_received >= object_size);
+	REQUIRE(read.bytes_received <= 2 * object_size);
+}
+
+TEST_CASE("The size probe of a small file without a Content-Length is not retried", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+	MockS3ServerConfig config;
+	config.object.data = HTTPTestHelper::CreateObjectData(8192);
+	config.failures.transient_head_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.full_get.chunked = true;
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {200});
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("HTTP falls back to a full download when the retry of the size probe has no body", "[httpfs][range-retry]") {
+	const string client = GENERATE("curl", "httplib");
+	const int retry_status = GENERATE(204, 304);
+	CAPTURE(client, retry_status);
+	auto config = RangeRetryConfig();
+	config.failures.transient_head_failures = 1;
+	config.failures.failure_is_request_timeout = false;
+	config.range.script = {200, retry_status};
+	auto read = ReadWithRangeRetries(std::move(config), client, 3);
+	INFO(read.outcome.error);
+	REQUIRE_FALSE(read.outcome.failed);
+	REQUIRE(read.range_statuses == vector<int> {200, retry_status});
+	REQUIRE(read.full_gets == 1);
+}
+
+TEST_CASE("HTTP readers waiting on a range probe that failed after an ignored range fall back without retrying",
+          "[httpfs][range-retry][range-probe]") {
+	static constexpr idx_t READ_LENGTH = 1024;
+	const vector<idx_t> offsets {0, 2048, 4096, 6144};
+	const string client = GENERATE("curl", "httplib");
+	CAPTURE(client);
+
+	auto config = RangeRetryConfig();
+	config.range.advertise = false;
+	config.range.script = {200, 500, 500};
+	config.full_get.block_until_released = true;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 2, client);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags =
+	    FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO | FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
+	vector<unique_ptr<FileHandle>> handles;
+	for (idx_t i = 0; i < offsets.size(); i++) {
+		handles.push_back(fs.OpenFile(server.HTTPPath(), flags));
+	}
+
+	std::atomic<bool> start {false};
+	vector<HTTPReadOutcome> outcomes(offsets.size());
+	vector<std::thread> readers;
+	for (idx_t i = 0; i < offsets.size(); i++) {
+		readers.emplace_back([&, i]() {
+			while (!start.load()) {
+				std::this_thread::yield();
+			}
+			outcomes[i] = HTTPTestHelper::TryReadHandle(con, *handles[i], offsets[i], READ_LENGTH);
+		});
+	}
+	start = true;
+	const auto full_get_started = server.WaitForFullGet();
+	server.ReleaseFullGet();
+	for (auto &reader : readers) {
+		reader.join();
+	}
+
+	REQUIRE(full_get_started);
+	for (idx_t i = 0; i < outcomes.size(); i++) {
+		INFO(outcomes[i].error);
+		REQUIRE_FALSE(outcomes[i].failed);
+		REQUIRE(outcomes[i].data == server.ObjectData().substr(offsets[i], READ_LENGTH));
+	}
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	// Only the probe owner spends http_retries=2: one ignored range, then two failed sends
+	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
+	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 500) == 2);
+	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 206) == 0);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
 	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
 }
 

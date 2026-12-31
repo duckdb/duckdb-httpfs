@@ -186,6 +186,9 @@ struct MockS3RangeConfig {
 	MockS3RangeBehavior behavior = MockS3RangeBehavior::NORMAL;
 	//! Number of leading range GETs affected by transient range behaviors
 	idx_t behavior_requests = 0;
+	//! Statuses of the leading range GETs, before `behavior` applies: 200 ignores the range, -200 also leaves out the
+	//! Content-Length, 0 drops a 206 mid-body
+	vector<int> script;
 	//! Number of bytes to omit from an injected truncated range response
 	idx_t truncated_bytes = 1;
 	//! Advertise byte-range support on HEAD responses
