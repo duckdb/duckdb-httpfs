@@ -161,8 +161,13 @@ CURLHandle::CURLHandle(bool use_native_ca) : CURLHandle() {
 	SetOption(CURLOPT_PROXY_SSLVERSION, GetCurlMinTLSVersion());
 #endif
 	// only the protocols httpfs speaks, whatever the library was built with
+#if LIBCURL_VERSION_NUM >= 0x075500 // 7.85.0: string protocol options available
 	SetOption(CURLOPT_PROTOCOLS_STR, "http,https");
 	SetOption(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+	SetOption(CURLOPT_PROTOCOLS, long(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+	SetOption(CURLOPT_REDIR_PROTOCOLS, long(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
 }
 
 CURLHandle::~CURLHandle() {
