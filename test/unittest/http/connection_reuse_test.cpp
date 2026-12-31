@@ -381,6 +381,27 @@ TEST_CASE("Curl terminal transport errors are not reused", "[httpfs][request-ses
 	RunCurlTerminalTransportErrorIsNotReused();
 }
 
+TEST_CASE("Curl only speaks HTTP and HTTPS", "[httpfs][curl]") {
+	const string ftp_url = "ftp://127.0.0.1:1/object.bin";
+	MockS3ServerConfig config;
+	config.metadata.redirect_head = true;
+	config.metadata.redirect_location = ftp_url;
+	MockS3Server server(std::move(config));
+
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.follow_location = true;
+	for (const auto &url : {server.HTTPPath(), ftp_url}) {
+		CAPTURE(url);
+		HeadRequestInfo request(url, HTTPHeaders(), params);
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		auto response = http_util.Request(request);
+		REQUIRE(response);
+		CHECK_THAT(response->GetRequestError().GetMessage(), Catch::StartsWith("Unsupported protocol"));
+	}
+}
+
 TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers", "[httpfs][get-completion]") {
 	const auto use_curl = GENERATE(false, true);
 	const auto truncate = GENERATE(false, true);
